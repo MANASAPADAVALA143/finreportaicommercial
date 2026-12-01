@@ -12,8 +12,13 @@
 --   so there is nothing of theirs to clean up.
 --
 -- TWO BLOCKS, run separately:
+--   Both blocks first run the staging marker check (M0-M3, below). The marker is
+--   provisioned independently in staging (see staging_seed.sql, BEFORE RUNNING step 0)
+--   and this script never creates it. Set v_marker_token in BOTH blocks to the same token.
 --   Block 1 (read-only)  exactly what would be deleted, row by row, with a total.
 --   Block 2 (deletes)    re-checks everything, then deletes. It aborts and rolls back if:
+--     M0  v_marker_token unset or placeholder   M1  staging_guard.environment_marker missing
+--     M2  marker unreadable                     M3  marker not 'staging' or token mismatch
 --     G1  v_confirm not edited            G3  any company name not 'STAGING ...'
 --     G4  auth.users > 10 rows            C1  run id unknown
 --     C2  a candidate row neither carries the run marker nor matches its seed hash
@@ -33,6 +38,32 @@
 --         BLOCKED       row exists but cannot be proven to be the probe row -> Block 2 aborts
 -- ============================================================================
 BEGIN READ ONLY;
+
+-- staging marker check (M0-M3). Read-only; a failure aborts this preview.
+DO $m1$
+DECLARE
+  v_marker_token text := 'SET_FROM_PROVISIONING_RECORD';  -- same token as Block 2
+  v_marker_env   text;
+  v_marker_read  text;
+BEGIN
+  IF v_marker_token IS NULL OR length(v_marker_token) < 32
+     OR v_marker_token = 'SET_FROM_PROVISIONING_RECORD' THEN
+    RAISE EXCEPTION 'ABORT M0: v_marker_token is not set to the token from the staging provisioning record.';
+  END IF;
+  IF to_regclass('staging_guard.environment_marker') IS NULL THEN
+    RAISE EXCEPTION 'ABORT M1: staging marker not found. Provision it in the STAGING project only.';
+  END IF;
+  BEGIN
+    SELECT m.environment, m.token INTO v_marker_env, v_marker_read
+      FROM staging_guard.environment_marker m WHERE m.id = 1;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'ABORT M2: staging marker could not be read (%).', SQLERRM;
+  END;
+  IF v_marker_env IS DISTINCT FROM 'staging' OR v_marker_read IS DISTINCT FROM v_marker_token THEN
+    RAISE EXCEPTION 'ABORT M3: staging marker is missing, not "staging", or does not match v_marker_token.';
+  END IF;
+END
+$m1$;
 
 WITH params AS (SELECT 'REPLACE_RUN_ID'::text AS run_id),
 p AS (
@@ -79,7 +110,8 @@ SET LOCAL lock_timeout = '5s';
 
 DO $cleanup$
 DECLARE
-  -- ---- EDIT THESE THREE LINES -----------------------------------------------
+  -- ---- EDIT THESE LINES (marker token, confirmation, run id, expected count) --
+  v_marker_token text := 'SET_FROM_PROVISIONING_RECORD';  -- same token as Block 1
   v_confirm  text := 'NOT_CONFIRMED';   -- must become: THIS_IS_STAGING_NOT_PRODUCTION
   v_run_id   text := '';
   v_expected int  := -1;                -- total_to_delete from Block 1
@@ -90,7 +122,26 @@ DECLARE
   v_ids text[] := ARRAY[]::text[];
   v_before jsonb := '{}'; v_deleted jsonb := '{}';
   v_count int := 0; v_gone int := 0; v_drop bigint; v_exp bigint;
+  v_marker_env text; v_marker_read text;
 BEGIN
+  -- M0-M3: staging marker (independently provisioned; never created by this script)
+  IF v_marker_token IS NULL OR length(v_marker_token) < 32
+     OR v_marker_token = 'SET_FROM_PROVISIONING_RECORD' THEN
+    RAISE EXCEPTION 'ABORT M0: v_marker_token is not set to the token from the staging provisioning record. Nothing was changed.';
+  END IF;
+  IF to_regclass('staging_guard.environment_marker') IS NULL THEN
+    RAISE EXCEPTION 'ABORT M1: staging marker not found. Provision it in the STAGING project only. Nothing was changed.';
+  END IF;
+  BEGIN
+    SELECT m.environment, m.token INTO v_marker_env, v_marker_read
+      FROM staging_guard.environment_marker m WHERE m.id = 1;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'ABORT M2: staging marker could not be read (%). Nothing was changed.', SQLERRM;
+  END;
+  IF v_marker_env IS DISTINCT FROM 'staging' OR v_marker_read IS DISTINCT FROM v_marker_token THEN
+    RAISE EXCEPTION 'ABORT M3: staging marker is missing, not "staging", or does not match v_marker_token. Nothing was changed.';
+  END IF;
+
   IF v_confirm IS DISTINCT FROM 'THIS_IS_STAGING_NOT_PRODUCTION' THEN
     RAISE EXCEPTION 'ABORT G1: edit v_confirm only after checking this is the staging project. Nothing was changed.';
   END IF;

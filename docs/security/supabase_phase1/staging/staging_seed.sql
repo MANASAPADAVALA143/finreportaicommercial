@@ -16,6 +16,19 @@
 -- grants or schema. Emails and other personal data are never written.
 --
 -- BEFORE RUNNING
+--   0. STAGING MARKER (M0-M3). This script never creates the marker. Provision it
+--      yourself, in the STAGING project only, after the schema restore:
+--        CREATE SCHEMA IF NOT EXISTS staging_guard;
+--        CREATE TABLE staging_guard.environment_marker (
+--          id int PRIMARY KEY CHECK (id = 1),
+--          environment text NOT NULL,
+--          token text NOT NULL);
+--        INSERT INTO staging_guard.environment_marker VALUES (1, 'staging', '<random token, 32+ chars>');
+--        REVOKE ALL ON staging_guard.environment_marker FROM PUBLIC, anon, authenticated, service_role;
+--        REVOKE ALL ON SCHEMA staging_guard FROM PUBLIC, anon, authenticated, service_role;
+--      Generate the token outside the repo and keep it in your password manager.
+--      Do NOT add staging_guard to the API's exposed schemas. Never create it in production.
+--      Paste the same token into v_marker_token below. Do not commit an edited copy.
 --   1. Run it ONLY in the staging project's SQL Editor. Check the project name
 --      in the dashboard header and the ref in the URL: it must NOT be
 --      ftlycgfgbboxapxhlpad (production).
@@ -25,6 +38,10 @@
 --   3. Change v_confirm to the exact confirmation text below.
 --
 -- GUARDS (any one failing aborts before anything is written):
+--   M0  v_marker_token is unset or still the placeholder.
+--   M1  staging_guard.environment_marker does not exist (not provisioned, or production).
+--   M2  the marker exists but cannot be read.
+--   M3  the marker row is missing, its environment is not 'staging', or its token differs.
 --   G1  v_confirm was edited by a human.
 --   G2  public.companies, public.company_members exist and auth.users is readable.
 --   G3  every existing company name starts with 'STAGING '. Production has real
@@ -38,7 +55,8 @@ SET LOCAL lock_timeout = '5s';
 
 DO $seed$
 DECLARE
-  -- ---- EDIT THESE THREE LINES -------------------------------------------------
+  -- ---- EDIT THESE LINES (marker token, confirmation, test accounts) ---------
+  v_marker_token   text := 'SET_FROM_PROVISIONING_RECORD'; -- the token provisioned in staging_guard.environment_marker
   v_confirm        text := 'NOT_CONFIRMED';   -- must become: THIS_IS_STAGING_NOT_PRODUCTION
   v_member_user    uuid := NULL;              -- test account A (gets a membership in stg-tenant-b)
   v_nomember_user  uuid := NULL;              -- test account B (NO membership; only checked to exist)
@@ -48,7 +66,27 @@ DECLARE
   v_user_count     bigint;
   v_my_company     uuid;
   v_tenant_b       uuid;
+  v_marker_env     text;
+  v_marker_read    text;
 BEGIN
+  -- M0-M3: staging marker. Provisioned independently in staging; this script never creates it.
+  IF v_marker_token IS NULL OR length(v_marker_token) < 32
+     OR v_marker_token = 'SET_FROM_PROVISIONING_RECORD' THEN
+    RAISE EXCEPTION 'ABORT M0: v_marker_token is not set to the token from the staging provisioning record. Nothing was changed.';
+  END IF;
+  IF to_regclass('staging_guard.environment_marker') IS NULL THEN
+    RAISE EXCEPTION 'ABORT M1: staging marker not found. Provision it in the STAGING project only. Nothing was changed.';
+  END IF;
+  BEGIN
+    SELECT m.environment, m.token INTO v_marker_env, v_marker_read
+      FROM staging_guard.environment_marker m WHERE m.id = 1;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'ABORT M2: staging marker could not be read (%). Nothing was changed.', SQLERRM;
+  END;
+  IF v_marker_env IS DISTINCT FROM 'staging' OR v_marker_read IS DISTINCT FROM v_marker_token THEN
+    RAISE EXCEPTION 'ABORT M3: staging marker is missing, not "staging", or does not match v_marker_token. Nothing was changed.';
+  END IF;
+
   -- G1
   IF v_confirm IS DISTINCT FROM 'THIS_IS_STAGING_NOT_PRODUCTION' THEN
     RAISE EXCEPTION 'ABORT G1: edit v_confirm to THIS_IS_STAGING_NOT_PRODUCTION only after checking this is the staging project. Nothing was changed.';

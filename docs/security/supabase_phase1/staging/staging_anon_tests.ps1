@@ -27,7 +27,9 @@ HOW THE CLASSES PROVE WHAT THEY PROVE
 
 SAFETY
   * Refuses any URL containing the production ref ftlycgfgbboxapxhlpad.
-  * Requires https://<20-char ref>.supabase.co, and -IConfirmThisIsStaging.
+  * Requires https://<20-char ref>.supabase.co, -IConfirmThisIsStaging, and
+    -ExpectedStagingRef <the staging ref you verified in the dashboard>. The URL ref must
+    equal -ExpectedStagingRef, and -ExpectedStagingRef must not be the production ref.
   * Refuses a service_role / secret key. Only an anon (or publishable) key is accepted.
   * If the key is a JWT, its "ref" claim must equal the URL ref.
   * The key is read from $env:STAGING_ANON_KEY or a hidden prompt. It is never
@@ -37,10 +39,10 @@ SAFETY
 
 USAGE
   $env:STAGING_ANON_KEY = '<staging anon key>'
-  .\staging_anon_tests.ps1 -StagingUrl https://<staging-ref>.supabase.co `
+  .\staging_anon_tests.ps1 -StagingUrl https://<staging-ref>.supabase.co -ExpectedStagingRef <staging-ref> `
       -Label before -IConfirmThisIsStaging
-  .\staging_anon_tests.ps1 -StagingUrl ... -Label after_phase1  -CompareWith .\results\before_<stamp>.csv -IConfirmThisIsStaging
-  .\staging_anon_tests.ps1 -StagingUrl ... -Label after_phase1b -CompareWith .\results\after_phase1_<stamp>.csv -IConfirmThisIsStaging
+  .\staging_anon_tests.ps1 -StagingUrl ... -ExpectedStagingRef <staging-ref> -Label after_phase1  -CompareWith .\results\before_<stamp>.csv -IConfirmThisIsStaging
+  .\staging_anon_tests.ps1 -StagingUrl ... -ExpectedStagingRef <staging-ref> -Label after_phase1b -CompareWith .\results\after_phase1_<stamp>.csv -IConfirmThisIsStaging
   .\staging_anon_tests.ps1 -SelfTest        # offline logic tests, no network
 
 EXIT CODE  0 = every verdict PASS, 1 = any FAIL, 2 = refused / precondition failed.
@@ -49,6 +51,7 @@ EXIT CODE  0 = every verdict PASS, 1 = any FAIL, 2 = refused / precondition fail
 [CmdletBinding()]
 param(
   [string]$StagingUrl,
+  [string]$ExpectedStagingRef,
   [ValidateSet('before', 'after_phase1', 'after_phase1b')]
   [string]$Label,
   [string]$CompareWith,
@@ -339,6 +342,16 @@ function Invoke-SelfTest {
   Check 'custom domain refused' ((Test-StagingTarget 'https://api.example.com' $okKey) -like 'REFUSED*') $true
   Check 'empty key refused'     ((Test-StagingTarget "https://$stg.supabase.co" '') -like 'REFUSED*') $true
 
+  Write-Host 'expected ref guard'
+  Check 'expected ref matches'        ($null -eq (Test-ExpectedStagingRef "https://$stg.supabase.co" $stg)) $true
+  Check 'expected ref missing'        ((Test-ExpectedStagingRef "https://$stg.supabase.co" '') -like 'REFUSED*') $true
+  Check 'expected ref is prod'        ((Test-ExpectedStagingRef "https://$($script:ProdRef).supabase.co" $script:ProdRef) -like 'REFUSED*') $true
+  Check 'expected ref prod uppercase' ((Test-ExpectedStagingRef "https://$stg.supabase.co" $script:ProdRef.ToUpper()) -like 'REFUSED*') $true
+  Check 'expected ref mismatch'       ((Test-ExpectedStagingRef "https://$stg.supabase.co" 'zzzzzzzzzzzzzzzzzzzz') -like 'REFUSED*') $true
+  Check 'expected ref malformed'      ((Test-ExpectedStagingRef "https://$stg.supabase.co" 'short') -like 'REFUSED*') $true
+  Check 'expected ref uppercase'      ((Test-ExpectedStagingRef "https://$stg.supabase.co" $stg.ToUpper()) -like 'REFUSED*') $true
+  Check 'url not supabase refused'    ((Test-ExpectedStagingRef 'https://api.example.com' $stg) -like 'REFUSED*') $true
+
   Write-Host 'verdicts'
   function Mk($test, $table, $class) { [pscustomobject]@{ test = $test; table = $table; http_status = 0; class = $class; detail = '' } }
   function MkRun($insClass, $writeClass, $invClass) {
@@ -368,11 +381,26 @@ function Invoke-SelfTest {
 }
 
 # ----------------------------------------------------------------- main -----
+function Test-ExpectedStagingRef([string]$Url, [string]$Expected) {
+  if ([string]::IsNullOrWhiteSpace($Expected)) {
+    return 'REFUSED: -ExpectedStagingRef is required. Pass the staging project ref you verified in the dashboard.'
+  }
+  if ($Expected -ieq $script:ProdRef) { return 'REFUSED: -ExpectedStagingRef is the production project ref.' }
+  if ($Expected -cnotmatch '^[a-z0-9]{20}$') {
+    return 'REFUSED: -ExpectedStagingRef must be a 20-character lowercase project ref.'
+  }
+  if ($Url -notmatch '^https://([a-z0-9]{20})\.supabase\.co/?$') { return 'REFUSED: could not read the ref from -StagingUrl.' }
+  if ($Matches[1] -cne $Expected) { return 'REFUSED: the ref in -StagingUrl does not equal -ExpectedStagingRef.' }
+  return $null
+}
+
 function Start-Main {
   if ($SelfTest) { Invoke-SelfTest }
 
   if (-not $Label) { Write-Host 'REFUSED: -Label is required.'; exit 2 }
   if (-not $IConfirmThisIsStaging) { Write-Host 'REFUSED: pass -IConfirmThisIsStaging after checking the project is staging.'; exit 2 }
+  $refWhy = Test-ExpectedStagingRef $StagingUrl $ExpectedStagingRef
+  if ($refWhy) { Write-Host $refWhy; exit 2 }
 
   $key = $env:STAGING_ANON_KEY
   if ([string]::IsNullOrWhiteSpace($key)) {
