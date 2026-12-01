@@ -35,6 +35,10 @@
 -- service_role or PUBLIC, and is not exposed through the REST API.
 --
 -- BEFORE RUNNING
+--   0. STAGING MARKER (M0-M3). This script never creates the marker. It must already
+--      exist in the STAGING project, provisioned as described in staging_seed.sql
+--      (BEFORE RUNNING step 0). Paste the same token into v_marker_token below.
+--      Do not commit an edited copy. Never run this script in a project without the marker.
 --   1. staging_seed.sql has been run (my-company must exist).
 --   2. Check the dashboard: this is the staging project, ref is NOT ftlycgfgbboxapxhlpad.
 --   3. Edit v_confirm and v_run_id below. Use a NEW run id for every test run
@@ -42,6 +46,8 @@
 --   4. Export the final result as CSV. staging_anon_tests.ps1 takes it as -ProbeCsv.
 --
 -- GUARDS (any failure aborts the whole transaction; nothing persists):
+--   M0 v_marker_token unset or placeholder.  M1 staging_guard.environment_marker missing.
+--   M2 marker unreadable.  M3 marker not 'staging' or token mismatch.
 --   G1 v_confirm edited.  G3 every company name starts with 'STAGING '.
 --   G4 auth.users <= 10 rows.  G6 run id well-formed and unused.  G7 my-company exists.
 -- ============================================================================
@@ -51,7 +57,8 @@ SET LOCAL lock_timeout = '5s';
 
 DO $probe$
 DECLARE
-  -- ---- EDIT THESE TWO LINES -------------------------------------------------
+  -- ---- EDIT THESE LINES (marker token, confirmation, run id) ----------------
+  v_marker_token text := 'SET_FROM_PROVISIONING_RECORD'; -- the token provisioned in staging_guard.environment_marker
   v_confirm    text := 'NOT_CONFIRMED';   -- must become: THIS_IS_STAGING_NOT_PRODUCTION
   v_run_id     text := '';                -- new for every run: 3-24 chars, a-z 0-9 _
   -- ---------------------------------------------------------------------------
@@ -71,7 +78,27 @@ DECLARE
   v_mc_name text; v_mc_mod int; v_mc_typ text;
   v_pkval text; v_xmin text; v_hash text; v_sql text;
   v_before jsonb := '{}';
+  v_marker_env text; v_marker_read text;
 BEGIN
+  -- M0-M3: staging marker (independently provisioned; never created by this script).
+  -- Runs before any other check, and before any CREATE SCHEMA or INSERT.
+  IF v_marker_token IS NULL OR length(v_marker_token) < 32
+     OR v_marker_token = 'SET_FROM_PROVISIONING_RECORD' THEN
+    RAISE EXCEPTION 'ABORT M0: v_marker_token is not set to the token from the staging provisioning record. Nothing was changed.';
+  END IF;
+  IF to_regclass('staging_guard.environment_marker') IS NULL THEN
+    RAISE EXCEPTION 'ABORT M1: staging marker not found. Provision it in the STAGING project only. Nothing was changed.';
+  END IF;
+  BEGIN
+    SELECT m.environment, m.token INTO v_marker_env, v_marker_read
+      FROM staging_guard.environment_marker m WHERE m.id = 1;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'ABORT M2: staging marker could not be read (%). Nothing was changed.', SQLERRM;
+  END;
+  IF v_marker_env IS DISTINCT FROM 'staging' OR v_marker_read IS DISTINCT FROM v_marker_token THEN
+    RAISE EXCEPTION 'ABORT M3: staging marker is missing, not "staging", or does not match v_marker_token. Nothing was changed.';
+  END IF;
+
   -- G1
   IF v_confirm IS DISTINCT FROM 'THIS_IS_STAGING_NOT_PRODUCTION' THEN
     RAISE EXCEPTION 'ABORT G1: edit v_confirm only after checking this is the staging project. Nothing was changed.';
