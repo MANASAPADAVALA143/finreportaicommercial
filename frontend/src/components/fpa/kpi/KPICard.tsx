@@ -170,7 +170,7 @@ const KPICard: React.FC<KPICardProps> = ({ kpi, delay = 0 }) => {
             <div className="flex items-center gap-2">
               {getTrendIcon()}
               <span className={`text-sm font-semibold ${kpi.trendFavorable ? 'text-green-600' : 'text-red-600'}`}>
-                {kpi.changePercent > 0 ? '+' : ''}{kpi.changePercent.toFixed(1)}%
+                {Number.isFinite(kpi.changePercent) ? `${kpi.changePercent > 0 ? '+' : ''}${kpi.changePercent.toFixed(1)}%` : Number.isFinite((kpi as KPIMetric & { variance?: number }).variance) ? `${((kpi as KPIMetric & { variance?: number }).variance as number).toFixed(1)}%` : '—'}
               </span>
             </div>
           </div>
