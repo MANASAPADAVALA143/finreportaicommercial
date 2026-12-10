@@ -8,6 +8,8 @@ import {
   inferBudgetDepartment,
   getBudgetSection,
 } from './budgetUtils';
+import { withMappedExpenseCategories, resolveOperatingExpenses } from './fpaExpenseMapping';
+import { formatFpaAmount, presentAmount, writeFpaSharedRecord } from './fpaReportingIntegrity';
 
 const FPA_MONTH_KEYS = BUDGET_MONTH_KEYS;
 
@@ -272,16 +274,22 @@ export const convertToVarianceData = (actualData: any, budgetData: any) => {
 export const calculateRealKPIs = (actualData: any, budgetData: any) => {
   if (!actualData || !budgetData) return null;
 
-  const actual = actualData;
-  const budget = budgetData;
+  const actual = withMappedExpenseCategories(actualData, 'actual') || actualData;
+  const budget = withMappedExpenseCategories(budgetData, 'budget') || budgetData;
+  const actualOperatingExpenses = resolveOperatingExpenses(actual);
+  const budgetOperatingExpenses = resolveOperatingExpenses({ ...budget, expenseAmountField: 'budget' });
+  const currency = actual.currency || budget.currency || null;
+  const money = (amount: number | null) => formatFpaAmount(amount, currency);
+  const metricValue = (amount: number | null) => (amount === null ? Number.NaN : amount);
 
   // Revenue KPIs
   const revenueKPIs = [
     {
       id: 'total-revenue',
       name: 'Total Revenue',
-      value: actual.totalRevenue || 0,
-      target: budget.totalRevenue || 0,
+      value: metricValue(presentAmount(actual.totalRevenue)),
+      formattedValue: money(presentAmount(actual.totalRevenue)),
+      target: metricValue(presentAmount(budget.totalRevenue)),
       variance: ((actual.totalRevenue || 0) - (budget.totalRevenue || 0)) / (budget.totalRevenue || 1) * 100,
       status: ((actual.totalRevenue || 0) >= (budget.totalRevenue || 0)) ? 'good' as const : 'warning' as const,
       trend: 'up' as const,
@@ -290,8 +298,9 @@ export const calculateRealKPIs = (actualData: any, budgetData: any) => {
     {
       id: 'domestic-revenue',
       name: 'Domestic Revenue',
-      value: actual.domesticRevenue || 0,
-      target: budget.domesticRevenue || 0,
+      value: metricValue(presentAmount(actual.domesticRevenue)),
+      formattedValue: money(presentAmount(actual.domesticRevenue)),
+      target: metricValue(presentAmount(budget.domesticRevenue)),
       variance: ((actual.domesticRevenue || 0) - (budget.domesticRevenue || 0)) / (budget.domesticRevenue || 1) * 100,
       status: ((actual.domesticRevenue || 0) >= (budget.domesticRevenue || 0)) ? 'good' as const : 'warning' as const,
       trend: 'up' as const,
@@ -300,8 +309,9 @@ export const calculateRealKPIs = (actualData: any, budgetData: any) => {
     {
       id: 'export-revenue',
       name: 'Export Revenue',
-      value: actual.exportRevenue || 0,
-      target: budget.exportRevenue || 0,
+      value: metricValue(presentAmount(actual.exportRevenue)),
+      formattedValue: money(presentAmount(actual.exportRevenue)),
+      target: metricValue(presentAmount(budget.exportRevenue)),
       variance: ((actual.exportRevenue || 0) - (budget.exportRevenue || 0)) / (budget.exportRevenue || 1) * 100,
       status: ((actual.exportRevenue || 0) >= (budget.exportRevenue || 0)) ? 'good' as const : 'warning' as const,
       trend: 'up' as const,
@@ -310,8 +320,9 @@ export const calculateRealKPIs = (actualData: any, budgetData: any) => {
     {
       id: 'service-revenue',
       name: 'Service Revenue',
-      value: actual.serviceRevenue || 0,
-      target: budget.serviceRevenue || 0,
+      value: metricValue(presentAmount(actual.serviceRevenue)),
+      formattedValue: money(presentAmount(actual.serviceRevenue)),
+      target: metricValue(presentAmount(budget.serviceRevenue)),
       variance: ((actual.serviceRevenue || 0) - (budget.serviceRevenue || 0)) / (budget.serviceRevenue || 1) * 100,
       status: ((actual.serviceRevenue || 0) >= (budget.serviceRevenue || 0)) ? 'good' as const : 'warning' as const,
       trend: 'up' as const,
@@ -319,154 +330,188 @@ export const calculateRealKPIs = (actualData: any, budgetData: any) => {
     }
   ];
 
-  // Profitability KPIs
-  const grossProfit = (actual.totalRevenue || 0) - (actual.costOfGoodsSold || 0);
-  const grossMargin = (actual.totalRevenue || 0) > 0 ? (grossProfit / actual.totalRevenue) * 100 : 0;
-  const netProfit = grossProfit - (actual.totalOperatingExpenses || 0);
-  const netMargin = (actual.totalRevenue || 0) > 0 ? (netProfit / actual.totalRevenue) * 100 : 0;
-  const ebitda = netProfit + (actual.depreciation || 0) + (actual.interestExpense || 0);
+  // Profitability KPIs. Missing COGS or operating expenses stay unavailable rather than becoming zero.
+  const actualRevenue = presentAmount(actual.totalRevenue);
+  const budgetRevenue = presentAmount(budget.totalRevenue);
+  const actualCogs = presentAmount(actual.costOfGoodsSold);
+  const budgetCogs = presentAmount(budget.costOfGoodsSold);
+  const grossProfit = actualRevenue !== null && actualCogs !== null ? actualRevenue - actualCogs : null;
+  const grossMargin = actualRevenue && grossProfit !== null ? (grossProfit / actualRevenue) * 100 : null;
+  const netProfit = grossProfit !== null && actualOperatingExpenses !== null ? grossProfit - actualOperatingExpenses : null;
+  const netMargin = actualRevenue && netProfit !== null ? (netProfit / actualRevenue) * 100 : null;
+  const depreciation = presentAmount(actual.depreciation);
+  const interest = presentAmount(actual.interestExpense);
+  const ebitda = netProfit === null ? null : netProfit + (depreciation ?? 0) + (interest ?? 0);
 
-  const budgetGrossProfit = (budget.totalRevenue || 0) - (budget.costOfGoodsSold || 0);
-  const budgetGrossMargin = (budget.totalRevenue || 0) > 0 ? (budgetGrossProfit / budget.totalRevenue) * 100 : 0;
-  const budgetNetProfit = budgetGrossProfit - (budget.totalOperatingExpenses || 0);
-  const budgetNetMargin = (budget.totalRevenue || 0) > 0 ? (budgetNetProfit / budget.totalRevenue) * 100 : 0;
+  const budgetGrossProfit = budgetRevenue !== null && budgetCogs !== null ? budgetRevenue - budgetCogs : null;
+  const budgetGrossMargin = budgetRevenue && budgetGrossProfit !== null ? (budgetGrossProfit / budgetRevenue) * 100 : null;
+  const budgetNetProfit = budgetGrossProfit !== null && budgetOperatingExpenses !== null ? budgetGrossProfit - budgetOperatingExpenses : null;
+  const budgetNetMargin = budgetRevenue && budgetNetProfit !== null ? (budgetNetProfit / budgetRevenue) * 100 : null;
 
   const profitabilityKPIs = [
     {
       id: 'gross-margin',
       name: 'Gross Margin %',
-      value: grossMargin,
-      target: budgetGrossMargin,
-      variance: grossMargin - budgetGrossMargin,
-      status: (grossMargin >= budgetGrossMargin) ? 'good' as const : 'warning' as const,
+      value: metricValue(grossMargin),
+      formattedValue: grossMargin === null ? 'Unavailable' : `${grossMargin.toFixed(1)}%`,
+      target: metricValue(budgetGrossMargin),
+      variance: grossMargin !== null && budgetGrossMargin !== null ? grossMargin - budgetGrossMargin : Number.NaN,
+      status: (grossMargin !== null && budgetGrossMargin !== null && grossMargin >= budgetGrossMargin) ? 'good' as const : 'warning' as const,
       trend: 'up' as const,
       unit: 'percentage' as const
     },
     {
       id: 'net-margin',
       name: 'Net Margin %',
-      value: netMargin,
-      target: budgetNetMargin,
-      variance: netMargin - budgetNetMargin,
-      status: (netMargin >= budgetNetMargin) ? 'good' as const : 'warning' as const,
+      value: metricValue(netMargin),
+      formattedValue: netMargin === null ? 'Unavailable' : `${netMargin.toFixed(1)}%`,
+      target: metricValue(budgetNetMargin),
+      variance: netMargin !== null && budgetNetMargin !== null ? netMargin - budgetNetMargin : Number.NaN,
+      status: (netMargin !== null && budgetNetMargin !== null && netMargin >= budgetNetMargin) ? 'good' as const : 'warning' as const,
       trend: 'up' as const,
       unit: 'percentage' as const
     },
     {
       id: 'ebitda',
       name: 'EBITDA',
-      value: ebitda,
-      target: (budget.totalRevenue || 0) * 0.20, // Assume 20% target
-      variance: (ebitda - ((budget.totalRevenue || 0) * 0.20)) / ((budget.totalRevenue || 0) * 0.20) * 100,
-      status: (ebitda >= (budget.totalRevenue || 0) * 0.15) ? 'good' as const : 'warning' as const,
+      value: metricValue(ebitda),
+      formattedValue: money(ebitda),
+      target: budgetRevenue !== null ? budgetRevenue * 0.20 : Number.NaN,
+      variance: ebitda !== null && budgetRevenue ? (ebitda - budgetRevenue * 0.20) / (budgetRevenue * 0.20) * 100 : Number.NaN,
+      status: (ebitda !== null && budgetRevenue !== null && ebitda >= budgetRevenue * 0.15) ? 'good' as const : 'warning' as const,
+      subLabel: 'Target is an explicit 20% scenario assumption, not a budget actual',
       trend: 'up' as const,
       unit: 'currency' as const
     },
     {
       id: 'operating-expenses',
       name: 'Operating Expense Ratio',
-      value: (actual.totalRevenue || 0) > 0 ? ((actual.totalOperatingExpenses || 0) / actual.totalRevenue) * 100 : 0,
-      target: (budget.totalRevenue || 0) > 0 ? ((budget.totalOperatingExpenses || 0) / budget.totalRevenue) * 100 : 0,
-      variance: ((actual.totalOperatingExpenses || 0) / (actual.totalRevenue || 1) * 100) - ((budget.totalOperatingExpenses || 0) / (budget.totalRevenue || 1) * 100),
-      status: (((actual.totalOperatingExpenses || 0) / (actual.totalRevenue || 1)) <= ((budget.totalOperatingExpenses || 0) / (budget.totalRevenue || 1))) ? 'good' as const : 'warning' as const,
+      value: actualRevenue && actualOperatingExpenses !== null ? (actualOperatingExpenses / actualRevenue) * 100 : Number.NaN,
+      formattedValue: actualRevenue && actualOperatingExpenses !== null ? `${((actualOperatingExpenses / actualRevenue) * 100).toFixed(1)}%` : 'Unavailable',
+      target: budgetRevenue && budgetOperatingExpenses !== null ? (budgetOperatingExpenses / budgetRevenue) * 100 : Number.NaN,
+      variance: actualRevenue && budgetRevenue && actualOperatingExpenses !== null && budgetOperatingExpenses !== null
+        ? (actualOperatingExpenses / actualRevenue) * 100 - (budgetOperatingExpenses / budgetRevenue) * 100
+        : Number.NaN,
+      status: actualRevenue && budgetRevenue && actualOperatingExpenses !== null && budgetOperatingExpenses !== null && (actualOperatingExpenses / actualRevenue) <= (budgetOperatingExpenses / budgetRevenue) ? 'good' as const : 'warning' as const,
+      operatingExpenses: actualOperatingExpenses,
+      budgetOperatingExpenses,
       trend: 'down' as const,
       unit: 'percentage' as const
     }
   ];
 
-  // Liquidity KPIs
-  const currentRatio = (actual.accountsPayable || 1) > 0 ? ((actual.cashAndEquivalents || 0) + (actual.accountsReceivable || 0)) / (actual.accountsPayable || 1) : 0;
-  const quickRatio = (actual.accountsPayable || 1) > 0 ? (actual.cashAndEquivalents || 0) / (actual.accountsPayable || 1) : 0;
-  const dso = (actual.totalRevenue || 1) > 0 ? ((actual.accountsReceivable || 0) / (actual.totalRevenue || 1)) * 365 : 0;
-  const dpo = (actual.costOfGoodsSold || 1) > 0 ? ((actual.accountsPayable || 0) / (actual.costOfGoodsSold || 1)) * 365 : 0;
+  // Liquidity KPIs. Missing balances stay unavailable.
+  const cash = presentAmount(actual.cashAndEquivalents);
+  const receivables = presentAmount(actual.accountsReceivable);
+  const payables = presentAmount(actual.accountsPayable);
+  const inventory = presentAmount(actual.inventory);
+  const currentRatio = cash !== null && receivables !== null && payables !== null && payables !== 0 ? (cash + receivables) / payables : null;
+  const quickRatio = cash !== null && payables !== null && payables !== 0 ? cash / payables : null;
+  const dso = actualRevenue && receivables !== null ? (receivables / actualRevenue) * 365 : null;
+  const dpo = actualCogs && payables !== null ? (payables / actualCogs) * 365 : null;
+  const workingCapital = cash !== null && receivables !== null && inventory !== null && payables !== null
+    ? cash + receivables + inventory - payables
+    : null;
 
   const liquidityKPIs = [
     {
       id: 'cash-position',
       name: 'Cash & Equivalents',
-      value: actual.cashAndEquivalents || 0,
-      target: budget.cashAndEquivalents || (actual.totalRevenue || 0) * 0.15, // 15% of revenue target
-      variance: ((actual.cashAndEquivalents || 0) - (budget.cashAndEquivalents || 0)) / (budget.cashAndEquivalents || 1) * 100,
-      status: (actual.cashAndEquivalents || 0) >= (budget.cashAndEquivalents || 0) ? 'good' as const : 'warning' as const,
+      value: metricValue(cash),
+      formattedValue: money(cash),
+      target: metricValue(presentAmount(budget.cashAndEquivalents)),
+      variance: cash !== null && presentAmount(budget.cashAndEquivalents) !== null
+        ? (cash - (presentAmount(budget.cashAndEquivalents) as number)) / ((presentAmount(budget.cashAndEquivalents) as number) || 1) * 100
+        : Number.NaN,
+      status: cash !== null && presentAmount(budget.cashAndEquivalents) !== null && cash >= (presentAmount(budget.cashAndEquivalents) as number) ? 'good' as const : 'warning' as const,
       trend: 'up' as const,
       unit: 'currency' as const
     },
     {
       id: 'current-ratio',
       name: 'Current Ratio',
-      value: currentRatio,
+      value: metricValue(currentRatio),
+      formattedValue: currentRatio === null ? 'Unavailable' : `${currentRatio.toFixed(1)}x`,
       target: 1.5,
-      variance: ((currentRatio - 1.5) / 1.5) * 100,
-      status: currentRatio >= 1.2 ? 'good' as const : 'warning' as const,
+      variance: currentRatio === null ? Number.NaN : ((currentRatio - 1.5) / 1.5) * 100,
+      status: currentRatio !== null && currentRatio >= 1.2 ? 'good' as const : 'warning' as const,
       trend: 'stable' as const,
       unit: 'ratio' as const
     },
     {
       id: 'quick-ratio',
       name: 'Quick Ratio',
-      value: quickRatio,
+      value: metricValue(quickRatio),
+      formattedValue: quickRatio === null ? 'Unavailable' : `${quickRatio.toFixed(1)}x`,
       target: 1.0,
-      variance: ((quickRatio - 1.0) / 1.0) * 100,
-      status: quickRatio >= 0.8 ? 'good' as const : 'warning' as const,
+      variance: quickRatio === null ? Number.NaN : ((quickRatio - 1.0) / 1.0) * 100,
+      status: quickRatio !== null && quickRatio >= 0.8 ? 'good' as const : 'warning' as const,
       trend: 'stable' as const,
       unit: 'ratio' as const
     },
     {
       id: 'working-capital',
       name: 'Working Capital',
-      value: ((actual.cashAndEquivalents || 0) + (actual.accountsReceivable || 0) + (actual.inventory || 0)) - (actual.accountsPayable || 0),
-      target: ((budget.cashAndEquivalents || 0) + (budget.accountsReceivable || 0) + (budget.inventory || 0)) - (budget.accountsPayable || 0),
-      variance: ((((actual.cashAndEquivalents || 0) + (actual.accountsReceivable || 0) + (actual.inventory || 0)) - (actual.accountsPayable || 0)) - (((budget.cashAndEquivalents || 0) + (budget.accountsReceivable || 0) + (budget.inventory || 0)) - (budget.accountsPayable || 0))) / (((budget.cashAndEquivalents || 0) + (budget.accountsReceivable || 0) + (budget.inventory || 0)) - (budget.accountsPayable || 0) || 1) * 100,
-      status: ((((actual.cashAndEquivalents || 0) + (actual.accountsReceivable || 0) + (actual.inventory || 0)) - (actual.accountsPayable || 0)) >= (((budget.cashAndEquivalents || 0) + (budget.accountsReceivable || 0) + (budget.inventory || 0)) - (budget.accountsPayable || 0))) ? 'good' as const : 'warning' as const,
+      value: metricValue(workingCapital),
+      formattedValue: money(workingCapital),
+      target: Number.NaN,
+      variance: Number.NaN,
+      status: workingCapital !== null && workingCapital >= 0 ? 'good' as const : 'warning' as const,
       trend: 'up' as const,
       unit: 'currency' as const
     }
   ];
 
   // Efficiency KPIs
-  const assetTurnover = (actual.totalAssets || 1) > 0 ? (actual.totalRevenue || 0) / (actual.totalAssets || 1) : 0;
-  const roa = (actual.totalAssets || 1) > 0 ? (netProfit / (actual.totalAssets || 1)) * 100 : 0;
-  const _roe = (actual.equity || 1) > 0 ? (netProfit / (actual.equity || 1)) * 100 : 0;
+  const assets = presentAmount(actual.totalAssets);
+  const assetTurnover = assets && actualRevenue !== null ? actualRevenue / assets : null;
+  const roa = assets && netProfit !== null ? (netProfit / assets) * 100 : null;
+  const equity = presentAmount(actual.equity);
+  const _roe = equity && netProfit !== null ? (netProfit / equity) * 100 : null;
   void _roe; // reserved for future ROE KPI card
 
   const efficiencyKPIs = [
     {
       id: 'dso',
       name: 'Days Sales Outstanding',
-      value: dso,
+      value: metricValue(dso),
+      formattedValue: dso === null ? 'Unavailable' : `${Math.round(dso)} days`,
       target: 45,
-      variance: ((dso - 45) / 45) * 100,
-      status: dso <= 60 ? 'good' as const : 'warning' as const,
+      variance: dso === null ? Number.NaN : ((dso - 45) / 45) * 100,
+      status: dso !== null && dso <= 60 ? 'good' as const : 'warning' as const,
       trend: 'down' as const,
       unit: 'days' as const
     },
     {
       id: 'dpo',
       name: 'Days Payable Outstanding',
-      value: dpo,
+      value: metricValue(dpo),
+      formattedValue: dpo === null ? 'Unavailable' : `${Math.round(dpo)} days`,
       target: 38,
-      variance: ((dpo - 38) / 38) * 100,
-      status: dpo >= 30 ? 'good' as const : 'warning' as const,
+      variance: dpo === null ? Number.NaN : ((dpo - 38) / 38) * 100,
+      status: dpo !== null && dpo >= 30 ? 'good' as const : 'warning' as const,
       trend: 'up' as const,
       unit: 'days' as const
     },
     {
       id: 'asset-turnover',
       name: 'Asset Turnover',
-      value: assetTurnover,
+      value: metricValue(assetTurnover),
+      formattedValue: assetTurnover === null ? 'Unavailable' : `${assetTurnover.toFixed(1)}x`,
       target: 1.2,
-      variance: ((assetTurnover - 1.2) / 1.2) * 100,
-      status: assetTurnover >= 1.0 ? 'good' as const : 'warning' as const,
+      variance: assetTurnover === null ? Number.NaN : ((assetTurnover - 1.2) / 1.2) * 100,
+      status: assetTurnover !== null && assetTurnover >= 1.0 ? 'good' as const : 'warning' as const,
       trend: 'up' as const,
       unit: 'ratio' as const
     },
     {
       id: 'roa',
       name: 'Return on Assets %',
-      value: roa,
+      value: metricValue(roa),
+      formattedValue: roa === null ? 'Unavailable' : `${roa.toFixed(1)}%`,
       target: 12,
-      variance: roa - 12,
-      status: roa >= 10 ? 'good' as const : 'warning' as const,
+      variance: roa === null ? Number.NaN : roa - 12,
+      status: roa !== null && roa >= 10 ? 'good' as const : 'warning' as const,
       trend: 'up' as const,
       unit: 'percentage' as const
     }
@@ -759,8 +804,8 @@ export const convertBudgetToLineItems = (budgetData: any) => {
 export const generateForecastFromReal = (actualData: any, budgetData: any, monthlyData: any) => {
   if (!actualData || !budgetData) return { revenue: [], expenses: [] };
 
-  const budget = budgetData;
-  const actual = actualData;
+  const budget = withMappedExpenseCategories(budgetData, 'budget') || budgetData;
+  const actual = withMappedExpenseCategories(actualData, 'actual') || actualData;
   const MONTH_KEYS = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
   const months    = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 
@@ -852,13 +897,30 @@ export const generateForecastFromReal = (actualData: any, budgetData: any, month
     };
   });
 
+  if (actual.mixedExpenseCurrency || budget.mixedExpenseCurrency) {
+    return {
+      revenue: revenueForecast,
+      expenses: [{
+        category: 'Operating expenses',
+        fy25Actual: null,
+        fy26: null,
+        budget: null,
+        variance: null,
+        variancePct: null,
+        status: 'warning',
+      }],
+    };
+  }
+
   // Expense Forecast — BUG 3 FIX: Use same growth rate as revenue so expenses are projected consistently (avoid 93% margin)
   const totalBudgetExpenses =
     (budget.costOfGoodsSold || 0) + (budget.payroll || 0) + (budget.adminExpenses || 0) +
-    (budget.marketingCosts || 0) + (budget.distributionCosts || 0) + (budget.rentExpense || 0) + (budget.depreciation || 0);
+    (budget.marketingCosts || 0) + (budget.distributionCosts || 0) + (budget.rentExpense || 0) + (budget.depreciation || 0) +
+    (budget.itCosts || 0) + (Array.isArray(budget.unmappedExpenseAccounts) ? (budget.otherExpenses || 0) : 0);
   const totalActualExpenses =
-    (actualData.costOfGoodsSold || 0) + (actualData.payroll || 0) + (actualData.adminExpenses || 0) +
-    (actualData.marketingCosts || 0) + (actualData.distributionCosts || 0) + (actualData.rentExpense || 0) + (actualData.depreciation || 0);
+    (actual.costOfGoodsSold || 0) + (actual.payroll || 0) + (actual.adminExpenses || 0) +
+    (actual.marketingCosts || 0) + (actual.distributionCosts || 0) + (actual.rentExpense || 0) + (actual.depreciation || 0) +
+    (actual.itCosts || 0) + (Array.isArray(actual.unmappedExpenseAccounts) ? (actual.otherExpenses || 0) : 0);
   const expenseGrowthRate = totalBudgetExpenses !== 0
     ? (totalActualExpenses - totalBudgetExpenses) / totalBudgetExpenses
     : 0.05;
@@ -870,8 +932,34 @@ export const generateForecastFromReal = (actualData: any, budgetData: any, month
     { name: 'Marketing & Advertising', actual: actualData.marketingCosts, budget: budget.marketingCosts },
     { name: 'Distribution & Logistics', actual: actualData.distributionCosts, budget: budget.distributionCosts },
     { name: 'Rent & Facilities', actual: actualData.rentExpense, budget: budget.rentExpense },
-    { name: 'Depreciation', actual: actualData.depreciation, budget: budget.depreciation }
-  ];
+    { name: 'Depreciation', actual: actualData.depreciation, budget: budget.depreciation },
+    { name: 'IT & Technology', actual: actual.itCosts, budget: budget.itCosts },
+    { name: 'Unmapped expenses', actual: actual.otherExpenses, budget: budget.otherExpenses },
+  ].filter((cat) => {
+    if (cat.name === 'IT & Technology') return Number(cat.actual || 0) !== 0 || Number(cat.budget || 0) !== 0;
+    if (cat.name === 'Unmapped expenses') return Array.isArray(actual.unmappedExpenseAccounts) && (Number(cat.actual || 0) !== 0 || Number(cat.budget || 0) !== 0 || actual.unmappedExpenseAccounts.length > 0);
+    return true;
+  }).map((cat) => ({
+    ...cat,
+    actual: cat.name === 'Depreciation' ? actual.depreciation : cat.name === 'IT & Technology' || cat.name === 'Unmapped expenses' ? cat.actual : (
+      cat.name === 'Cost of Goods Sold' ? actual.costOfGoodsSold :
+      cat.name === 'Payroll & Benefits' ? actual.payroll :
+      cat.name === 'Administrative Expenses' ? actual.adminExpenses :
+      cat.name === 'Marketing & Advertising' ? actual.marketingCosts :
+      cat.name === 'Distribution & Logistics' ? actual.distributionCosts :
+      cat.name === 'Rent & Facilities' ? actual.rentExpense :
+      cat.actual
+    ),
+    budget: cat.name === 'Depreciation' ? budget.depreciation : cat.name === 'IT & Technology' || cat.name === 'Unmapped expenses' ? cat.budget : (
+      cat.name === 'Cost of Goods Sold' ? budget.costOfGoodsSold :
+      cat.name === 'Payroll & Benefits' ? budget.payroll :
+      cat.name === 'Administrative Expenses' ? budget.adminExpenses :
+      cat.name === 'Marketing & Advertising' ? budget.marketingCosts :
+      cat.name === 'Distribution & Logistics' ? budget.distributionCosts :
+      cat.name === 'Rent & Facilities' ? budget.rentExpense :
+      cat.budget
+    ),
+  }));
 
   const expenseForecast = expenseCategories.map(cat => {
     const budgetExpenses = cat.budget || 0;
@@ -897,23 +985,50 @@ export const generateForecastFromReal = (actualData: any, budgetData: any, month
 };
 
 // Generate board pack sections from real data
+function formatOperatingExpenseAmount(amount: number | null, currency?: string | null): string {
+  if (amount === null) return 'Operating expenses unavailable';
+  return formatFpaAmount(amount, currency);
+}
+
 export const generateBoardPackSections = (actualData: any, budgetData: any) => {
   if (!actualData || !budgetData) return [];
 
-  const actual = actualData;
-  const budget = budgetData;
+  const actual = withMappedExpenseCategories(actualData, 'actual') || actualData;
+  const budget = withMappedExpenseCategories(budgetData, 'budget') || budgetData;
+  const actualOperatingExpenses = resolveOperatingExpenses(actual);
+  const budgetOperatingExpenses = resolveOperatingExpenses({ ...budget, expenseAmountField: 'budget' });
+  const currency = actual.currency || budget.currency || null;
+  const money = (amount: number | null) => formatFpaAmount(amount, currency);
+  const actualRevenue = presentAmount(actual.totalRevenue);
+  const budgetRevenue = presentAmount(budget.totalRevenue);
+  const actualCogs = presentAmount(actual.costOfGoodsSold);
+  const budgetCogs = presentAmount(budget.costOfGoodsSold);
+  const cash = presentAmount(actual.cashAndEquivalents);
+  const receivables = presentAmount(actual.accountsReceivable);
+  const payables = presentAmount(actual.accountsPayable);
+  const inventory = presentAmount(actual.inventory);
+  const assets = presentAmount(actual.totalAssets);
 
-  const grossProfit = (actual.totalRevenue || 0) - (actual.costOfGoodsSold || 0);
-  const grossMargin = actual.totalRevenue > 0 ? (grossProfit / actual.totalRevenue) * 100 : 0;
-  const netProfit = grossProfit - (actual.totalOperatingExpenses || 0);
-  const netMargin = actual.totalRevenue > 0 ? (netProfit / actual.totalRevenue) * 100 : 0;
-  const ebitda = netProfit + (actual.depreciation || 0) + (actual.interestExpense || 0);
+  const grossProfit = actualRevenue !== null && actualCogs !== null ? actualRevenue - actualCogs : null;
+  const grossMargin = actualRevenue && grossProfit !== null ? (grossProfit / actualRevenue) * 100 : null;
+  const netProfit = actualRevenue !== null && actualOperatingExpenses !== null && actualCogs !== null
+    ? actualRevenue - actualCogs - actualOperatingExpenses
+    : null;
+  const netMargin = actualRevenue && netProfit !== null ? (netProfit / actualRevenue) * 100 : null;
+  const ebitda = netProfit === null ? null : netProfit + (presentAmount(actual.depreciation) ?? 0) + (presentAmount(actual.interestExpense) ?? 0);
 
-  const budgetGrossProfit = (budget.totalRevenue || 0) - (budget.costOfGoodsSold || 0);
-  const budgetNetProfit = budgetGrossProfit - (budget.totalOperatingExpenses || 0);
+  const budgetGrossProfit = budgetRevenue !== null && budgetCogs !== null ? budgetRevenue - budgetCogs : null;
+  const budgetNetProfit = budgetRevenue !== null && budgetOperatingExpenses !== null && budgetCogs !== null
+    ? budgetRevenue - budgetCogs - budgetOperatingExpenses
+    : null;
 
-  const revenueVariance = ((actual.totalRevenue || 0) - (budget.totalRevenue || 0)) / (budget.totalRevenue || 1) * 100;
-  const profitVariance = (netProfit - budgetNetProfit) / Math.abs(budgetNetProfit || 1) * 100;
+  const revenueVariance = actualRevenue !== null && budgetRevenue ? ((actualRevenue - budgetRevenue) / budgetRevenue) * 100 : null;
+  const profitVariance = netProfit !== null && budgetNetProfit ? ((netProfit - budgetNetProfit) / Math.abs(budgetNetProfit)) * 100 : null;
+  const workingCapital = cash !== null && receivables !== null && inventory !== null && payables !== null
+    ? cash + receivables + inventory - payables
+    : null;
+  const roa = assets && netProfit !== null ? (netProfit / assets) * 100 : null;
+  const liquidityReady = cash !== null;
 
   const sections = [
     {
@@ -925,27 +1040,27 @@ export const generateBoardPackSections = (actualData: any, budgetData: any) => {
       metrics: [
         {
           label: 'Revenue',
-          value: `₹${((actual.totalRevenue || 0) / 10000000).toFixed(1)}Cr`,
-          change: `${revenueVariance >= 0 ? '+' : ''}${revenueVariance.toFixed(1)}%`,
-          status: revenueVariance >= 0 ? 'positive' : 'negative'
+          value: money(actualRevenue),
+          change: revenueVariance === null ? 'Unavailable' : `${revenueVariance >= 0 ? '+' : ''}${revenueVariance.toFixed(1)}%`,
+          status: revenueVariance !== null && revenueVariance >= 0 ? 'positive' : 'negative'
         },
         {
           label: 'EBITDA',
-          value: `₹${(ebitda / 10000000).toFixed(1)}Cr`,
-          change: `Margin: ${(ebitda / (actual.totalRevenue || 1) * 100).toFixed(1)}%`,
-          status: 'positive'
+          value: money(ebitda),
+          change: ebitda !== null && actualRevenue ? `Margin: ${(ebitda / actualRevenue * 100).toFixed(1)}%` : 'Unavailable',
+          status: ebitda === null ? 'neutral' : 'positive'
         },
         {
           label: 'Net Profit',
-          value: `₹${(netProfit / 10000000).toFixed(1)}Cr`,
-          change: `${profitVariance >= 0 ? '+' : ''}${profitVariance.toFixed(1)}%`,
-          status: profitVariance >= 0 ? 'positive' : 'negative'
+          value: money(netProfit),
+          change: profitVariance === null ? 'Unavailable' : `${profitVariance >= 0 ? '+' : ''}${profitVariance.toFixed(1)}%`,
+          status: profitVariance !== null && profitVariance >= 0 ? 'positive' : 'negative'
         },
         {
           label: 'Cash Position',
-          value: `₹${((actual.cashAndEquivalents || 0) / 10000000).toFixed(1)}Cr`,
-          change: 'Strong liquidity',
-          status: 'positive'
+          value: money(cash),
+          change: liquidityReady ? (cash !== null && cash > 0 ? 'Cash balance available' : 'Cash balance recorded') : 'Liquidity unavailable',
+          status: liquidityReady ? 'neutral' : 'warning'
         }
       ]
     },
@@ -958,27 +1073,27 @@ export const generateBoardPackSections = (actualData: any, budgetData: any) => {
       metrics: [
         {
           label: 'Total Revenue',
-          value: `₹${((actual.totalRevenue || 0) / 10000000).toFixed(2)}Cr`,
-          change: `vs Budget: ${revenueVariance >= 0 ? '+' : ''}${revenueVariance.toFixed(1)}%`,
-          status: revenueVariance >= 0 ? 'positive' : 'negative'
+          value: money(actualRevenue),
+          change: revenueVariance === null ? 'Unavailable' : `vs Budget: ${revenueVariance >= 0 ? '+' : ''}${revenueVariance.toFixed(1)}%`,
+          status: revenueVariance !== null && revenueVariance >= 0 ? 'positive' : 'negative'
         },
         {
           label: 'Gross Profit',
-          value: `₹${(grossProfit / 10000000).toFixed(2)}Cr`,
-          change: `Margin: ${grossMargin.toFixed(1)}%`,
-          status: 'positive'
+          value: money(grossProfit),
+          change: grossMargin === null ? 'Unavailable' : `Margin: ${grossMargin.toFixed(1)}%`,
+          status: grossProfit === null ? 'neutral' : 'positive'
         },
         {
           label: 'Operating Expenses',
-          value: `₹${((actual.totalOperatingExpenses || 0) / 10000000).toFixed(2)}Cr`,
-          change: `${((actual.totalOperatingExpenses || 0) / (actual.totalRevenue || 1) * 100).toFixed(1)}% of Revenue`,
+          value: formatOperatingExpenseAmount(actualOperatingExpenses, actual.currency),
+          change: actualOperatingExpenses !== null && actualRevenue ? `${(actualOperatingExpenses / actualRevenue * 100).toFixed(1)}% of Revenue` : 'Unavailable',
           status: 'neutral'
         },
         {
           label: 'Net Margin',
-          value: `${netMargin.toFixed(1)}%`,
-          change: `vs Budget: ${(netMargin - (budgetNetProfit / (budget.totalRevenue || 1) * 100)).toFixed(1)}pp`,
-          status: netMargin >= 10 ? 'positive' : 'warning'
+          value: netMargin === null ? 'Unavailable' : `${netMargin.toFixed(1)}%`,
+          change: netMargin === null || budgetNetProfit === null || !budgetRevenue ? 'Unavailable' : `vs Budget: ${(netMargin - (budgetNetProfit / budgetRevenue * 100)).toFixed(1)}pp`,
+          status: netMargin !== null && netMargin >= 10 ? 'positive' : 'warning'
         }
       ]
     },
@@ -991,21 +1106,21 @@ export const generateBoardPackSections = (actualData: any, budgetData: any) => {
       metrics: [
         {
           label: 'Revenue Variance',
-          value: `₹${(((actual.totalRevenue || 0) - (budget.totalRevenue || 0)) / 10000000).toFixed(2)}Cr`,
-          change: `${revenueVariance >= 0 ? '+' : ''}${revenueVariance.toFixed(1)}%`,
-          status: revenueVariance >= 0 ? 'positive' : 'negative'
+          value: actualRevenue === null || budgetRevenue === null ? 'Unavailable' : money(actualRevenue - budgetRevenue),
+          change: revenueVariance === null ? 'Unavailable' : `${revenueVariance >= 0 ? '+' : ''}${revenueVariance.toFixed(1)}%`,
+          status: revenueVariance !== null && revenueVariance >= 0 ? 'positive' : 'negative'
         },
         {
           label: 'COGS Variance',
-          value: `₹${(((actual.costOfGoodsSold || 0) - (budget.costOfGoodsSold || 0)) / 10000000).toFixed(2)}Cr`,
-          change: `${(((actual.costOfGoodsSold || 0) - (budget.costOfGoodsSold || 0)) / (budget.costOfGoodsSold || 1) * 100).toFixed(1)}%`,
-          status: (actual.costOfGoodsSold || 0) <= (budget.costOfGoodsSold || 0) ? 'positive' : 'negative'
+          value: actualCogs === null || budgetCogs === null ? 'Unavailable' : money(actualCogs - budgetCogs),
+          change: actualCogs === null || budgetCogs === null ? 'Unavailable' : `${(((actualCogs - budgetCogs) / (budgetCogs || 1)) * 100).toFixed(1)}%`,
+          status: actualCogs !== null && budgetCogs !== null && actualCogs <= budgetCogs ? 'positive' : 'negative'
         },
         {
           label: 'OpEx Variance',
-          value: `₹${(((actual.totalOperatingExpenses || 0) - (budget.totalOperatingExpenses || 0)) / 10000000).toFixed(2)}Cr`,
-          change: `${(((actual.totalOperatingExpenses || 0) - (budget.totalOperatingExpenses || 0)) / (budget.totalOperatingExpenses || 1) * 100).toFixed(1)}%`,
-          status: (actual.totalOperatingExpenses || 0) <= (budget.totalOperatingExpenses || 0) ? 'positive' : 'negative'
+          value: actualOperatingExpenses === null || budgetOperatingExpenses === null ? 'Operating expenses unavailable' : formatOperatingExpenseAmount(actualOperatingExpenses - budgetOperatingExpenses, actual.currency || budget.currency),
+          change: actualOperatingExpenses === null || budgetOperatingExpenses === null ? 'Unavailable' : `${(((actualOperatingExpenses - budgetOperatingExpenses) / (budgetOperatingExpenses || 1)) * 100).toFixed(1)}%`,
+          status: actualOperatingExpenses !== null && budgetOperatingExpenses !== null && actualOperatingExpenses <= budgetOperatingExpenses ? 'positive' : 'negative'
         }
       ]
     },
@@ -1018,27 +1133,27 @@ export const generateBoardPackSections = (actualData: any, budgetData: any) => {
       metrics: [
         {
           label: 'Cash & Equivalents',
-          value: `₹${((actual.cashAndEquivalents || 0) / 10000000).toFixed(2)}Cr`,
-          change: 'Strong position',
-          status: 'positive'
+          value: money(cash),
+          change: cash === null ? 'Unavailable' : 'Cash balance available',
+          status: cash === null ? 'warning' : 'neutral'
         },
         {
           label: 'Accounts Receivable',
-          value: `₹${((actual.accountsReceivable || 0) / 10000000).toFixed(2)}Cr`,
-          change: `DSO: ${((actual.accountsReceivable || 0) / ((actual.totalRevenue || 1) / 365)).toFixed(0)} days`,
+          value: money(receivables),
+          change: receivables === null || !actualRevenue ? 'Unavailable' : `DSO: ${(receivables / (actualRevenue / 365)).toFixed(0)} days`,
           status: 'neutral'
         },
         {
           label: 'Accounts Payable',
-          value: `₹${((actual.accountsPayable || 0) / 10000000).toFixed(2)}Cr`,
-          change: `DPO: ${((actual.accountsPayable || 0) / ((actual.costOfGoodsSold || 1) / 365)).toFixed(0)} days`,
+          value: money(payables),
+          change: payables === null || !actualCogs ? 'Unavailable' : `DPO: ${(payables / (actualCogs / 365)).toFixed(0)} days`,
           status: 'neutral'
         },
         {
           label: 'Working Capital',
-          value: `₹${(((actual.cashAndEquivalents || 0) + (actual.accountsReceivable || 0) + (actual.inventory || 0) - (actual.accountsPayable || 0)) / 10000000).toFixed(2)}Cr`,
-          change: 'Adequate',
-          status: 'positive'
+          value: money(workingCapital),
+          change: workingCapital === null ? 'Unavailable' : 'Working capital calculated from available balances',
+          status: workingCapital === null ? 'warning' : 'neutral'
         }
       ]
     },
@@ -1051,27 +1166,27 @@ export const generateBoardPackSections = (actualData: any, budgetData: any) => {
       metrics: [
         {
           label: 'Gross Margin %',
-          value: `${grossMargin.toFixed(1)}%`,
-          change: 'Target: 50%',
-          status: grossMargin >= 50 ? 'positive' : 'warning'
+          value: grossMargin === null ? 'Unavailable' : `${grossMargin.toFixed(1)}%`,
+          change: 'Assumption target: 50%',
+          status: grossMargin !== null && grossMargin >= 50 ? 'positive' : 'warning'
         },
         {
           label: 'EBITDA Margin %',
-          value: `${(ebitda / (actual.totalRevenue || 1) * 100).toFixed(1)}%`,
-          change: 'Target: 20%',
-          status: (ebitda / (actual.totalRevenue || 1) * 100) >= 20 ? 'positive' : 'warning'
+          value: ebitda !== null && actualRevenue ? `${(ebitda / actualRevenue * 100).toFixed(1)}%` : 'Unavailable',
+          change: 'Assumption target: 20%',
+          status: ebitda !== null && actualRevenue && (ebitda / actualRevenue * 100) >= 20 ? 'positive' : 'warning'
         },
         {
           label: 'Net Margin %',
-          value: `${netMargin.toFixed(1)}%`,
-          change: 'Target: 15%',
-          status: netMargin >= 15 ? 'positive' : 'warning'
+          value: netMargin === null ? 'Unavailable' : `${netMargin.toFixed(1)}%`,
+          change: 'Assumption target: 15%',
+          status: netMargin !== null && netMargin >= 15 ? 'positive' : 'warning'
         },
         {
           label: 'ROA %',
-          value: `${((actual.totalAssets || 0) > 0 ? (netProfit / actual.totalAssets * 100) : 0).toFixed(1)}%`,
-          change: 'Target: 12%',
-          status: ((actual.totalAssets || 0) > 0 ? (netProfit / actual.totalAssets * 100) : 0) >= 12 ? 'positive' : 'warning'
+          value: roa === null ? 'Unavailable' : `${roa.toFixed(1)}%`,
+          change: 'Assumption target: 12%',
+          status: roa !== null && roa >= 12 ? 'positive' : 'warning'
         }
       ]
     }
@@ -1185,11 +1300,27 @@ export function buildFpaStorageFromPlRows(
 ) {
   const usable = filterUsablePlRows(rows);
   const source = usable.length > 0 ? usable : rows.filter((r) => !isFpaMasterJunkRow(r));
+  const amountOrNull = (value: unknown): number | null => {
+    if (value === null || value === undefined || value === '') return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  };
+  const annualOrMonthly = (annual: unknown, monthly: unknown): number | null => {
+    const annualAmount = amountOrNull(annual);
+    if (annualAmount !== null) return annualAmount;
+    if (!Array.isArray(monthly) || monthly.length === 0) return null;
+    const values = monthly.map((v) => amountOrNull(v));
+    if (values.some((v) => v === null)) return null;
+    return (values as number[]).reduce((sum, v) => sum + v, 0);
+  };
+
   const lineItems = source.map((r: any) => ({
     account: r.account_name,
     category: r.account_name,
-    budget: Number(r.annual_budget || 0),
-    actual: Number(r.annual_actual || 0),
+    sourceCategory: r.category || undefined,
+    sourceDepartment: r.department || undefined,
+    budget: annualOrMonthly(r.annual_budget, r.monthly_budgets),
+    actual: annualOrMonthly(r.annual_actual, r.monthly_actuals),
     monthly: (() => {
       const o: Record<string, number> = {};
       FPA_MONTH_KEYS.forEach((k, i) => {
@@ -1214,71 +1345,76 @@ export function buildFpaStorageFromPlRows(
 
   const totalRevAct = lineItems
     .filter((r: any) => r.accountType === 'income')
-    .reduce((s: number, r: any) => s + r.actual, 0);
+    .reduce((s: number, r: any) => s + (typeof r.actual === 'number' ? r.actual : 0), 0);
   const totalExpAct = lineItems
     .filter((r: any) => r.accountType === 'expense')
-    .reduce((s: number, r: any) => s + r.actual, 0);
+    .reduce((s: number, r: any) => s + (typeof r.actual === 'number' ? r.actual : 0), 0);
   const totalRevBud = lineItems
     .filter((r: any) => r.accountType === 'income')
-    .reduce((s: number, r: any) => s + r.budget, 0);
+    .reduce((s: number, r: any) => s + (typeof r.budget === 'number' ? r.budget : 0), 0);
   const totalExpBud = lineItems
     .filter((r: any) => r.accountType === 'expense')
-    .reduce((s: number, r: any) => s + r.budget, 0);
-  const openingCash = source.find((r: any) => Number(r.opening_cash || 0) > 0)?.opening_cash || 0;
+    .reduce((s: number, r: any) => s + (typeof r.budget === 'number' ? r.budget : 0), 0);
+  const openingCashRow = source.find((r: any) => r.opening_cash !== null && r.opening_cash !== undefined && r.opening_cash !== '');
+  const openingCash = openingCashRow ? amountOrNull(openingCashRow.opening_cash) : null;
+  const currenciesForLines = [...new Set(source.map((r: any) => String(r.currency || '').toUpperCase()).filter(Boolean))];
+  const lineCurrency = currenciesForLines.length === 1 ? currenciesForLines[0] : undefined;
+  const lineItemsWithCurrency = lineItems.map((item: any, index: number) => ({
+    ...item,
+    currency: String(source[index]?.currency || lineCurrency || '').toUpperCase() || undefined,
+  }));
 
-  const actualPayload = {
+  const actualPayload = withMappedExpenseCategories({
     totalRevenue: totalRevAct,
     totalExpenses: totalExpAct,
     netProfit: totalRevAct - totalExpAct,
     ebitda: (totalRevAct - totalExpAct) * 1.15,
     cashAndEquivalents: openingCash,
     rowCount: source.length,
-    lineItems,
+    lineItems: lineItemsWithCurrency,
+    currency: lineCurrency,
+    fileName: options?.fileName || 'master_upload',
+    sourceKind: 'master_pl',
+    sourceLabel: 'Master P&L',
+    period: 'Annual total',
     uploadedAt: new Date().toISOString(),
-  };
-  const budgetPayload = {
+  }, 'actual');
+  const budgetPayload = withMappedExpenseCategories({
     totalRevenue: totalRevBud,
     totalExpenses: totalExpBud,
     netProfit: totalRevBud - totalExpBud,
     ebitda: (totalRevBud - totalExpBud) * 1.15,
     cashAndEquivalents: openingCash,
     rowCount: source.length,
-    lineItems,
+    lineItems: lineItemsWithCurrency,
+    currency: lineCurrency,
+    fileName: options?.fileName || 'master_upload',
+    sourceKind: 'master_pl',
+    sourceLabel: 'Master P&L',
+    period: 'Annual total',
+    expenseAmountField: 'budget',
     uploadedAt: new Date().toISOString(),
-  };
+  }, 'budget');
+  const mappedActual = actualPayload as Record<string, any> | null | undefined;
   const scenarioPayload = {
     totalRevenue: totalRevAct,
-    domesticRevenue: totalRevAct * 0.7,
-    exportRevenue: totalRevAct * 0.2,
-    serviceRevenue: totalRevAct * 0.1,
-    costOfGoodsSold:
-      lineItems
-        .filter((r: any) => /cogs|cost.of.rev/i.test(r.account))
-        .reduce((s: number, r: any) => s + r.actual, 0) || totalExpAct * 0.35,
-    payroll:
-      lineItems
-        .filter((r: any) => /salary|payroll|staff/i.test(r.account))
-        .reduce((s: number, r: any) => s + r.actual, 0) || totalExpAct * 0.4,
-    adminExpenses:
-      lineItems
-        .filter((r: any) => /admin|overhead/i.test(r.account))
-        .reduce((s: number, r: any) => s + r.actual, 0) || totalExpAct * 0.1,
-    distributionCosts: 0,
-    marketingCosts:
-      lineItems
-        .filter((r: any) => /marketing/i.test(r.account))
-        .reduce((s: number, r: any) => s + r.actual, 0) || totalExpAct * 0.08,
-    rentExpense: 0,
-    depreciation: 0,
-    interestExpense: 0,
-    otherExpenses: 0,
-    totalOperatingExpenses: totalExpAct,
+    costOfGoodsSold: mappedActual?.costOfGoodsSold ?? null,
+    payroll: mappedActual?.payroll ?? null,
+    adminExpenses: mappedActual?.adminExpenses ?? null,
+    distributionCosts: mappedActual?.distributionCosts ?? null,
+    marketingCosts: mappedActual?.marketingCosts ?? null,
+    rentExpense: mappedActual?.rentExpense ?? null,
+    depreciation: mappedActual?.depreciation ?? null,
+    itCosts: mappedActual?.itCosts ?? null,
+    otherExpenses: mappedActual?.otherExpenses ?? null,
+    totalOperatingExpenses: mappedActual?.totalOperatingExpenses ?? totalExpAct,
     cashAndEquivalents: openingCash,
-    totalCurrentAssets: openingCash * 2.5,
-    totalAssets: openingCash * 5,
-    totalCurrentLiabilities: totalExpAct * 0.15,
-    totalLiabilities: totalExpAct * 0.3,
-    totalEquity: openingCash * 3,
+    currency: lineCurrency,
+    sourceKind: 'master_pl',
+    sourceLabel: 'Master P&L',
+    period: 'Annual total',
+    revenueSplitAvailable: false,
+    balanceSheetAssumptions: false,
     fileName: options?.fileName || 'master_upload',
     uploadedAt: new Date().toISOString(),
   };
@@ -1286,32 +1422,45 @@ export function buildFpaStorageFromPlRows(
   const currencies = [...new Set(source.map((r: any) => String(r.currency || '').toUpperCase()).filter(Boolean))];
   const currency =
     options?.currency ||
-    (currencies.includes('AED') ? 'AED' : currencies.includes('INR') ? 'INR' : currencies[0] || 'AED');
+    (currencies.length === 1 ? currencies[0] : currencies.includes('AED') && currencies.length === 1 ? 'AED' : currencies[0] || '');
 
   return { actualPayload, budgetPayload, scenarioPayload, currency };
 }
 
-export function persistFpaMasterPayloads(payloads: {
-  actualPayload: any;
-  budgetPayload: any;
-  scenarioPayload: any;
-  currency: string;
-}) {
+export function persistFpaMasterPayloads(
+  payloads: {
+    actualPayload: any;
+    budgetPayload: any;
+    scenarioPayload: any;
+    currency: string;
+  },
+  options?: { overwrite?: boolean },
+) {
   const { actualPayload, budgetPayload, scenarioPayload, currency } = payloads;
-  localStorage.setItem('fpa_actual', JSON.stringify(actualPayload));
-  localStorage.setItem('fpa_actual_tb', JSON.stringify(actualPayload));
-  localStorage.setItem('fpa_budget', JSON.stringify(budgetPayload));
-  localStorage.setItem('fpa_budget_tb', JSON.stringify(budgetPayload));
-  localStorage.setItem('finreportai_fpa_data', JSON.stringify(scenarioPayload));
-  localStorage.setItem('fpa_currency', currency);
+  const mode = options?.overwrite ? 'explicit' : 'fill-if-empty';
+  const meta = {
+    sourceKind: 'master_pl',
+    sourceLabel: 'Master P&L',
+    writer: 'persistFpaMasterPayloads',
+    mode: mode as 'explicit' | 'fill-if-empty',
+    period: 'Annual total',
+  };
+  writeFpaSharedRecord('fpa_actual', actualPayload || {}, meta);
+  writeFpaSharedRecord('fpa_actual_tb', actualPayload || {}, meta);
+  writeFpaSharedRecord('fpa_budget', budgetPayload || {}, meta);
+  writeFpaSharedRecord('fpa_budget_tb', budgetPayload || {}, meta);
+  writeFpaSharedRecord('finreportai_fpa_data', scenarioPayload || {}, meta);
+  if (currency && (options?.overwrite || !localStorage.getItem('fpa_currency'))) {
+    localStorage.setItem('fpa_currency', currency);
+  }
   if (currency === 'INR') {
-    localStorage.setItem('fpa_india_actual', JSON.stringify(actualPayload));
-    localStorage.setItem('fpa_india_budget', JSON.stringify(budgetPayload));
+    writeFpaSharedRecord('fpa_india_actual', actualPayload || {}, meta);
+    writeFpaSharedRecord('fpa_india_budget', budgetPayload || {}, meta);
   }
 }
 
 /** Pull master PL rows from API → localStorage (shared by hub + all FP&A modules). */
-export async function syncFpaMasterFromApi(companyId: string): Promise<{
+export async function syncFpaMasterFromApi(companyId: string, options?: { overwrite?: boolean }): Promise<{
   ok: boolean;
   rowCount: number;
   usableRowCount: number;
@@ -1340,7 +1489,7 @@ export async function syncFpaMasterFromApi(companyId: string): Promise<{
     }
     const usable = filterUsablePlRows(pl.rows);
     const built = buildFpaStorageFromPlRows(pl.rows);
-    persistFpaMasterPayloads(built);
+    persistFpaMasterPayloads(built, { overwrite: options?.overwrite === true });
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent(FPA_MASTER_UPDATED_EVENT, { detail: { companyId, usableRowCount: usable.length } }));
     }

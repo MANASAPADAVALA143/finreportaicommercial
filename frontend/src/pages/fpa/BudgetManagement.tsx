@@ -22,6 +22,7 @@ import { budgetVersions, departmentBudgets, budgetSummary } from '../../data/bud
 import { BudgetLineItem, BudgetStatus, BudgetApproach, MonthlyBudget } from '../../types/budget';
 import { callAI } from '../../services/aiProvider';
 import { loadFPABudget, loadFPAPriorYear, loadFPAActual, checkDataAvailability, getMissingDataMessage, convertBudgetToLineItems, syncFpaMasterFromApi } from '../../utils/fpaDataLoader';
+import { writeFpaSharedRecord } from '../../utils/fpaReportingIntegrity';
 import { forwardFillMonthlyBudget, inferBudgetDepartment, isYoYComparable } from '../../utils/budgetUtils';
 import { postCfoAgentRun } from '../../services/cfoAgents';
 import { getActiveCompanyId } from '../../context/CompanyContext';
@@ -122,7 +123,7 @@ const BudgetManagement: React.FC = () => {
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [aiSuggesting, setAiSuggesting] = useState(false);
   const [cfoSyncing, setCfoSyncing] = useState(false);
-  const displayCurrency = (localStorage.getItem('fpa_currency') || 'AED').toUpperCase();
+  const displayCurrency = (localStorage.getItem('fpa_currency') || '').toUpperCase();
 
   const syncBudgetToCommandCenter = useCallback(async () => {
     const line_items = buildBudgetCfoLineItems(budgetData);
@@ -143,7 +144,9 @@ const BudgetManagement: React.FC = () => {
   }, [budgetData, tenantId]);
 
   const formatCurrency = (value: number): string => {
-    const symbol = CURRENCY_SYMBOL[displayCurrency] || '$';
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return 'Unavailable';
+    if (!displayCurrency) return `${Number(value).toLocaleString('en-US')} (currency unavailable)`;
+    const symbol = CURRENCY_SYMBOL[displayCurrency] || `${displayCurrency} `;
     const abs = Math.abs(Number(value) || 0);
     if (displayCurrency === 'INR') {
       const crore = value / 10000000;
@@ -430,14 +433,15 @@ const BudgetManagement: React.FC = () => {
         function isExpense(cat: string) {
           return /cost|expense|salary|salaries|cloud|infra|marketing|admin|overhead|payroll|depreciation|interest|staff/i.test(cat);
         }
-        localStorage.setItem('fpa_budget', JSON.stringify(budgetPayload));
-        localStorage.setItem('fpa_budget_tb', JSON.stringify(budgetPayload));
-        localStorage.setItem('fpa_currency', 'AED');
+        const budgetCurrency = (budgetPayload as { currency?: string }).currency || localStorage.getItem('fpa_currency') || null;
+        writeFpaSharedRecord('fpa_budget', { ...budgetPayload, currency: budgetCurrency, sourceKind: 'module_upload', sourceLabel: 'Budget Management upload', period: 'Annual total' }, { sourceKind: 'module_upload', sourceLabel: 'Budget Management upload', writer: 'BudgetManagement', mode: 'explicit', period: 'Annual total' });
+        writeFpaSharedRecord('fpa_budget_tb', { ...budgetPayload, currency: budgetCurrency, sourceKind: 'module_upload', sourceLabel: 'Budget Management upload', period: 'Annual total' }, { sourceKind: 'module_upload', sourceLabel: 'Budget Management upload', writer: 'BudgetManagement', mode: 'explicit', period: 'Annual total' });
+        if (budgetCurrency) localStorage.setItem('fpa_currency', budgetCurrency);
 
         setBudgetData(lineItems);
         setShowUploadModal(false);
         setUploadedFile(null);
-        alert(`✅ Loaded ${lineItems.length} budget line items from "${uploadedFile!.name}".\n\nRevenue: AED ${(totalRevenue/1000000).toFixed(1)}M | Expenses: AED ${(totalExpenses/1000000).toFixed(1)}M\n\nData saved — Forecasting Engine will now use these figures.`);
+        alert(`✅ Loaded ${lineItems.length} budget line items from "${uploadedFile!.name}".\n\nRevenue: ${budgetCurrency || 'currency unavailable'} ${(totalRevenue/1000000).toFixed(1)}M | Expenses: ${budgetCurrency || 'currency unavailable'} ${(totalExpenses/1000000).toFixed(1)}M\n\nData saved — Forecasting Engine will now use these figures.`);
       } catch (error: any) {
         alert('❌ Failed to parse file: ' + (error?.message || String(error)));
       }
@@ -743,6 +747,11 @@ Format as a structured commentary using ${displayCurrency} currency.
       </div>
 
       {/* Budget Summary Cards — computed from budget data when available */}
+      {!computedSummary && (
+        <div className="max-w-[1800px] mx-auto mb-3 rounded-lg border border-amber-400 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-950">
+          DEMO DATA — NOT ACTUAL FINANCIAL RESULTS. Summary figures below are sample budget values until budget data is loaded.
+        </div>
+      )}
       <div className="max-w-[1800px] mx-auto mb-6">
         <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
           {[
@@ -810,7 +819,7 @@ Format as a structured commentary using ${displayCurrency} currency.
         <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-4">
-              <span className="text-sm font-medium text-gray-700">Version History:</span>
+              <span className="text-sm font-medium text-gray-700">Version History (sample labels, not saved company versions):</span>
               <div className="flex items-center gap-2">
                 {budgetVersions.map(version => (
                   <button

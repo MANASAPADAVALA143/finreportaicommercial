@@ -82,6 +82,7 @@ export default function PVMAnalysis() {
 
   return (
     <FpaPageShell title="PVM Analysis" subtitle="Price · Volume · Mix bridge (budget → actual)">
+      <p className="mb-4 rounded-lg border border-amber-400 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-950">DEMO DATA — NOT ACTUAL FINANCIAL RESULTS. Default revenue figures are editable assumptions, not company actuals.</p>
       <div className="space-y-6">
         <ErrorBanner message={err} />
         <div className="grid gap-4 rounded-xl border border-slate-700 bg-slate-900/50 p-4 md:grid-cols-3">

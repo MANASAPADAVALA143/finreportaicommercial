@@ -69,6 +69,7 @@ export default function HeadcountPlanning() {
 
   return (
     <FpaPageShell title="Headcount planning" subtitle="Efficiency · burn · variance vs budget">
+      <p className="mb-4 rounded-lg border border-amber-400 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-950">DEMO DATA — NOT ACTUAL FINANCIAL RESULTS. Default departments, revenue and hiring plan are sample assumptions.</p>
       <ErrorBanner message={err} />
       <div className="grid gap-3 md:grid-cols-2">
         <label className="text-sm text-slate-300">

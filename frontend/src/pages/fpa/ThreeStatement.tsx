@@ -73,6 +73,7 @@ export default function ThreeStatement() {
 
   return (
     <FpaPageShell title="3-Statement Model" subtitle="P&amp;L · Balance sheet · Cash flow (simplified engine)">
+      <p className="mb-4 rounded-lg border border-amber-400 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-950">DEMO DATA — NOT ACTUAL FINANCIAL RESULTS. Default company, revenue, cash and working-capital inputs are scenario assumptions.</p>
       <div className="space-y-4">
         <ErrorBanner message={err} />
         <div className="grid gap-3 rounded-xl border border-slate-700 bg-slate-900/50 p-4 md:grid-cols-2 lg:grid-cols-3">

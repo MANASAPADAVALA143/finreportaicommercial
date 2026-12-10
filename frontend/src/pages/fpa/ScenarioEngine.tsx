@@ -10,6 +10,7 @@ import type { ScenarioType, ScenarioAssumptions, ScenarioResult } from '../../ty
 import { DEFAULT_ASSUMPTIONS } from '../../types/scenarioEngine';
 import { calculateScenario } from '../../services/scenarioCalculator';
 import { loadFPAData } from '../../services/fpaDataService';
+import { formatFpaAmount, scenarioBaseFromSource } from '../../utils/fpaReportingIntegrity';
 import { api } from '../../services/api';
 import toast from 'react-hot-toast';
 
@@ -30,9 +31,10 @@ function buildResult(
   type: ScenarioType,
   aiNarrative = '',
   baseRevenueCr = BASE_REVENUE_CR,
-  openingCashCr = OPENING_CASH_CR
+  openingCashCr = OPENING_CASH_CR,
+  assumptionScale = 1,
 ): ScenarioResult {
-  const calc = calculateScenario(assumptions, type, baseRevenueCr, openingCashCr);
+  const calc = calculateScenario(assumptions, type, baseRevenueCr, openingCashCr, assumptionScale);
   return { ...calc, aiNarrative };
 }
 
@@ -64,30 +66,35 @@ export const ScenarioEngine: React.FC = () => {
     setFpaData(loadFPAData());
   }, []);
 
-  const baseRevenueCr = fpaData ? fpaData.totalRevenue / 1e7 : BASE_REVENUE_CR;
-  const openingCashCr = fpaData ? fpaData.cashAndEquivalents / 1e7 : OPENING_CASH_CR;
+  const scenarioBase = scenarioBaseFromSource(fpaData as { totalRevenue?: unknown; cashAndEquivalents?: unknown; currency?: unknown } | null);
+  const baseRevenueCr = scenarioBase.assumptionDefaults ? BASE_REVENUE_CR : scenarioBase.revenue;
+  const openingCashMissing = !scenarioBase.assumptionDefaults && scenarioBase.cash === null;
+  const openingCashCr = scenarioBase.assumptionDefaults ? OPENING_CASH_CR : (scenarioBase.cash ?? 0);
+  const assumptionScale = scenarioBase.assumptionDefaults ? 1 : scenarioBase.revenue / BASE_REVENUE_CR;
+  const scenarioCurrency = scenarioBase.currency || (typeof localStorage !== 'undefined' ? localStorage.getItem('fpa_currency') : null);
+  const money = (value: number) => formatFpaAmount(value, scenarioCurrency);
 
   const baseResult = useMemo(
-    () => buildResult(DEFAULT_ASSUMPTIONS.base, 'base', '', baseRevenueCr, openingCashCr),
-    [baseRevenueCr, openingCashCr]
+    () => buildResult(DEFAULT_ASSUMPTIONS.base, 'base', '', baseRevenueCr, openingCashCr, assumptionScale),
+    [baseRevenueCr, openingCashCr, assumptionScale]
   );
 
   const currentResult = useMemo(() => {
     const narrative = aiNarratives[scenarioType];
-    return buildResult(assumptions, scenarioType, narrative, baseRevenueCr, openingCashCr);
-  }, [assumptions, scenarioType, aiNarratives, baseRevenueCr, openingCashCr]);
+    return buildResult(assumptions, scenarioType, narrative, baseRevenueCr, openingCashCr, assumptionScale);
+  }, [assumptions, scenarioType, aiNarratives, baseRevenueCr, openingCashCr, assumptionScale]);
 
   const allResults = useMemo(
     () =>
       (['base', 'growth', 'conservative', 'stress'] as ScenarioType[]).reduce(
         (acc, t) => {
           const a = t === scenarioType ? assumptions : DEFAULT_ASSUMPTIONS[t];
-          acc[t] = buildResult(a, t, aiNarratives[t] || '', baseRevenueCr, openingCashCr);
+          acc[t] = buildResult(a, t, aiNarratives[t] || '', baseRevenueCr, openingCashCr, assumptionScale);
           return acc;
         },
         {} as Record<ScenarioType, ScenarioResult>
       ),
-    [assumptions, scenarioType, aiNarratives, baseRevenueCr, openingCashCr]
+    [assumptions, scenarioType, aiNarratives, baseRevenueCr, openingCashCr, assumptionScale]
   );
 
   const generateNarrative = useCallback(async (type: ScenarioType, result: ScenarioResult) => {
@@ -95,15 +102,16 @@ export const ScenarioEngine: React.FC = () => {
     const prompt = `You are a senior CFO advisor analyzing financial scenarios.
 
 Scenario: ${type.toUpperCase()} CASE
-Annual Revenue:    ₹${result.annualKPIs.revenue}Cr
+These figures are simulated scenario outputs, not actual financial results.
+Annual Revenue:    ${money(result.annualKPIs.revenue)}
 Gross Margin:      ${result.annualKPIs.grossMarginPct}%
-EBITDA:            ₹${result.annualKPIs.ebitda}Cr (${result.annualKPIs.ebitdaMarginPct}%)
-Net Profit:        ₹${result.annualKPIs.netProfit}Cr
-End Cash:          ₹${result.annualKPIs.endCash}Cr
+EBITDA:            ${money(result.annualKPIs.ebitda)} (${result.annualKPIs.ebitdaMarginPct}%)
+Net Profit:        ${money(result.annualKPIs.netProfit)}
+End Cash:          ${openingCashMissing ? 'Unavailable' : money(result.annualKPIs.endCash)}
 
 vs Base Case:
-Revenue delta:     ₹${(result.annualKPIs.revenue - base.annualKPIs.revenue).toFixed(1)}Cr
-EBITDA delta:      ₹${(result.annualKPIs.ebitda - base.annualKPIs.ebitda).toFixed(1)}Cr
+Revenue delta:     ${money(result.annualKPIs.revenue - base.annualKPIs.revenue)}
+EBITDA delta:      ${money(result.annualKPIs.ebitda - base.annualKPIs.ebitda)}
 
 Key assumptions used:
 Revenue Growth: ${result.assumptions.revenueGrowthRate}%
@@ -123,9 +131,9 @@ Be specific with numbers. Professional tone. No bullet points.`;
       setAiNarratives((prev) => ({ ...prev, [type]: text }));
     } catch {
       const fallback =
-        `Under the ${SCENARIO_LABELS[type]} scenario, revenue reaches ₹${result.annualKPIs.revenue.toFixed(1)}Cr (FY2026), ` +
-        `with EBITDA at ₹${result.annualKPIs.ebitda.toFixed(1)}Cr (${result.annualKPIs.ebitdaMarginPct.toFixed(1)}% margin). ` +
-        `Net profit ₹${result.annualKPIs.netProfit.toFixed(1)}Cr. End cash ₹${result.annualKPIs.endCash.toFixed(1)}Cr.`;
+        `Simulated ${SCENARIO_LABELS[type]} scenario output, not an actual financial result: revenue ${money(result.annualKPIs.revenue)}, ` +
+        `EBITDA ${money(result.annualKPIs.ebitda)} (${result.annualKPIs.ebitdaMarginPct.toFixed(1)}% margin). ` +
+        `Net profit ${money(result.annualKPIs.netProfit)}. End cash ${openingCashMissing ? 'Unavailable' : money(result.annualKPIs.endCash)}.`;
       setAiNarratives((prev) => ({ ...prev, [type]: fallback }));
       toast.error('AI narrative unavailable, using summary');
     }
@@ -191,6 +199,8 @@ Be specific with numbers. Professional tone. No bullet points.`;
             kpis={currentResult.annualKPIs}
             baseKPIs={baseResult.annualKPIs}
             isBaseCase={scenarioType === 'base'}
+            currency={scenarioCurrency}
+            cashUnavailable={openingCashMissing}
           />
 
           <div className="flex items-center gap-2 p-2 border-b border-[#1E2D45] bg-[#0D1426]">
@@ -219,22 +229,31 @@ Be specific with numbers. Professional tone. No bullet points.`;
           <div className="flex-1 overflow-y-auto p-6">
             {!fpaData && (
               <div className="mb-4 rounded-lg bg-[#1E2D45] border border-[#334155] px-4 py-3 text-sm text-[#94A3B8]">
-                Upload your trial balance in <strong className="text-[#F1F5F9]">FP&A → Scenario Planning</strong> to see scenarios based on your data. Until then, default base revenue (₹40 Cr) and opening cash (₹8 Cr) are used.
+                Upload source data to base scenarios on company figures. Until then, default base revenue (40) and opening cash (8) are scenario assumptions, not actual financial results. Currency is unavailable until a source currency is present.
+              </div>
+            )}
+            {fpaData && (
+              <div className="mb-4 rounded-lg bg-[#1E2D45] border border-[#334155] px-4 py-3 text-sm text-[#94A3B8]">
+                Source revenue {money(baseRevenueCr)} is an actual source amount. Scenario outputs below are simulated. Opening cash {openingCashMissing ? 'is unavailable' : `source amount ${money(openingCashCr)}`}. Currency: {scenarioCurrency || 'currency unavailable'}.
+                {scenarioBase.assumptionDefaults ? ' Displayed defaults are assumptions.' : ''}
               </div>
             )}
             {viewTab === 'live' && (
               <LivePLView
                 result={currentResult}
                 baseResult={baseResult}
+                currency={scenarioCurrency}
                 onRegenerateNarrative={() => generateNarrative(scenarioType, currentResult)}
               />
             )}
-            {viewTab === 'compare' && <CompareView results={allResults} />}
+            {viewTab === 'compare' && <CompareView results={allResults} currency={scenarioCurrency} />}
             {viewTab === 'monte' && (
               <MonteCarloView
                 baseAssumptions={assumptions}
                 baseAnnualRevenue={baseRevenueCr}
                 openingCashCr={openingCashCr}
+                assumptionScale={assumptionScale}
+                currency={scenarioCurrency}
               />
             )}
           </div>

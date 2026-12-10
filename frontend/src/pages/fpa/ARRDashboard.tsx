@@ -76,6 +76,7 @@ export default function ARRDashboard() {
 
   return (
     <FpaPageShell title="ARR / SaaS dashboard" subtitle="Trailing metrics · NRR · Rule of 40">
+      <p className="mb-4 rounded-lg border border-amber-400 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-950">DEMO DATA — NOT ACTUAL FINANCIAL RESULTS. Empty months use synthetic backend figures and are not company ARR.</p>
       <ErrorBanner message={err} />
       <div className="flex flex-wrap items-center gap-3">
         <CSVUploader

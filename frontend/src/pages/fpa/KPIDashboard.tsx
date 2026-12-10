@@ -6,6 +6,8 @@ import KPISpeedometer from '../../components/fpa/kpi/KPISpeedometer';
 import AIInsights from '../../components/fpa/kpi/AIInsights';
 import KPIAlerts from '../../components/fpa/kpi/KPIAlerts';
 import { loadFPAActual, loadFPABudget, checkDataAvailability, getMissingDataMessage, calculateRealKPIs } from '../../utils/fpaDataLoader';
+import { withMappedExpenseCategories, resolveOperatingExpenses, unmappedExpenseWarning } from '../../utils/fpaExpenseMapping';
+import { describeFpaPeriod, describeFpaSource, formatFpaAmount, presentAmount } from '../../utils/fpaReportingIntegrity';
 import { useCompany } from '../../context/CompanyContext';
 import PeriodSelector from '../../components/PeriodSelector';
 import { fetchGLSummary, glSummaryToKPIs, getCurrentPeriod } from '../../services/glSummary.service';
@@ -15,48 +17,46 @@ import { getDSOMetrics } from '../../services/arService';
 
 function buildRealAlerts() {
   try {
-    const actual  = JSON.parse(localStorage.getItem('fpa_actual')  || '{}');
-    const budget  = JSON.parse(localStorage.getItem('fpa_budget')  || '{}');
-    const cur = (localStorage.getItem('fpa_currency') || 'AED').toUpperCase();
-    const fmt = (n: number) => cur === 'INR'
-      ? `₹${(n/10000000).toFixed(1)} Cr`
-      : `AED ${(n/1000000).toFixed(1)}M`;
+    const actual  = withMappedExpenseCategories(JSON.parse(localStorage.getItem('fpa_actual')  || '{}'), 'actual') || {};
+    const budget  = withMappedExpenseCategories(JSON.parse(localStorage.getItem('fpa_budget')  || '{}'), 'budget') || {};
+    const cur = actual.currency || localStorage.getItem('fpa_currency') || null;
+    const fmt = (n: number | null) => formatFpaAmount(n, cur);
 
-    if (!actual.totalRevenue) return null; // no real data
+    if (presentAmount(actual.totalRevenue) === null) return null; // no real data
 
-    const rev     = actual.totalRevenue    || 0;
-    const exp     = actual.totalExpenses   || 0;
-    const budRev  = budget.totalRevenue    || rev;
-    const budExp  = budget.totalExpenses   || exp;
-    const cash    = actual.cashAndEquivalents || actual.opening_cash || 0;
-    const monthlyBurn = exp > 0 ? exp / 10 : 1; // YTD 10 months
-    const runway  = cash > 0 && monthlyBurn > 0 ? (cash / monthlyBurn) : 0;
+    const rev     = presentAmount(actual.totalRevenue);
+    const exp     = resolveOperatingExpenses(actual);
+    const budRev  = presentAmount(budget.totalRevenue);
+    const budExp  = resolveOperatingExpenses({ ...budget, expenseAmountField: 'budget' });
+    const cash    = presentAmount(actual.cashAndEquivalents ?? actual.opening_cash);
+    const monthlyBurn = exp !== null && exp > 0 ? exp / 12 : null;
+    const runway  = cash !== null && monthlyBurn !== null && monthlyBurn > 0 ? (cash / monthlyBurn) : null;
 
-    const revVarPct = budRev > 0 ? ((rev - budRev) / budRev * 100) : 0;
-    const expVarPct = budExp > 0 ? ((exp - budExp) / budExp * 100) : 0;
-    const ebitdaMargin = rev > 0 ? ((rev - exp) / rev * 100) : 0;
+    const revVarPct = rev !== null && budRev ? ((rev - budRev) / budRev * 100) : null;
+    const expVarPct = exp !== null && budExp ? ((exp - budExp) / budExp * 100) : null;
+    const ebitdaMargin = rev && exp !== null ? ((rev - exp) / rev * 100) : null;
 
     const alerts = [];
 
-    if (revVarPct < -10) {
+    if (revVarPct !== null && rev !== null && budRev !== null && revVarPct < -10) {
       alerts.push({
         level: 'CRITICAL' as const, icon: TrendingDown, color: 'text-red-600', bg: 'bg-red-50', border: 'border-red-200', badge: 'bg-red-100 text-red-700',
-        title: `Revenue ${fmt(Math.abs(rev - budRev))} below YTD budget (${revVarPct.toFixed(1)}%)`,
-        body: `Actual revenue ${fmt(rev)} vs budget ${fmt(budRev)}. Review sales pipeline for delayed contracts.`,
+        title: `Revenue ${fmt(Math.abs(rev - budRev))} below annual budget (${revVarPct.toFixed(1)}%)`,
+        body: `Actual revenue ${fmt(rev)} vs budget ${fmt(budRev)}. Annual totals are not period-specific. Review sales pipeline for delayed contracts.`,
         action: 'Update forecast, chase delayed contracts, notify CFO.',
         owner: 'Sales Director · Immediate',
       });
-    } else if (revVarPct < -5) {
+    } else if (revVarPct !== null && rev !== null && budRev !== null && revVarPct < -5) {
       alerts.push({
         level: 'WARNING' as const, icon: AlertCircle, color: 'text-amber-600', bg: 'bg-amber-50', border: 'border-amber-200', badge: 'bg-amber-100 text-amber-700',
-        title: `Revenue ${fmt(Math.abs(rev - budRev))} below YTD budget (${revVarPct.toFixed(1)}%)`,
-        body: `Monitor closely. Actual ${fmt(rev)} vs budget ${fmt(budRev)}.`,
+        title: `Revenue ${fmt(Math.abs(rev - budRev))} below annual budget (${revVarPct.toFixed(1)}%)`,
+        body: `Monitor closely. Actual ${fmt(rev)} vs budget ${fmt(budRev)}. Annual totals are not period-specific.`,
         action: 'Review pipeline and update rolling forecast.',
         owner: 'CFO · This week',
       });
     }
 
-    if (expVarPct > 5) {
+    if (expVarPct !== null && exp !== null && budExp !== null && expVarPct > 5) {
       alerts.push({
         level: expVarPct > 10 ? 'CRITICAL' as const : 'WARNING' as const,
         icon: expVarPct > 10 ? TrendingDown : AlertCircle,
@@ -64,14 +64,14 @@ function buildRealAlerts() {
         bg: expVarPct > 10 ? 'bg-red-50' : 'bg-amber-50',
         border: expVarPct > 10 ? 'border-red-200' : 'border-amber-200',
         badge: expVarPct > 10 ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-700',
-        title: `Costs ${expVarPct.toFixed(1)}% over YTD budget — ${fmt(exp - budExp)} overrun`,
+        title: `Costs ${expVarPct.toFixed(1)}% over annual budget — ${fmt(exp - budExp)} overrun`,
         body: `Actual expenses ${fmt(exp)} vs budget ${fmt(budExp)}. Review discretionary spend.`,
         action: 'Freeze non-essential spend. CFO review required for any purchase > budget.',
         owner: 'COO · This week',
       });
     }
 
-    if (runway > 0 && runway < 4) {
+    if (runway !== null && cash !== null && monthlyBurn !== null && runway > 0 && runway < 4) {
       alerts.push({
         level: runway < 2 ? 'CRITICAL' as const : 'WARNING' as const,
         icon: runway < 2 ? TrendingDown : AlertCircle,
@@ -86,7 +86,7 @@ function buildRealAlerts() {
       });
     }
 
-    if (ebitdaMargin > 0) {
+    if (ebitdaMargin !== null && rev !== null && exp !== null && ebitdaMargin > 0) {
       alerts.push({
         level: 'INFO' as const, icon: Info, color: 'text-blue-600', bg: 'bg-blue-50', border: 'border-blue-200', badge: 'bg-blue-100 text-blue-700',
         title: `EBITDA margin ${ebitdaMargin.toFixed(1)}% — Net profit ${fmt(rev - exp)}`,
@@ -108,7 +108,7 @@ function MorningBrief() {
   const displayItems = realAlerts ?? [];
   const critCount = displayItems.filter(i => i.level === 'CRITICAL').length;
   const warnCount = displayItems.filter(i => i.level === 'WARNING').length;
-  const currency = (localStorage.getItem('fpa_currency') || 'AED').toUpperCase();
+  const currency = (localStorage.getItem('fpa_currency') || 'Currency unavailable').toUpperCase();
 
   return (
     <div className="max-w-[1800px] mx-auto mb-6">
@@ -161,18 +161,19 @@ function MorningBrief() {
           <div className="mt-4 pt-4 border-t border-white/10 flex flex-wrap gap-4 text-xs text-slate-400">
             {(() => {
               try {
-                const a = JSON.parse(localStorage.getItem('fpa_actual') || '{}');
+                const a = withMappedExpenseCategories(JSON.parse(localStorage.getItem('fpa_actual') || '{}'), 'actual') || {};
                 const b = JSON.parse(localStorage.getItem('fpa_budget') || '{}');
-                const cur = localStorage.getItem('fpa_currency') || 'AED';
-                const rev = a.totalRevenue || 0;
-                const exp = a.totalExpenses || 0;
-                const budRev = b.totalRevenue || rev;
-                const gm = rev > 0 ? ((rev - (a.costOfGoodsSold || exp * 0.35)) / rev * 100).toFixed(1) : '—';
-                const ebitdaPct = rev > 0 ? ((rev - exp) / rev * 100).toFixed(1) : '—';
-                const revVar = budRev > 0 ? ((rev - budRev) / budRev * 100).toFixed(1) : '—';
+                const cur = a.currency || localStorage.getItem('fpa_currency') || 'Currency unavailable';
+                const rev = presentAmount(a.totalRevenue);
+                const exp = resolveOperatingExpenses(a);
+                const budRev = presentAmount(b.totalRevenue);
+                const cogs = presentAmount(a.costOfGoodsSold);
+                const gm = rev && cogs !== null ? ((rev - cogs) / rev * 100).toFixed(1) : 'Unavailable';
+                const ebitdaPct = rev && exp !== null ? ((rev - exp) / rev * 100).toFixed(1) : 'Unavailable';
+                const revVar = rev !== null && budRev ? ((rev - budRev) / budRev * 100).toFixed(1) : 'Unavailable';
                 return [
                   { label: 'Revenue vs Budget', value: `${revVar}%`, ok: Number(revVar) >= 0 },
-                  { label: 'Gross Margin', value: `${gm}% YTD`, ok: Number(gm) > 0 },
+                  { label: 'Gross Margin', value: gm === 'Unavailable' ? 'Unavailable' : `${gm}% annual`, ok: Number(gm) > 0 },
                   { label: 'EBITDA Margin', value: `${ebitdaPct}%`, ok: Number(ebitdaPct) > 0 },
                   { label: 'Currency', value: cur, ok: true },
                 ];
@@ -261,10 +262,16 @@ const KPIDashboard: React.FC = () => {
       {/* AI Morning Brief */}
       <MorningBrief />
 
+      {unmappedExpenseWarning(actualData) && (
+        <div role="status" className="max-w-[1800px] mx-auto mb-4 bg-amber-50 border border-amber-300 px-6 py-4 rounded-lg">
+          <p className="text-sm font-semibold text-amber-950">{unmappedExpenseWarning(actualData)}</p>
+        </div>
+      )}
+
       {glSource && (
         <div className="max-w-[1800px] mx-auto mb-4 px-2">
           <div className="bg-green-50 border border-green-200 rounded-lg px-4 py-2 text-sm text-green-800 flex items-center justify-between">
-            <span>Source: UAE GL — live journal entry actuals</span>
+            <span>Source: UAE GL — live journal entry actuals. GL figures are a separate source and are not combined with Master P&L.</span>
             <PeriodSelector workspaceId={workspaceId} onPeriodChange={(s, e) => setPeriodRange({ start: s, end: e })} />
           </div>
         </div>
@@ -383,7 +390,9 @@ const KPIDashboard: React.FC = () => {
 
             <div className="border-l border-gray-300 pl-6 ml-auto">
               <div className="flex items-center gap-4 text-sm text-gray-600">
-                <span><span className="font-semibold text-gray-900">Currency:</span> {(localStorage.getItem('fpa_currency') || 'AED').toUpperCase()}</span>
+                <span><span className="font-semibold text-gray-900">Currency:</span> {(actualData?.currency || localStorage.getItem('fpa_currency') || 'Currency unavailable').toUpperCase()}</span>
+                <span><span className="font-semibold text-gray-900">Source:</span> {glSource ? 'GL' : describeFpaSource(actualData)}</span>
+                <span><span className="font-semibold text-gray-900">Period:</span> {describeFpaPeriod(actualData)}. Selected {period} / {view} does not filter annual totals.</span>
               </div>
             </div>
           </div>
@@ -489,15 +498,15 @@ const KPIDashboard: React.FC = () => {
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <KPISpeedometer
               title="Gross Margin"
-              value={realKPIs.profitabilityKPIs.find((k: { id: string }) => k.id === 'gross-margin')?.value ?? 0}
+              value={Number.isFinite(realKPIs.profitabilityKPIs.find((k: { id: string }) => k.id === 'gross-margin')?.value) ? realKPIs.profitabilityKPIs.find((k: { id: string }) => k.id === 'gross-margin')?.value : 0}
               target={realKPIs.profitabilityKPIs.find((k: { id: string }) => k.id === 'gross-margin')?.target ?? 0}
               unit="%"
             />
             <KPISpeedometer
               title="EBITDA Margin"
               value={
-                actualData?.totalRevenue > 0
-                  ? ((actualData.totalRevenue - (actualData.totalExpenses || 0)) / actualData.totalRevenue) * 100
+                actualData?.totalRevenue > 0 && resolveOperatingExpenses(withMappedExpenseCategories(actualData, 'actual')) !== null
+                  ? ((actualData.totalRevenue - (resolveOperatingExpenses(withMappedExpenseCategories(actualData, 'actual')) as number)) / actualData.totalRevenue) * 100
                   : 0
               }
               target={
@@ -509,7 +518,7 @@ const KPIDashboard: React.FC = () => {
             />
             <KPISpeedometer
               title="Net Profit Margin"
-              value={realKPIs.profitabilityKPIs.find((k: { id: string }) => k.id === 'net-margin')?.value ?? 0}
+              value={Number.isFinite(realKPIs.profitabilityKPIs.find((k: { id: string }) => k.id === 'net-margin')?.value) ? realKPIs.profitabilityKPIs.find((k: { id: string }) => k.id === 'net-margin')?.value : 0}
               target={realKPIs.profitabilityKPIs.find((k: { id: string }) => k.id === 'net-margin')?.target ?? 0}
               unit="%"
             />

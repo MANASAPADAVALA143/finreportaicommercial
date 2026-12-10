@@ -75,6 +75,7 @@ export default function MonteCarlo() {
 
   return (
     <FpaPageShell title="Monte Carlo" subtitle="12-month cash paths · triangular drivers">
+      <p className="mb-4 rounded-lg border border-amber-400 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-950">DEMO DATA — NOT ACTUAL FINANCIAL RESULTS. Cash paths are simulated from model defaults and are labelled in the model currency, not as company cash.</p>
       <ErrorBanner message={err} />
       <div className="grid gap-4 md:grid-cols-2">
         <label className="text-sm text-slate-300">

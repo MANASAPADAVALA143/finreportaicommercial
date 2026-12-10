@@ -65,6 +65,7 @@ export default function SensitivityAnalysis() {
 
   return (
     <FpaPageShell title="Sensitivity analysis" subtitle="2D grid · tornado drivers">
+      <p className="mb-4 rounded-lg border border-amber-400 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-950">Scenario assumptions — not actual financial results. Sensitivity outputs use model defaults unless source inputs are supplied.</p>
       <ErrorBanner message={err} />
       <div className="flex flex-wrap gap-3">
         <label className="text-sm text-slate-300">

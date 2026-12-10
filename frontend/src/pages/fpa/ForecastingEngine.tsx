@@ -25,7 +25,19 @@ import {
   apSchedule,
   scenarioMultipliers
 } from '../../data/forecastMockData';
-import { loadFPAActual, loadFPABudget, loadFPAForecast, checkDataAvailability, generateForecastFromReal, hasFpaLineData, syncFpaMasterFromApi } from '../../utils/fpaDataLoader';
+import { loadFPAActual, loadFPABudget, loadFPAForecast, loadFPADepartments, checkDataAvailability, generateForecastFromReal, hasFpaLineData, syncFpaMasterFromApi } from '../../utils/fpaDataLoader';
+import {
+  DEMO_FORECAST_NOTICE,
+  classifyForecastSource,
+  displayForecastAmount,
+  expenseDepartmentName,
+  forecastSourceLabel,
+  forecastYoY,
+  isBackendGeneratedForecastInput,
+  revenueRowsFromUploadedForecast,
+  shouldPublishForecast,
+} from './forecastingSource';
+import { unmappedExpenseWarning } from '../../utils/fpaExpenseMapping';
 import {
   ComposedChart,
   Bar,
@@ -53,34 +65,52 @@ const ForecastingEngine: React.FC = () => {
   const [actualData, setActualData] = useState<any>(null);
   const [budgetData, setBudgetData] = useState<any>(null);
   const [forecastMonthlyData, setForecastMonthlyData] = useState<any>(null);
+  const [departmentData, setDepartmentData] = useState<any>(null);
   const [realForecastData, setRealForecastData] = useState<any>(null);
+  const [syncedFromApi, setSyncedFromApi] = useState(false);
+  const [scenarioFileName, setScenarioFileName] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
 
-    const loadForecastData = () => {
+    const loadForecastData = (fromApi: boolean) => {
       const actual  = loadFPAActual();
-      const budget  = loadFPABudget() || actual;
+      const storedBudget = loadFPABudget();
+      const budget  = storedBudget || actual;
       const monthly = loadFPAForecast();
       setActualData(actual);
-      setBudgetData(budget);
+      setBudgetData(storedBudget);
       setForecastMonthlyData(monthly);
+      setDepartmentData(loadFPADepartments());
+      setSyncedFromApi(fromApi);
+      try {
+        const scenarioPayload = JSON.parse(localStorage.getItem('finreportai_fpa_data') || 'null');
+        setScenarioFileName(scenarioPayload?.fileName || null);
+      } catch {
+        setScenarioFileName(null);
+      }
 
       if (actual || budget) {
         const generated = generateForecastFromReal(actual || budget, budget || actual, monthly);
         if (generated.revenue?.length > 0 || generated.expenses?.length > 0) {
           setRealForecastData(generated);
+        } else {
+          setRealForecastData(null);
         }
+      } else {
+        setRealForecastData(null);
       }
 
-      if (!localStorage.getItem('fpa_currency')) localStorage.setItem('fpa_currency', 'AED');
+      // Currency stays unset until a source currency is present.
     };
 
     (async () => {
+      let fromApi = false;
       if (!hasFpaLineData()) {
-        await syncFpaMasterFromApi(tenantId);
+        const sync = await syncFpaMasterFromApi(tenantId);
+        fromApi = Boolean(sync?.ok);
       }
-      if (!cancelled) loadForecastData();
+      if (!cancelled) loadForecastData(fromApi);
     })();
 
     return () => {
@@ -99,9 +129,31 @@ const ForecastingEngine: React.FC = () => {
   // Apply scenario multipliers to data
   const multiplier = scenarioMultipliers[scenario];
   
-  // Use real forecast data if available, otherwise use mock
-  const baseRevenueData = realForecastData?.revenue || revenueForecastData;
-  const baseExpenseData = realForecastData?.expenses || expenseForecastData;
+  const backendGenerated = isBackendGeneratedForecastInput({
+    actual: actualData,
+    budget: budgetData,
+    scenarioFileName,
+    syncedFromApi,
+  });
+  const uploadedForecastRows = revenueRowsFromUploadedForecast(forecastMonthlyData);
+  const forecastSource = classifyForecastSource({
+    actual: actualData,
+    budget: budgetData,
+    forecast: forecastMonthlyData,
+    departments: departmentData,
+    backendGenerated,
+  });
+  const usingSampleRevenue = forecastSource.usingSampleRevenue;
+  const usingSampleExpenses = forecastSource.usingSampleExpenses || !(realForecastData?.expenses?.length);
+  const showingSampleForecast = usingSampleRevenue || usingSampleExpenses || forecastSource.usingSampleCashFlow || forecastSource.usingSampleHeadcount;
+
+  // Prefer generated company forecasts, then uploaded forecast series, then labelled sample data.
+  const baseRevenueData = realForecastData?.revenue?.length
+    ? realForecastData.revenue
+    : uploadedForecastRows?.length
+      ? uploadedForecastRows
+      : revenueForecastData;
+  const baseExpenseData = realForecastData?.expenses?.length ? realForecastData.expenses : expenseForecastData;
   
   const adjustedRevenueData = useMemo(() => {
     return baseRevenueData.map((row: any) => ({
@@ -114,18 +166,20 @@ const ForecastingEngine: React.FC = () => {
   const adjustedExpenseData = useMemo(() => {
     return baseExpenseData.map((row: any) => ({
       ...row,
-      fy26: Math.round(row.fy26 * multiplier.expenses),
-      variance: Math.round(row.fy26 * multiplier.expenses - row.budget),
-      variancePct: ((row.fy26 * multiplier.expenses - row.budget) / row.budget * 100)
+      fy26: row.fy26 === null || row.fy26 === undefined ? null : Math.round(row.fy26 * multiplier.expenses),
+      variance: row.fy26 === null || row.fy26 === undefined || row.budget === null || row.budget === undefined ? null : Math.round(row.fy26 * multiplier.expenses - row.budget),
+      variancePct: row.fy26 === null || row.fy26 === undefined || !row.budget ? null : ((row.fy26 * multiplier.expenses - row.budget) / row.budget * 100)
     }));
   }, [scenario, multiplier, baseExpenseData]);
 
   // Read currency from localStorage (set by Variance Analysis page or global switcher)
-  const activeCurrency = (localStorage.getItem('fpa_currency') || 'AED').toUpperCase();
+  const activeCurrency = (localStorage.getItem('fpa_currency') || '').toUpperCase();
   const CURRENCY_SYMBOLS: Record<string, string> = { AED: 'AED ', INR: '₹', USD: '$', EUR: '€', GBP: '£' };
   const curSym = CURRENCY_SYMBOLS[activeCurrency] || activeCurrency + ' ';
 
   const formatCurrency = (value: number): string => {
+    if (!Number.isFinite(value)) return '—';
+    if (!activeCurrency) return `${value.toLocaleString('en-US')} (currency unavailable)`;
     const abs = Math.abs(value);
     if (activeCurrency === 'INR') {
       // Indian format: Crores / Lakhs
@@ -200,15 +254,16 @@ Provide CFO-level insights (max 200 words):
         'Actual/Forecast': formatCurrency(row.actual || row.forecast),
         Budget: formatCurrency(row.budget),
         'Last Year': formatCurrency(row.lastYear),
-        'vs Budget %': row.variance_vs_budget.toFixed(1) + '%',
-        'vs LY %': row.variance_vs_ly.toFixed(1) + '%',
-        Confidence: row.confidence ? row.confidence + '%' : 'N/A'
+        'vs Budget %': Number(row.variance_vs_budget || 0).toFixed(1) + '%',
+        'vs LY %': Number(row.variance_vs_ly || 0).toFixed(1) + '%',
+        Confidence: row.confidence ? row.confidence + '%' : 'N/A',
+        Source: usingSampleRevenue ? DEMO_FORECAST_NOTICE : forecastSourceLabel(forecastSource, 'revenue'),
       })));
       XLSX.utils.book_append_sheet(workbook, revenueSheet, 'Revenue Forecast');
 
       // Expense sheet
       const expenseSheet = XLSX.utils.json_to_sheet(adjustedExpenseData.map((row: any) => ({
-        Department: row.department,
+        Department: expenseDepartmentName(row),
         'Oct 25': formatCurrency(row.oct),
         'Nov 25': formatCurrency(row.nov),
         'Dec 25': formatCurrency(row.dec),
@@ -216,7 +271,8 @@ Provide CFO-level insights (max 200 words):
         'Q2 FY26': formatCurrency(row.q2),
         'FY26 Total': formatCurrency(row.fy26),
         Budget: formatCurrency(row.budget),
-        'Variance %': row.variancePct.toFixed(1) + '%'
+        'Variance %': Number(row.variancePct || 0).toFixed(1) + '%',
+        Source: usingSampleExpenses ? DEMO_FORECAST_NOTICE : forecastSourceLabel(forecastSource, 'expense'),
       })));
       XLSX.utils.book_append_sheet(workbook, expenseSheet, 'Expense Forecast');
 
@@ -228,7 +284,8 @@ Provide CFO-level insights (max 200 words):
         Outflows: formatCurrency(row.outflows.total),
         'Net CF': formatCurrency(row.netCashFlow),
         Closing: formatCurrency(row.closingBalance),
-        Status: row.belowBuffer ? '🔴 Alert' : '🟢 OK'
+        Status: row.belowBuffer ? '🔴 Alert' : '🟢 OK',
+        Source: DEMO_FORECAST_NOTICE,
       })));
       XLSX.utils.book_append_sheet(workbook, cashSheet, '13-Week Cash Flow');
 
@@ -240,7 +297,9 @@ Provide CFO-level insights (max 200 words):
   };
 
   const totalRevenueForecast = adjustedRevenueData.reduce((sum: number, row: any) => sum + row.forecast, 0);
-  const totalExpenseForecast = adjustedExpenseData.reduce((sum: number, row: any) => sum + row.fy26, 0);
+  const totalExpenseForecast = adjustedExpenseData.some((row: any) => row.fy26 === null || row.fy26 === undefined)
+    ? Number.NaN
+    : adjustedExpenseData.reduce((sum: number, row: any) => sum + row.fy26, 0);
   const netProfitForecast = totalRevenueForecast - totalExpenseForecast;
   const netMargin = totalRevenueForecast > 0 ? (netProfitForecast / totalRevenueForecast) * 100 : 0;
   if (netMargin > 50) {
@@ -274,14 +333,71 @@ Provide CFO-level insights (max 200 words):
 
   useEffect(() => {
     if (totalRevenueForecast <= 0) return;
+    if (!shouldPublishForecast(forecastSource) || usingSampleRevenue) return;
     const key = `${forecastPeriod}:${scenario}:${totalRevenueForecast.toFixed(0)}:${netProfitForecast.toFixed(0)}`;
     if (lastForecastCfoKey.current === key) return;
     lastForecastCfoKey.current = key;
     void pushForecastToCommandCenter().catch((e) => console.warn('[CFO] fpa_forecast', e));
-  }, [forecastPeriod, scenario, totalRevenueForecast, netProfitForecast, pushForecastToCommandCenter]);
+  }, [forecastPeriod, scenario, totalRevenueForecast, netProfitForecast, pushForecastToCommandCenter, forecastSource, usingSampleRevenue]);
+
+  const revenueYoY = forecastYoY(adjustedRevenueData);
+  const formatAmount = (value: unknown): string => {
+    const amount = displayForecastAmount(value);
+    return amount === null ? '—' : formatCurrency(amount);
+  };
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 via-blue-50 to-slate-50 p-6">
+      {showingSampleForecast && (
+        <div
+          role="status"
+          className="max-w-[1800px] mx-auto mb-6 bg-amber-100 border-2 border-amber-500 px-6 py-4 rounded-lg"
+        >
+          <p className="font-bold text-amber-950 tracking-wide">{DEMO_FORECAST_NOTICE}</p>
+          <p className="text-sm text-amber-900 mt-1">
+            {forecastSource.kind === 'missing'
+              ? 'No uploaded actual, budget, or forecast series is available. Figures marked as sample are demo projections, not live company forecasts.'
+              : 'Sample cash-flow, headcount, or incomplete forecast figures are demo data and are not live company projections.'}
+          </p>
+        </div>
+      )}
+
+      <div className="max-w-[1800px] mx-auto mb-6 grid grid-cols-1 md:grid-cols-4 gap-3">
+        <div className="bg-white rounded-lg border border-gray-200 px-4 py-3 text-sm">
+          <div className="font-semibold text-gray-900">{forecastSourceLabel(forecastSource, 'revenue')}</div>
+          <div className="text-gray-600">{forecastSource.hasActual ? 'Actual inputs loaded' : 'Actual inputs missing'}</div>
+        </div>
+        <div className="bg-white rounded-lg border border-gray-200 px-4 py-3 text-sm">
+          <div className="font-semibold text-gray-900">{forecastSourceLabel({ ...forecastSource, usingSampleExpenses }, 'expense')}</div>
+          <div className="text-gray-600">{forecastSource.hasBudget ? 'Budget inputs loaded' : 'Budget inputs missing'}</div>
+        </div>
+        <div className="bg-white rounded-lg border border-gray-200 px-4 py-3 text-sm">
+          <div className="font-semibold text-gray-900">{forecastSourceLabel(forecastSource, 'cash')}</div>
+          <div className="text-gray-600">13-week cash flow uses sample figures</div>
+        </div>
+        <div className="bg-white rounded-lg border border-gray-200 px-4 py-3 text-sm">
+          <div className="font-semibold text-gray-900">{forecastSourceLabel(forecastSource, 'sample')}</div>
+          <div className="text-gray-600">
+            {forecastSource.hasForecastUpload ? 'Uploaded forecast file present' : 'No uploaded forecast file'}
+          </div>
+        </div>
+      </div>
+
+      {(forecastSource.kind === 'missing' || forecastSource.kind === 'partial') && (
+        <div className="max-w-[1800px] mx-auto mb-6 bg-yellow-50 border-b-2 border-yellow-400 px-6 py-4 rounded-lg">
+          <p className="font-semibold text-yellow-900">
+            {forecastSource.kind === 'missing'
+              ? 'Upload actual, budget, or forecast data to generate a company forecast'
+              : 'Forecast inputs are incomplete. Available company figures are shown separately from sample projections.'}
+          </p>
+          <p className="text-sm text-yellow-700 mt-1">
+            {!forecastSource.hasActual ? 'Actual data is missing. ' : ''}
+            {!forecastSource.hasBudget ? 'Budget data is missing. ' : ''}
+            {!forecastSource.hasForecastUpload ? 'Forecast upload is missing.' : ''}
+          </p>
+        </div>
+      )}
+
       {/* Header */}
       <div className="max-w-[1800px] mx-auto mb-6">
         <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
@@ -355,6 +471,12 @@ Provide CFO-level insights (max 200 words):
         </div>
       </div>
 
+      {unmappedExpenseWarning(actualData) && (
+        <div role="status" className="max-w-[1800px] mx-auto mb-6 bg-amber-50 border border-amber-300 px-6 py-4 rounded-lg">
+          <p className="text-sm font-semibold text-amber-950">{unmappedExpenseWarning(actualData)}</p>
+        </div>
+      )}
+
       {/* Scenario Toggle */}
       <div className="max-w-[1800px] mx-auto mb-6">
         <ScenarioToggle scenario={scenario} onScenarioChange={setScenario} />
@@ -372,7 +494,11 @@ Provide CFO-level insights (max 200 words):
               {formatCurrency(totalRevenueForecast)}
             </div>
             <div className="text-sm text-gray-500">
-              vs FY2025: +27.3% YoY
+              {usingSampleRevenue
+                ? `${DEMO_FORECAST_NOTICE}. Sample YoY is not a company result.`
+                : revenueYoY === null
+                  ? 'YoY comparison unavailable'
+                  : `vs prior year: ${revenueYoY >= 0 ? '+' : ''}${revenueYoY.toFixed(1)}% YoY`}
             </div>
           </div>
 
@@ -385,7 +511,9 @@ Provide CFO-level insights (max 200 words):
               {formatCurrency(totalExpenseForecast)}
             </div>
             <div className="text-sm text-gray-500">
-              vs FY2025: +24.5% YoY
+              {usingSampleExpenses
+                ? `${DEMO_FORECAST_NOTICE}. Sample YoY is not a company result.`
+                : forecastSourceLabel(forecastSource, 'expense')}
             </div>
           </div>
 
@@ -398,7 +526,8 @@ Provide CFO-level insights (max 200 words):
               {formatCurrency(netProfitForecast)}
             </div>
             <div className="text-sm text-gray-500">
-              Margin: {((netProfitForecast / totalRevenueForecast) * 100).toFixed(1)}%
+              Margin: {totalRevenueForecast > 0 ? ((netProfitForecast / totalRevenueForecast) * 100).toFixed(1) : '0.0'}%
+              {(usingSampleRevenue || usingSampleExpenses) ? ` · ${DEMO_FORECAST_NOTICE}` : ''}
             </div>
           </div>
 
@@ -410,8 +539,11 @@ Provide CFO-level insights (max 200 words):
             <div className="text-3xl font-bold text-gray-900 mb-1">
               {formatCurrency(3400000)}
             </div>
-            <div className="text-sm text-green-600">
-              +{formatCurrency(900000)} from today
+            <div className="text-sm text-amber-700">
+              {DEMO_FORECAST_NOTICE}. Sample cash, not a company projection.
+              {displayForecastAmount(actualData?.cashAndEquivalents) !== null
+                ? ` Uploaded cash position: ${formatCurrency(Number(actualData.cashAndEquivalents))}.`
+                : ''}
             </div>
           </div>
         </div>
@@ -425,6 +557,9 @@ Provide CFO-level insights (max 200 words):
               <Sparkles className="text-purple-600" size={20} />
               <h3 className="font-bold text-gray-900">AI Forecast Insights ({scenario.toUpperCase()} Case)</h3>
             </div>
+            {(usingSampleRevenue || usingSampleExpenses) && (
+              <p className="text-sm font-semibold text-amber-800 mb-2">{DEMO_FORECAST_NOTICE}. AI commentary based on sample inputs is not a live company forecast.</p>
+            )}
             <p className="text-sm text-gray-700 whitespace-pre-line">{aiInsights}</p>
           </div>
         </div>
@@ -474,6 +609,10 @@ Provide CFO-level insights (max 200 words):
             {/* Revenue Table */}
             <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
               <h3 className="text-lg font-bold text-gray-900 mb-4">Monthly Revenue Forecast</h3>
+              <p className="text-sm font-semibold text-amber-800 mb-3">
+                {usingSampleRevenue ? `${DEMO_FORECAST_NOTICE}. ` : ''}
+                {forecastSourceLabel(forecastSource, 'revenue')}
+              </p>
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
                   <thead className="bg-gray-50">
@@ -496,9 +635,9 @@ Provide CFO-level insights (max 200 words):
                           <div className="flex items-center justify-end gap-2">
                             <span>{formatCurrency(row.actual || row.forecast)}</span>
                             <span className={`text-xs px-2 py-0.5 rounded ${
-                              row.isActual ? 'bg-gray-100 text-gray-700' : 'bg-blue-100 text-blue-700'
+                              usingSampleRevenue ? 'bg-amber-100 text-amber-800' : row.isActual ? 'bg-gray-100 text-gray-700' : 'bg-blue-100 text-blue-700'
                             }`}>
-                              {row.isActual ? 'A' : 'F'}
+                              {usingSampleRevenue ? 'Sample' : row.isActual ? 'A' : 'F'}
                             </span>
                           </div>
                         </td>
@@ -525,7 +664,7 @@ Provide CFO-level insights (max 200 words):
                           ) : '—'}
                         </td>
                         <td className="py-3 px-4 text-center text-gray-600">
-                          {row.method ? (typeof row.method === 'string' ? row.method.replace('_', ' ') : row.method) : 'AI Forecast'}
+                          {usingSampleRevenue ? 'Sample' : row.method ? (typeof row.method === 'string' ? row.method.replace('_', ' ') : row.method) : 'AI Forecast'}
                         </td>
                       </tr>
                     ))}
@@ -537,6 +676,9 @@ Provide CFO-level insights (max 200 words):
             {/* Revenue Chart */}
             <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
               <h3 className="text-lg font-bold text-gray-900 mb-4">Revenue Forecast Chart</h3>
+              {usingSampleRevenue && (
+                <p className="text-sm font-semibold text-amber-800 mb-3">{DEMO_FORECAST_NOTICE}. Chart shows sample revenue, not a live company projection.</p>
+              )}
               <ResponsiveContainer width="100%" height={350}>
                 <ComposedChart data={adjustedRevenueData}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#E5E7EB" />
@@ -563,6 +705,10 @@ Provide CFO-level insights (max 200 words):
             {/* Expense Table */}
             <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
               <h3 className="text-lg font-bold text-gray-900 mb-4">Expense Forecast by Department</h3>
+              <p className="text-sm font-semibold text-amber-800 mb-3">
+                {usingSampleExpenses ? `${DEMO_FORECAST_NOTICE}. ` : ''}
+                {forecastSourceLabel({ ...forecastSource, usingSampleExpenses }, 'expense')}
+              </p>
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
                   <thead className="bg-gray-50">
@@ -581,18 +727,18 @@ Provide CFO-level insights (max 200 words):
                   <tbody>
                     {adjustedExpenseData.map((row: any, idx: number) => (
                       <tr key={idx} className="border-b border-gray-100 hover:bg-gray-50">
-                        <td className="py-3 px-4 font-medium text-gray-900">{row.department}</td>
-                        <td className="py-3 px-4 text-right text-gray-600">{formatCurrency(row.oct)}</td>
-                        <td className="py-3 px-4 text-right text-gray-600">{formatCurrency(row.nov)}</td>
-                        <td className="py-3 px-4 text-right text-gray-600">{formatCurrency(row.dec)}</td>
-                        <td className="py-3 px-4 text-right text-gray-600">{formatCurrency(row.q1 * multiplier.expenses)}</td>
-                        <td className="py-3 px-4 text-right text-gray-600">{formatCurrency(row.q2 * multiplier.expenses)}</td>
-                        <td className="py-3 px-4 text-right font-semibold text-gray-900">{formatCurrency(row.fy26)}</td>
-                        <td className="py-3 px-4 text-right text-gray-600">{formatCurrency(row.budget)}</td>
+                        <td className="py-3 px-4 font-medium text-gray-900">{expenseDepartmentName(row)}</td>
+                        <td className="py-3 px-4 text-right text-gray-600">{formatAmount(row.oct)}</td>
+                        <td className="py-3 px-4 text-right text-gray-600">{formatAmount(row.nov)}</td>
+                        <td className="py-3 px-4 text-right text-gray-600">{formatAmount(row.dec)}</td>
+                        <td className="py-3 px-4 text-right text-gray-600">{formatAmount(displayForecastAmount(row.q1) === null ? null : Number(row.q1) * multiplier.expenses)}</td>
+                        <td className="py-3 px-4 text-right text-gray-600">{formatAmount(displayForecastAmount(row.q2) === null ? null : Number(row.q2) * multiplier.expenses)}</td>
+                        <td className="py-3 px-4 text-right font-semibold text-gray-900">{formatAmount(row.fy26)}</td>
+                        <td className="py-3 px-4 text-right text-gray-600">{formatAmount(row.budget)}</td>
                         <td className={`py-3 px-4 text-right font-semibold ${
-                          row.variancePct > 0 ? 'text-green-600' : 'text-red-600'
+                          Number(row.variancePct) > 0 ? 'text-green-600' : 'text-red-600'
                         }`}>
-                          {row.variancePct > 0 ? '+' : ''}{row.variancePct.toFixed(1)}%
+                          {displayForecastAmount(row.variancePct) === null ? '—' : `${Number(row.variancePct) > 0 ? '+' : ''}${Number(row.variancePct).toFixed(1)}%`}
                         </td>
                       </tr>
                     ))}
@@ -604,6 +750,10 @@ Provide CFO-level insights (max 200 words):
             {/* Headcount Forecast */}
             <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
               <h3 className="text-lg font-bold text-gray-900 mb-4">Headcount Forecast</h3>
+              <p className="text-sm font-semibold text-amber-800 mb-3">
+                {forecastSource.usingSampleHeadcount ? `${DEMO_FORECAST_NOTICE}. ` : ''}
+                {forecastSourceLabel(forecastSource, 'headcount')}
+              </p>
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
                   <thead className="bg-gray-50">
@@ -660,6 +810,10 @@ Provide CFO-level insights (max 200 words):
         {/* Cash Flow Tab */}
         {activeTab === 'cashflow' && (
           <div className="space-y-6">
+            <div className="bg-amber-100 border-2 border-amber-500 px-6 py-4 rounded-lg">
+              <p className="font-bold text-amber-950">{DEMO_FORECAST_NOTICE}</p>
+              <p className="text-sm text-amber-900 mt-1">13-week cash flow, alerts, and AR/AP schedules are sample figures, not live company projections.</p>
+            </div>
             {/* Cash Flow Alerts */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               {cashFlowAlerts.filter(alert => alert.severity === 'critical' || alert.severity === 'warning').slice(0, 3).map(alert => (
@@ -688,6 +842,7 @@ Provide CFO-level insights (max 200 words):
             {/* Cash Flow Table */}
             <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
               <h3 className="text-lg font-bold text-gray-900 mb-4">13-Week Rolling Cash Flow</h3>
+              <p className="text-sm font-semibold text-amber-800 mb-3">{DEMO_FORECAST_NOTICE}. Sample cash flow, not a company projection.</p>
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
                   <thead className="bg-gray-50">
@@ -727,6 +882,7 @@ Provide CFO-level insights (max 200 words):
             {/* Cash Flow Chart */}
             <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
               <h3 className="text-lg font-bold text-gray-900 mb-4">Cash Flow Waterfall</h3>
+              <p className="text-sm font-semibold text-amber-800 mb-3">{DEMO_FORECAST_NOTICE}. Sample cash-flow chart.</p>
               <ResponsiveContainer width="100%" height={350}>
                 <ComposedChart data={cashFlowForecastData}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#E5E7EB" />
@@ -756,6 +912,7 @@ Provide CFO-level insights (max 200 words):
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
                 <h3 className="text-lg font-bold text-gray-900 mb-4">AR Collections Schedule</h3>
+                <p className="text-sm font-semibold text-amber-800 mb-3">{DEMO_FORECAST_NOTICE}. Sample AR schedule.</p>
                 <div className="space-y-3">
                   <div className="flex justify-between items-center py-2 border-b border-gray-200">
                     <span className="text-sm text-gray-600">Overdue (&gt;60 days)</span>
@@ -778,6 +935,7 @@ Provide CFO-level insights (max 200 words):
 
               <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
                 <h3 className="text-lg font-bold text-gray-900 mb-4">AP Payments Schedule</h3>
+                <p className="text-sm font-semibold text-amber-800 mb-3">{DEMO_FORECAST_NOTICE}. Sample AP schedule.</p>
                 <div className="space-y-3">
                   <div className="flex justify-between items-center py-2 border-b border-gray-200">
                     <span className="text-sm text-gray-600">Due this week</span>

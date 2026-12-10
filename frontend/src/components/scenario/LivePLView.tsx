@@ -14,6 +14,9 @@ import {
   Cell,
 } from 'recharts';
 import type { ScenarioType, ScenarioResult, MonthlyPL } from '../../types/scenarioEngine';
+import { formatFpaAmount } from '../../utils/fpaReportingIntegrity';
+
+let scenarioDisplayCurrency: string | null = null;
 
 const SCENARIO_COLORS: Record<ScenarioType, string> = {
   base: '#3B82F6',
@@ -23,19 +26,21 @@ const SCENARIO_COLORS: Record<ScenarioType, string> = {
 };
 
 function fmtCr(n: number) {
-  return `₹${n.toFixed(1)} Cr`;
+  return `Simulated ${formatFpaAmount(n, scenarioDisplayCurrency)}`;
 }
 function fmtL(n: number) {
-  return `₹${n.toFixed(1)} L`;
+  return `Assumption ${formatFpaAmount(n, scenarioDisplayCurrency)}`;
 }
 
 interface LivePLViewProps {
   result: ScenarioResult;
   baseResult: ScenarioResult;
+  currency?: string | null;
   onRegenerateNarrative?: () => Promise<void>;
 }
 
-export const LivePLView: React.FC<LivePLViewProps> = ({ result, baseResult, onRegenerateNarrative }) => {
+export const LivePLView: React.FC<LivePLViewProps> = ({ result, baseResult, currency = null, onRegenerateNarrative }) => {
+  scenarioDisplayCurrency = currency;
   const [regenLoading, setRegenLoading] = useState(false);
 
   const handleRegenerate = async () => {
@@ -267,7 +272,7 @@ export const LivePLView: React.FC<LivePLViewProps> = ({ result, baseResult, onRe
           </button>
         </div>
         <p className="text-sm text-[#94A3B8] leading-relaxed">
-          {result.aiNarrative || 'Under the ' + result.scenarioType + ' scenario, revenue reaches ₹' + result.annualKPIs.revenue.toFixed(1) + 'Cr (FY2026). EBITDA is ₹' + result.annualKPIs.ebitda.toFixed(1) + 'Cr (' + result.annualKPIs.ebitdaMarginPct.toFixed(1) + '% margin). Net profit ₹' + result.annualKPIs.netProfit.toFixed(1) + 'Cr. End cash ₹' + result.annualKPIs.endCash.toFixed(1) + 'Cr.'}
+          {result.aiNarrative || 'Simulated ' + result.scenarioType + ' scenario, not an actual financial result: revenue ' + formatFpaAmount(result.annualKPIs.revenue, scenarioDisplayCurrency) + '. EBITDA is ' + formatFpaAmount(result.annualKPIs.ebitda, scenarioDisplayCurrency) + ' (' + result.annualKPIs.ebitdaMarginPct.toFixed(1) + '% margin). Net profit ' + formatFpaAmount(result.annualKPIs.netProfit, scenarioDisplayCurrency) + '. End cash ' + formatFpaAmount(result.annualKPIs.endCash, scenarioDisplayCurrency) + '.'}
         </p>
       </div>
     </div>

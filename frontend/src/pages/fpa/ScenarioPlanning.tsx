@@ -117,10 +117,9 @@ const ScenarioPlanning: React.FC = () => {
 
     if (storedData) {
       setUploadedData(storedData);
-      const cur = localStorage.getItem('fpa_currency') || 'AED';
-      const sym = cur === 'INR' ? '₹' : 'AED ';
+      const cur = (storedData as UploadedFinancialData & { currency?: string }).currency || localStorage.getItem('fpa_currency');
       const rev = storedData.totalRevenue;
-      const revFmt = cur === 'INR' ? `₹${(rev/10000000).toFixed(1)} Cr` : `AED ${(rev/1000000).toFixed(1)}M`;
+      const revFmt = rev === null || rev === undefined ? 'Unavailable' : `${cur || 'currency unavailable'} ${Number(rev).toLocaleString('en-US')}`;
       toast.success(`📊 Scenarios loaded — Base revenue: ${revFmt}`);
     }
   }, []);
@@ -161,10 +160,9 @@ const ScenarioPlanning: React.FC = () => {
   });
 
   const formatCurrency = (value: number): string => {
-    const crore = value / 10000000;
-    const lakh = value / 100000;
-    if (Math.abs(crore) >= 1) return `₹${crore.toFixed(2)}Cr`;
-    return `₹${lakh.toFixed(2)}L`;
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return 'Unavailable';
+    const cur = (uploadedData as (UploadedFinancialData & { currency?: string }) | null)?.currency || localStorage.getItem('fpa_currency');
+    return `${cur ? `${cur} ` : ''}${Number(value).toLocaleString('en-US')}${cur ? '' : ' (currency unavailable)'}`;
   };
 
   const activeScenario = scenarios.find(s => s.id === activeScenarioId) || scenarios[1];
@@ -391,7 +389,9 @@ CFO language, specific and actionable, max 250 words.`;
     
     if (!best || !base || !worst || !custom) return [];
     
-    const openingCash = actualData?.cashAndEquivalents || 0;
+    const openingCash = actualData?.cashAndEquivalents === null || actualData?.cashAndEquivalents === undefined
+      ? null
+      : Number(actualData.cashAndEquivalents);
     
     // If no real data, return empty
     if (!actualData) return [];
@@ -406,29 +406,25 @@ CFO language, specific and actionable, max 250 words.`;
       
       return {
         month,
-        // Revenue data (in Crores for chart)
-        'Best Case': (best.results.revenue * growthFactor) / 10000000,
-        'Base Case': (base.results.revenue * growthFactor) / 10000000,
-        'Worst Case': (worst.results.revenue * growthFactor) / 10000000,
-        'Custom': (custom.results.revenue * growthFactor) / 10000000,
+        'Best Case': best.results.revenue * growthFactor,
+        'Base Case': base.results.revenue * growthFactor,
+        'Worst Case': worst.results.revenue * growthFactor,
+        'Custom': custom.results.revenue * growthFactor,
         
-        // Net Profit data
-        'Best Case NP': (best.results.netProfit * growthFactor) / 10000000,
-        'Base Case NP': (base.results.netProfit * growthFactor) / 10000000,
-        'Worst Case NP': (worst.results.netProfit * growthFactor) / 10000000,
-        'Custom NP': (custom.results.netProfit * growthFactor) / 10000000,
+        'Best Case NP': best.results.netProfit * growthFactor,
+        'Base Case NP': base.results.netProfit * growthFactor,
+        'Worst Case NP': worst.results.netProfit * growthFactor,
+        'Custom NP': custom.results.netProfit * growthFactor,
         
-        // EBITDA data
-        'Best Case EBITDA': (best.results.ebitda * growthFactor) / 10000000,
-        'Base Case EBITDA': (base.results.ebitda * growthFactor) / 10000000,
-        'Worst Case EBITDA': (worst.results.ebitda * growthFactor) / 10000000,
-        'Custom EBITDA': (custom.results.ebitda * growthFactor) / 10000000,
+        'Best Case EBITDA': best.results.ebitda * growthFactor,
+        'Base Case EBITDA': base.results.ebitda * growthFactor,
+        'Worst Case EBITDA': worst.results.ebitda * growthFactor,
+        'Custom EBITDA': custom.results.ebitda * growthFactor,
         
-        // Cash Position data
-        'Best Case Cash': (openingCash + (best.results.netProfit * growthFactor * 0.8)) / 10000000,
-        'Base Case Cash': (openingCash + (base.results.netProfit * growthFactor * 0.8)) / 10000000,
-        'Worst Case Cash': (openingCash + (worst.results.netProfit * growthFactor * 0.8)) / 10000000,
-        'Custom Cash': (openingCash + (custom.results.netProfit * growthFactor * 0.8)) / 10000000,
+        'Best Case Cash': openingCash === null ? null : openingCash + (best.results.netProfit * growthFactor * 0.8),
+        'Base Case Cash': openingCash === null ? null : openingCash + (base.results.netProfit * growthFactor * 0.8),
+        'Worst Case Cash': openingCash === null ? null : openingCash + (worst.results.netProfit * growthFactor * 0.8),
+        'Custom Cash': openingCash === null ? null : openingCash + (custom.results.netProfit * growthFactor * 0.8),
       };
     });
   }, [scenarios, uploadedData]);
@@ -474,7 +470,7 @@ CFO language, specific and actionable, max 250 words.`;
                   <GitBranch size={32} className="text-blue-600" />
                   <div>
                     <h1 className="text-3xl font-bold text-gray-900">🎯 Scenario Planning</h1>
-                    <p className="text-gray-600 mt-1">Model financial outcomes across multiple scenarios</p>
+                    <p className="text-gray-600 mt-1">Model financial outcomes across multiple scenarios. Driver defaults are scenario assumptions, not actual financial results.</p>
                   </div>
                 </div>
               </div>
@@ -781,7 +777,7 @@ CFO language, specific and actionable, max 250 words.`;
                 </h3>
                 <div className="space-y-3">
                   <div>
-                    <label className="text-xs text-gray-700 block mb-1">Avg Selling Price (₹)</label>
+                    <label className="text-xs text-gray-700 block mb-1">Avg Selling Price (assumption)</label>
                     <input
                       type="number"
                       value={revenueDrivers.averageSellingPrice}
@@ -848,7 +844,7 @@ CFO language, specific and actionable, max 250 words.`;
                         </div>
                         <div className="text-xs text-gray-600 space-y-1">
                           <div>= {result.endingCustomers.toLocaleString()} customers</div>
-                          <div>× ₹{result.effectivePrice.toFixed(0)} avg price</div>
+                          <div>× {result.effectivePrice.toFixed(0)} avg price (assumption)</div>
                           <div>× {revenueDrivers.purchasesPerCustomer} purchases</div>
                           <div className="pt-2 mt-2 border-t border-purple-200">
                             <strong>vs Simple Growth:</strong> {formatCurrency(simpleGrowthRevenue)}
@@ -1109,9 +1105,9 @@ CFO language, specific and actionable, max 250 words.`;
             <ComposedChart data={chartData}>
               <CartesianGrid strokeDasharray="3 3" stroke="#E5E7EB" />
               <XAxis dataKey="month" tick={{ fontSize: 11 }} />
-              <YAxis tickFormatter={(val) => `₹${val.toFixed(1)}Cr`} tick={{ fontSize: 12 }} />
+              <YAxis tickFormatter={(val) => formatCurrency(Number(val))} tick={{ fontSize: 12 }} />
               <Tooltip
-                formatter={(value: any) => formatCurrency(value * 10000000)}
+                formatter={(value: any) => formatCurrency(Number(value))}
                 contentStyle={{ backgroundColor: '#fff', border: '1px solid #E5E7EB', borderRadius: '8px' }}
               />
               <Legend />

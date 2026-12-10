@@ -22,6 +22,7 @@ import { getActiveCompanyId, useCompany } from '../../context/CompanyContext';
 import PeriodSelector from '../../components/PeriodSelector';
 import { fetchGLSummary, glSummaryToVarianceRows, getCurrentPeriod } from '../../services/glSummary.service';
 import { exportVarianceExcelWithAI } from '../../utils/fpa/excelExport';
+import { writeFpaSharedRecord } from '../../utils/fpaReportingIntegrity';
 
 const API_BASE = (import.meta.env.VITE_API_URL && String(import.meta.env.VITE_API_URL).trim()) || '';
 const DEFAULT_OWNER_BY_DEPARTMENT: Record<string, string> = {
@@ -454,11 +455,12 @@ export const VarianceAnalysis = () => {
         })),
         uploadedAt: new Date().toISOString(),
       };
-      localStorage.setItem('fpa_actual', JSON.stringify(actualPayload));
-      localStorage.setItem('fpa_actual_tb', JSON.stringify(actualPayload));
+      const stamped = { ...actualPayload, sourceKind: 'module_upload', sourceLabel: 'Variance Analysis upload', period: 'Annual total' };
+      writeFpaSharedRecord('fpa_actual', stamped, { sourceKind: 'module_upload', sourceLabel: 'Variance Analysis upload', writer: 'VarianceAnalysis', mode: 'explicit', period: 'Annual total' });
+      writeFpaSharedRecord('fpa_actual_tb', stamped, { sourceKind: 'module_upload', sourceLabel: 'Variance Analysis upload', writer: 'VarianceAnalysis', mode: 'explicit', period: 'Annual total' });
 
       setShowUploadModal(false);
-      alert(`✅ Successfully uploaded ${mappedData.length} variance items!\n\nRevenue: AED ${(totalRevenue/1000000).toFixed(1)}M | Expenses: AED ${(totalExpenses/1000000).toFixed(1)}M\n\nData saved — Forecasting Engine will use these as actuals.`);
+      alert(`✅ Successfully uploaded ${mappedData.length} variance items!\n\nRevenue: ${(localStorage.getItem('fpa_currency') || 'currency unavailable')} ${(totalRevenue/1000000).toFixed(1)}M | Expenses: ${(localStorage.getItem('fpa_currency') || 'currency unavailable')} ${(totalExpenses/1000000).toFixed(1)}M\n\nData saved — Forecasting Engine will use these as actuals.`);
     } catch (error: any) {
       alert('❌ Failed to upload file: ' + error.message);
     } finally {

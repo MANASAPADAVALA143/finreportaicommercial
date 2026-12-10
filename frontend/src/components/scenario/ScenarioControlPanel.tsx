@@ -16,7 +16,7 @@ const SLIDER_CONFIG = [
     sliders: [
       { key: 'revenueGrowthRate' as const, label: 'Revenue Growth', min: -20, max: 50, step: 0.5, unit: '%' },
       { key: 'newClientGrowth' as const, label: 'New Client Growth', min: -20, max: 60, step: 1, unit: '%' },
-      { key: 'avgRevenuePerClient' as const, label: 'Avg Revenue/Client', min: 3, max: 20, step: 0.5, unit: '₹L' },
+      { key: 'avgRevenuePerClient' as const, label: 'Avg Revenue/Client', min: 3, max: 20, step: 0.5, unit: 'assumption' },
       { key: 'churnRate' as const, label: 'Churn Rate', min: 0, max: 20, step: 0.5, unit: '%' },
       { key: 'priceIncrease' as const, label: 'Price Increase', min: -10, max: 20, step: 0.5, unit: '%' },
     ],
@@ -26,8 +26,8 @@ const SLIDER_CONFIG = [
     sliders: [
       { key: 'cogsPercent' as const, label: 'COGS % of Revenue', min: 20, max: 60, step: 0.5, unit: '%' },
       { key: 'headcountGrowth' as const, label: 'Headcount Growth', min: -10, max: 50, step: 1, unit: '%' },
-      { key: 'marketingSpend' as const, label: 'Marketing Spend', min: 1, max: 50, step: 0.5, unit: '₹L' },
-      { key: 'rdInvestment' as const, label: 'R&D Investment', min: 1, max: 30, step: 0.5, unit: '₹L' },
+      { key: 'marketingSpend' as const, label: 'Marketing Spend', min: 1, max: 50, step: 0.5, unit: 'assumption' },
+      { key: 'rdInvestment' as const, label: 'R&D Investment', min: 1, max: 30, step: 0.5, unit: 'assumption' },
       { key: 'overheadGrowth' as const, label: 'Overhead Growth', min: 0, max: 25, step: 0.5, unit: '%' },
     ],
   },
@@ -36,7 +36,7 @@ const SLIDER_CONFIG = [
     sliders: [
       { key: 'dso' as const, label: 'DSO', min: 15, max: 90, step: 1, unit: 'days' },
       { key: 'dpo' as const, label: 'DPO', min: 15, max: 90, step: 1, unit: 'days' },
-      { key: 'capex' as const, label: 'Capex', min: 0, max: 100, step: 1, unit: '₹L' },
+      { key: 'capex' as const, label: 'Capex', min: 0, max: 100, step: 1, unit: 'assumption' },
     ],
   },
 ];

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { KPIMetric } from '../../../types/kpi';
 import { LineChart, Line, ResponsiveContainer } from 'recharts';
+import { formatFpaAmount } from '../../../utils/fpaReportingIntegrity';
 
 interface KPICardProps {
   kpi: KPIMetric;
@@ -52,7 +53,7 @@ const KPICard: React.FC<KPICardProps> = ({ kpi, delay = 0 }) => {
   useEffect(() => {
     const duration = 1000;
     const steps = 60;
-    const increment = kpi.value / steps;
+    const increment = Number.isFinite(kpi.value) ? kpi.value / steps : 0;
     let current = 0;
     
     const timer = setInterval(() => {
@@ -114,11 +115,10 @@ const KPICard: React.FC<KPICardProps> = ({ kpi, delay = 0 }) => {
   };
 
   const formatValue = (value: number) => {
+    if (!Number.isFinite(value)) return 'Unavailable';
     if (kpi.unit === 'currency') {
-      const crore = value / 10000000;
-      const lakh = value / 100000;
-      if (Math.abs(crore) >= 1) return `₹${crore.toFixed(2)}Cr`;
-      return `₹${lakh.toFixed(2)}L`;
+      const currency = typeof localStorage !== 'undefined' ? localStorage.getItem('fpa_currency') : null;
+      return formatFpaAmount(value, currency);
     } else if (kpi.unit === 'percentage') {
       return `${value.toFixed(1)}%`;
     } else if (kpi.unit === 'days') {
@@ -146,7 +146,7 @@ const KPICard: React.FC<KPICardProps> = ({ kpi, delay = 0 }) => {
     return <Minus className="text-gray-500" size={20} />;
   };
 
-  const sparklineChartData = kpi.sparklineData.map((val: number) => ({ value: val }));
+  const sparklineChartData = (kpi.sparklineData || []).map((val: number) => ({ value: val }));
 
   return (
     <motion.div
@@ -176,11 +176,13 @@ const KPICard: React.FC<KPICardProps> = ({ kpi, delay = 0 }) => {
           </div>
 
           {/* Title */}
-          <h3 className="text-sm font-medium text-gray-600 mb-2">{kpi.title}</h3>
+          <h3 className="text-sm font-medium text-gray-600 mb-2">{kpi.title || (kpi as KPIMetric & { name?: string }).name}</h3>
 
           {/* Main Value */}
           <div className="text-3xl font-bold text-gray-900 mb-1">
-            {formatValue(displayValue)}
+            {kpi.formattedValue && (kpi.formattedValue === 'Unavailable' || displayValue === kpi.value || !Number.isFinite(kpi.value))
+              ? kpi.formattedValue
+              : formatValue(displayValue)}
           </div>
 
           {/* Sub Label */}
@@ -190,7 +192,7 @@ const KPICard: React.FC<KPICardProps> = ({ kpi, delay = 0 }) => {
 
           {/* Target vs Actual */}
           <div className="text-xs text-gray-500 mb-3">
-            Target: {formatValue(kpi.target)}
+            Target: {Number.isFinite(kpi.target) ? (kpi.unit === 'currency' && kpi.formattedValue ? formatValue(kpi.target) : formatValue(kpi.target)) : 'Unavailable'}
           </div>
 
           {/* Sparkline */}

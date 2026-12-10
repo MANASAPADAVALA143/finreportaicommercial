@@ -7,6 +7,7 @@ import React, { useState, useRef } from 'react';
 import { X, Upload, CheckCircle, AlertCircle, FileText, FileSpreadsheet, Layers } from 'lucide-react';
 import { parseTrialBalance, parseMultiSheetWorkbook, hasMultipleSheets, MultiSheetResult } from '../../services/fpaDataService';
 import toast from 'react-hot-toast';
+import { writeFpaSharedRecord } from '../../utils/fpaReportingIntegrity';
 
 interface UploadSlot {
   key: 'actual' | 'budget' | 'prior_year' | 'forecast' | 'departments' | 'scenarios';
@@ -160,14 +161,14 @@ export const MultiUploadModal: React.FC<MultiUploadModalProps> = ({ isOpen, onCl
     try {
       const parsedData = await parseTrialBalance(pendingFile);
       
-      localStorage.setItem(slot.storageKey, JSON.stringify({
+      writeFpaSharedRecord(slot.storageKey, {
         ...parsedData,
         uploadedAt: new Date().toISOString(),
         fileName: pendingFile.name,
         dataType: slot.key
-      }));
-      if (slot.key === 'actual') localStorage.setItem('fpa_actual_tb', JSON.stringify(parsedData));
-      if (slot.key === 'budget') localStorage.setItem('fpa_budget_tb', JSON.stringify(parsedData));
+      }, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
+      if (slot.key === 'actual') writeFpaSharedRecord('fpa_actual_tb', parsedData, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
+      if (slot.key === 'budget') writeFpaSharedRecord('fpa_budget_tb', parsedData, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
       if (slot.key === 'forecast') localStorage.setItem('fpa_forecast_data', JSON.stringify(parsedData));
 
       setUploadSlots(prev => prev.map(s => 
@@ -206,14 +207,14 @@ export const MultiUploadModal: React.FC<MultiUploadModalProps> = ({ isOpen, onCl
     try {
       const parsedData = await parseTrialBalance(file);
       
-      localStorage.setItem(slot.storageKey, JSON.stringify({
+      writeFpaSharedRecord(slot.storageKey, {
         ...parsedData,
         uploadedAt: new Date().toISOString(),
         fileName: file.name,
         dataType: slot.key
-      }));
-      if (slot.key === 'actual') localStorage.setItem('fpa_actual_tb', JSON.stringify(parsedData));
-      if (slot.key === 'budget') localStorage.setItem('fpa_budget_tb', JSON.stringify(parsedData));
+      }, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
+      if (slot.key === 'actual') writeFpaSharedRecord('fpa_actual_tb', parsedData, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
+      if (slot.key === 'budget') writeFpaSharedRecord('fpa_budget_tb', parsedData, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
       if (slot.key === 'forecast') localStorage.setItem('fpa_forecast_data', JSON.stringify(parsedData));
 
       setUploadSlots(prev => prev.map(s => 

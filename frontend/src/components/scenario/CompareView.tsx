@@ -10,6 +10,7 @@ import {
   ResponsiveContainer,
 } from 'recharts';
 import type { ScenarioType, ScenarioResult } from '../../types/scenarioEngine';
+import { formatFpaAmount } from '../../utils/fpaReportingIntegrity';
 
 const SCENARIO_CONFIG: Record<ScenarioType, { label: string; color: string }> = {
   base: { label: 'Base', color: '#3B82F6' },
@@ -18,12 +19,15 @@ const SCENARIO_CONFIG: Record<ScenarioType, { label: string; color: string }> = 
   stress: { label: 'Stress', color: '#EF4444' },
 };
 
+let scenarioDisplayCurrency: string | null = null;
+
 function fmtCr(n: number) {
-  return `₹${n.toFixed(1)} Cr`;
+  return `Simulated ${formatFpaAmount(n, scenarioDisplayCurrency)}`;
 }
 
 interface CompareViewProps {
   results: Record<ScenarioType, ScenarioResult>;
+  currency?: string | null;
   fy25Actual?: { revenue: number; grossProfit: number; grossMarginPct: number; ebitda: number; ebitdaMarginPct: number; netProfit: number; endCash: number };
 }
 
@@ -39,8 +43,10 @@ const FY25_ACTUAL = {
 
 export const CompareView: React.FC<CompareViewProps> = ({
   results,
+  currency = null,
   fy25Actual = FY25_ACTUAL,
 }) => {
+  scenarioDisplayCurrency = currency;
   const scenarios: ScenarioType[] = ['base', 'growth', 'conservative', 'stress'];
 
   const mergedRev = results.base.monthlyPL.map((m, i) => {
@@ -131,7 +137,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
           <thead>
             <tr className="border-b border-[#1E2D45]">
               <th className="text-left py-3 px-4 text-[#94A3B8] font-medium">Metric</th>
-              <th className="text-right py-3 px-4 text-[#F1F5F9] font-medium">FY25 Actual</th>
+              <th className="text-right py-3 px-4 text-[#F1F5F9] font-medium">Sample comparison — not actual</th>
               {scenarios.map((s) => (
                 <th key={s} className="text-right py-3 px-4 font-medium" style={{ color: SCENARIO_CONFIG[s].color }}>
                   {SCENARIO_CONFIG[s].label}
@@ -151,7 +157,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
               return (
                 <tr key={m.key} className="border-b border-[#1E2D45]">
                   <td className="py-2 px-4 text-[#94A3B8]">{m.label}</td>
-                  <td className="text-right py-2 px-4 text-[#F1F5F9]">{fmt(actualVal ?? 0, isPct)}</td>
+                  <td className="text-right py-2 px-4 text-[#F1F5F9]">Sample {fmt(actualVal ?? 0, isPct)}</td>
                   {scenarios.map((s) => (
                     <td key={s} className="text-right py-2 px-4" style={{ color: SCENARIO_CONFIG[s].color }}>
                       {fmt(getVal(results[s]) ?? 0, isPct)}

@@ -658,7 +658,15 @@ export const calculateDriverBasedRevenue = (drivers: RevenueDrivers) => {
  * Save to localStorage - shared across ALL FP&A modules
  */
 export const saveFPAData = (data: UploadedFinancialData) => {
-  localStorage.setItem('finreportai_fpa_data', JSON.stringify(data));
+  const previous = localStorage.getItem('finreportai_fpa_data');
+  if (previous) localStorage.setItem('finreportai_fpa_data__previous', previous);
+  localStorage.setItem('finreportai_fpa_data', JSON.stringify({
+    ...data,
+    sourceKind: 'uploaded',
+    sourceLabel: 'Scenario upload',
+    period: 'Annual total',
+    writtenAt: new Date().toISOString(),
+  }));
   console.log('✅ FPA Data saved to localStorage:', data.fileName);
 };
 
@@ -770,7 +778,15 @@ export const parseMultiSheetWorkbook = async (file: File): Promise<MultiSheetRes
               }
               
               // Save to localStorage with correct key
-              localStorage.setItem(mapping.key, JSON.stringify(parsedData));
+              const previous = localStorage.getItem(mapping.key);
+              if (previous) localStorage.setItem(`${mapping.key}__previous`, previous);
+              localStorage.setItem(mapping.key, JSON.stringify({
+                ...parsedData,
+                sourceKind: 'module_upload',
+                sourceLabel: 'Workbook upload',
+                period: 'Annual total',
+                writtenAt: new Date().toISOString(),
+              }));
               
               results.push({
                 sheetName,

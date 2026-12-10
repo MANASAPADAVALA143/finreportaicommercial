@@ -99,7 +99,7 @@ export const FPASuite = () => {
       if (!res.ok) throw new Error(data.detail || 'Upload failed');
       setMasterStatus(data.message);
 
-      const sync = await syncFpaMasterFromApi(selectedCompanyId);
+      const sync = await syncFpaMasterFromApi(selectedCompanyId, { overwrite: true });
       setShowMasterUpload(false);
       setMasterFile(null);
       if (sync.ok) {
@@ -117,7 +117,7 @@ export const FPASuite = () => {
       setMasterUploading(false);
     }
   };
-  const fmt = (v: number | null | undefined) => (v == null || Number.isNaN(Number(v))) ? "—" : `₹${(Number(v)/100000).toFixed(2)}L`;
+  const fmt = (v: number | null | undefined) => (v == null || Number.isNaN(Number(v))) ? "Unavailable" : String(v);
 
   const parseStored = (key: string) => {
     const raw = localStorage.getItem(key);
@@ -135,56 +135,32 @@ export const FPASuite = () => {
     const forecast = parseStored('fpa_forecast') || parseStored('fpa_forecast_data') || {};
     const scenarios = parseStored('fpa_scenarios') || {};
 
-    const revenue = Number(actual.totalRevenue || 0);
-    const cogs = Number(actual.costOfGoodsSold || 0);
-    const opex = Number(actual.totalOperatingExpenses || 0);
-    const cash = Number(actual.cashAndEquivalents || 0);
-    const budgetRevenue = Number(budget.totalRevenue || 0);
-    const budgetOpex = Number(budget.totalOperatingExpenses || 0);
-
-    const seasonal = [0.85,0.88,1.05,0.92,0.98,1.02,0.96,1.08,1.12,1.18,1.22,1.15];
-    const monthNames = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-    const baseMonthlyRevenue = revenue > 0 ? revenue / 12 : 0;
-    const baseMonthlyCost = (cogs + opex) > 0 ? (cogs + opex) / 12 : 0;
-    const monthlyActuals = monthNames.map((month, idx) => {
-      const revFactor = seasonal[idx];
-      const costFactor = seasonal[seasonal.length - 1 - idx];
-      return {
-        month,
-        revenue: Math.round(baseMonthlyRevenue * revFactor),
-        costs: Math.round(baseMonthlyCost * costFactor),
-      };
-    });
-
-    const segmentVariancePct = [
-      { account: 'Product Sales', variancePct: 74.2 },
-      { account: 'Services', variancePct: 34.1 },
-      { account: 'SaaS', variancePct: 58.7 },
-      { account: 'Consulting', variancePct: 28.9 },
-      { account: 'Other', variancePct: 18.3 },
-    ];
-    const segmentBudgetBase = (budgetRevenue || revenue) > 0 ? (budgetRevenue || revenue) / segmentVariancePct.length : 0;
-    const segmentRows = segmentVariancePct.map((s) => {
-      const segBudget = Math.round(segmentBudgetBase);
-      const segActual = Math.round(segBudget * (1 + s.variancePct / 100));
-      return { account: s.account, budget: segBudget, actual: segActual };
-    });
+    const present = (value: unknown) => {
+      if (value === null || value === undefined || value === '') return null;
+      const n = Number(value);
+      return Number.isFinite(n) ? n : null;
+    };
+    const revenue = present(actual.totalRevenue);
+    const cogs = present(actual.costOfGoodsSold);
+    const opex = present(actual.totalOperatingExpenses ?? actual.totalExpenses);
+    const cash = present(actual.cashAndEquivalents);
+    const budgetRevenue = present(budget.totalRevenue);
+    const budgetOpex = present(budget.totalOperatingExpenses ?? budget.totalExpenses);
+    const currency = actual.currency || budget.currency || localStorage.getItem('fpa_currency') || null;
 
     return {
       company: 'FPA Suite',
-      period: 'Current Period',
-      currency: 'USD',
+      period: actual.period || 'Annual total',
+      currency: currency || 'currency unavailable',
+      source: actual.sourceLabel || actual.sourceKind || actual.fileName || 'Uploaded data',
       variance: {
         rows: [
-          ...segmentRows,
-          { account: 'Operating Expenses', budget: budgetOpex || opex, actual: opex },
+          { account: 'Total Revenue', budget: budgetRevenue, actual: revenue },
+          { account: 'Operating Expenses', budget: budgetOpex, actual: opex },
         ],
       },
       budget: {
-        departments: [
-          { name: 'Operations', budget: budgetOpex || opex, spent: opex },
-          { name: 'Sales', budget: Math.round((budgetRevenue || revenue) * 0.25), spent: Math.round(revenue * 0.22) },
-        ],
+        departments: [],
       },
       kpi: {
         actuals: { revenue, cogs, opex, cash },
@@ -193,24 +169,27 @@ export const FPASuite = () => {
         monthly_actuals: Array.isArray(forecast.months) && forecast.months.length >= 2
           ? forecast.months.slice(0, 6).map((m: string, i: number) => ({
               month: m,
-              revenue: Number(forecast.domesticRevenue?.[i] || 0) + Number(forecast.exportRevenue?.[i] || 0) + Number(forecast.serviceRevenue?.[i] || 0),
-              costs: Math.round((cogs + opex) / 12),
+              revenue: present(forecast.domesticRevenue?.[i]) === null && present(forecast.exportRevenue?.[i]) === null && present(forecast.serviceRevenue?.[i]) === null
+                ? null
+                : (present(forecast.domesticRevenue?.[i]) ?? 0) + (present(forecast.exportRevenue?.[i]) ?? 0) + (present(forecast.serviceRevenue?.[i]) ?? 0),
+              costs: null,
             }))
-          : monthlyActuals,
+          : [],
       },
       scenarios: {
         base: { revenue, cogs, opex },
         adjustments: {
           optimistic_rev_pct: 8,
           pessimistic_rev_pct: -8,
+          assumption: true,
           scenarios_count: Array.isArray(scenarios.scenarios) ? scenarios.scenarios.length : 0,
         },
       },
       reports: {
-        variance_summary: `Revenue ${fmt(revenue)} vs budget ${fmt((budgetRevenue || revenue))}.`,
+        variance_summary: `Revenue ${fmt(revenue)} vs budget ${fmt(budgetRevenue)}. Annual totals are not period-specific figures.`,
         kpi_summary: `Cash ${fmt(cash)} and opex ${fmt(opex)}.`,
-        forecast_summary: 'Generated from FP&A suite upload data.',
-        cash_position: cash > 0 ? 'Positive' : 'Constrained',
+        forecast_summary: 'Exported from stored FP&A source data. Seasonal monthly splits are not generated.',
+        cash_position: cash === null ? 'Unavailable' : cash > 0 ? 'Positive' : 'Recorded cash balance',
       },
     };
   };
@@ -572,18 +551,17 @@ export const FPASuite = () => {
           {(() => {
             try {
               const a = JSON.parse(localStorage.getItem('fpa_actual') || '{}');
-              const cur = localStorage.getItem('fpa_currency') || 'AED';
+              const cur = a.currency || localStorage.getItem('fpa_currency') || 'currency unavailable';
               if (a?.totalRevenue > 0) {
-                const fmt = (n: number) => cur === 'INR'
-                  ? `₹${(n/10000000).toFixed(1)}Cr` : `${cur} ${(n/1000000).toFixed(1)}M`;
+                const fmtAmount = (n: number | null | undefined) => n === null || n === undefined || !Number.isFinite(Number(n)) ? 'Unavailable' : `${cur} ${Number(n).toLocaleString('en-US')}`;
                 return (
                   <div className="bg-emerald-50 border border-emerald-300 rounded-lg p-4 mt-4 flex items-center justify-between">
                     <div>
                       <p className="text-sm font-semibold text-emerald-800">
-                        ✅ Master data loaded — all modules populated
+                        Stored FP&A data loaded · Source: {a.sourceLabel || a.fileName || 'Uploaded data'} · Period: {a.period || 'Annual total'}
                       </p>
                       <p className="text-xs text-emerald-600 mt-0.5">
-                        Revenue: {fmt(a.totalRevenue)} · Expenses: {fmt(a.totalExpenses || 0)} · Currency: {cur} · {a.rowCount || 0} line items
+                        Revenue: {fmtAmount(a.totalRevenue)} · Expenses: {fmtAmount(a.totalExpenses)} · Currency: {cur} · {a.rowCount || 0} line items
                       </p>
                     </div>
                     <button onClick={() => { localStorage.removeItem('fpa_actual'); localStorage.removeItem('fpa_budget'); window.location.reload(); }}

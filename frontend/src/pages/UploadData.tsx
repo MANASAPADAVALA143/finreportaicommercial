@@ -7,6 +7,7 @@ import { parseTrialBalanceFromRows } from '../services/fpaDataService';
 import { saveCFOServicesContext } from '../types/cfoServicesContext';
 import { parseCFOServicesContextFromRows } from '../utils/cfoContextParser';
 import { useAgentActivity } from '../context/AgentActivityContext';
+import { writeFpaSharedRecord } from '../utils/fpaReportingIntegrity';
 
 interface TrialBalanceRow {
   accountCode: string;
@@ -117,9 +118,13 @@ export const UploadData: React.FC = () => {
       if (fpaData?.length) {
         const fpaParsed = await parseTrialBalanceFromRows(fpaData, file.name).catch(() => null);
         if (fpaParsed) {
-          localStorage.setItem('finreport_fpa_budget', JSON.stringify(fpaParsed));
-          localStorage.setItem('finreport_fpa_actuals', JSON.stringify(fpaParsed));
+          writeFpaSharedRecord('finreport_fpa_budget', fpaParsed, { sourceKind: 'uploaded', sourceLabel: 'Upload Data', writer: 'UploadData', mode: 'explicit', period: 'Annual total' });
+          writeFpaSharedRecord('finreport_fpa_actuals', fpaParsed, { sourceKind: 'uploaded', sourceLabel: 'Upload Data', writer: 'UploadData', mode: 'explicit', period: 'Annual total' });
         } else {
+          const previousBudget = localStorage.getItem('finreport_fpa_budget');
+          const previousActual = localStorage.getItem('finreport_fpa_actuals');
+          if (previousBudget) localStorage.setItem('finreport_fpa_budget__previous', previousBudget);
+          if (previousActual) localStorage.setItem('finreport_fpa_actuals__previous', previousActual);
           localStorage.setItem('finreport_fpa_budget', JSON.stringify(fpaData));
           localStorage.setItem('finreport_fpa_actuals', JSON.stringify(fpaData));
         }

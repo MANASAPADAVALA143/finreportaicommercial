@@ -13,7 +13,8 @@ export function calculateScenario(
   assumptions: ScenarioAssumptions,
   scenarioType: ScenarioType,
   baseAnnualRevenue: number = BASE_REVENUE_CR,
-  openingCashCr: number = OPENING_CASH_CR
+  openingCashCr: number = OPENING_CASH_CR,
+  assumptionScale = 1,
 ): Omit<ScenarioResult, 'aiNarrative'> {
   const monthlyRevenue = calculateMonthlyRevenue(assumptions, baseAnnualRevenue);
   const monthlyPL: MonthlyPL[] = [];
@@ -26,16 +27,16 @@ export function calculateScenario(
     const grossProfit = revenue - cogs;
     const grossMarginPct = revenue > 0 ? (grossProfit / revenue) * 100 : 0;
 
-    const baseHeadcost = (assumptions.rdInvestment * 1.5 * (1 + assumptions.headcountGrowth / 100)) / 12;
-    const marketingExpense = (assumptions.marketingSpend / 12) * (1 + index * 0.01);
-    const rdExpense = assumptions.rdInvestment / 12;
+    const baseHeadcost = (assumptions.rdInvestment * assumptionScale * 1.5 * (1 + assumptions.headcountGrowth / 100)) / 12;
+    const marketingExpense = (assumptions.marketingSpend * assumptionScale / 12) * (1 + index * 0.01);
+    const rdExpense = assumptions.rdInvestment * assumptionScale / 12;
     const overhead = (baseAnnualRevenue * 0.08 * (1 + assumptions.overheadGrowth / 100)) / 12;
     const totalOpex = baseHeadcost + marketingExpense + rdExpense + overhead;
 
     const ebitda = grossProfit - totalOpex;
     const ebitdaMarginPct = revenue > 0 ? (ebitda / revenue) * 100 : 0;
 
-    const depreciation = (assumptions.capex / 12 / 5);
+    const depreciation = (assumptions.capex * assumptionScale / 12 / 5);
     const ebit = ebitda - depreciation;
     const financeCost = cumulativeCash < 0 ? Math.abs(cumulativeCash) * 0.01 : 0;
     const pbt = ebit - financeCost;
@@ -45,7 +46,7 @@ export function calculateScenario(
 
     const dsoImpact = (revenue * assumptions.dso) / 365;
     const dpoImpact = (cogs * assumptions.dpo) / 365;
-    const capexMonthly = assumptions.capex / 12;
+    const capexMonthly = assumptions.capex * assumptionScale / 12;
     const cashFlow = netProfit + depreciation - capexMonthly + dpoImpact - dsoImpact;
     cumulativeCash += cashFlow;
 
@@ -156,7 +157,10 @@ function computePercentiles(arr: number[]): { p10: number; p25: number; p50: num
 
 export function runMonteCarlo(
   baseAssumptions: ScenarioAssumptions,
-  iterations: number = 1000
+  iterations: number = 1000,
+  baseAnnualRevenue: number = BASE_REVENUE_CR,
+  openingCash: number = OPENING_CASH_CR,
+  assumptionScale = 1,
 ): MonteCarloResult {
   const results: MonteCarloKPIs[] = [];
 
@@ -180,7 +184,7 @@ export function runMonteCarlo(
       capex: Math.max(0, rand(baseAssumptions.capex, 5)),
     };
 
-    const r = calculateScenario(randomised, 'base', BASE_REVENUE_CR, OPENING_CASH_CR);
+    const r = calculateScenario(randomised, 'base', baseAnnualRevenue, openingCash, assumptionScale);
     results.push({
       revenue: r.annualKPIs.revenue,
       ebitda: r.annualKPIs.ebitda,
@@ -197,9 +201,9 @@ export function runMonteCarlo(
   const marginArr = results.map((r) => r.ebitdaMarginPct);
 
   const ebitdaPositive = results.filter((r) => r.ebitda > 0).length / iterations;
-  const revenueAbove40 = results.filter((r) => r.revenue > 40).length / iterations;
-  const revenueAbove50 = results.filter((r) => r.revenue > 50).length / iterations;
-  const cashAbove15 = results.filter((r) => r.endCash > 15).length / iterations;
+  const revenueAbove40 = results.filter((r) => r.revenue > baseAnnualRevenue).length / iterations;
+  const revenueAbove50 = results.filter((r) => r.revenue > baseAnnualRevenue * 1.25).length / iterations;
+  const cashAbove15 = results.filter((r) => r.endCash > openingCash).length / iterations;
 
   return {
     iterations,

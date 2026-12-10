@@ -26,6 +26,14 @@ import { loadFPAActual, loadFPABudget, loadFPAForecast, checkDataAvailability, g
 import { useCompany } from '../../context/CompanyContext';
 import PeriodSelector from '../../components/PeriodSelector';
 import { fetchGLSummary, getCurrentPeriod, type GLSummary } from '../../services/glSummary.service';
+import {
+  DEMO_DATA_NOTICE,
+  classifyManagementReportingSource,
+  flashMetricsFromUploads,
+  sourceLabel,
+} from './managementReportingSource';
+import { unmappedExpenseWarning } from '../../utils/fpaExpenseMapping';
+import { describeFpaPeriod, describeFpaSource } from '../../utils/fpaReportingIntegrity';
 
 const ManagementReporting: React.FC = () => {
   const navigate = useNavigate();
@@ -39,6 +47,13 @@ const ManagementReporting: React.FC = () => {
   const [realSections, setRealSections] = useState<BoardPackSection[]>([]);
   const [glSummary, setGlSummary] = useState<GLSummary | null>(null);
   const [periodRange, setPeriodRange] = useState(getCurrentPeriod);
+  const reportingSource = classifyManagementReportingSource({
+    actual: actualData,
+    budget: budgetData,
+    forecast: forecastData,
+  });
+  const usingSampleBoardPack = reportingSource.usingSampleBoardPack;
+  const uploadedFlashMetrics = flashMetricsFromUploads(actualData, budgetData);
 
   useEffect(() => {
     if (!activeCompanyId) return;
@@ -55,13 +70,14 @@ const ManagementReporting: React.FC = () => {
     setBudgetData(budget);
     setForecastData(forecast);
     
-    // Generate real board pack sections from uploaded data
+    // Generate board pack sections from uploaded actual and budget data.
+    // Sample sections are used only when uploads are incomplete, and must stay labelled as demo data.
     if (actual && budget) {
       const generated = generateBoardPackSections(actual, budget);
       setRealSections(generated as BoardPackSection[]);
       setSections(generated as BoardPackSection[]);
     } else {
-      // Use mock data if no real data
+      setRealSections([]);
       setSections(initialSections);
     }
   }, []);
@@ -73,8 +89,9 @@ const ManagementReporting: React.FC = () => {
   const [aiCommentary, setAiCommentary] = useState<Record<string, AICommentary>>({});
   const [generatingCommentary, setGeneratingCommentary] = useState<string | null>(null);
 
-  const formatCurrency = (value: number): string => {
-    return `AED ${value.toLocaleString('en-AE', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
+  const formatCurrency = (value: number | null | undefined): string => {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return 'Unavailable';
+    return `AED ${Number(value).toLocaleString('en-AE', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
   };
 
   const pctOfRev = (n: number, rev: number) => (rev > 0 ? `${((n / rev) * 100).toFixed(1)}%` : '—');
@@ -153,6 +170,41 @@ const ManagementReporting: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 via-blue-50 to-slate-50 p-6">
+      {usingSampleBoardPack && (
+        <div
+          role="status"
+          className="max-w-[1800px] mx-auto mb-6 bg-amber-100 border-2 border-amber-500 px-6 py-4 rounded-lg"
+        >
+          <p className="font-bold text-amber-950 tracking-wide">{DEMO_DATA_NOTICE}</p>
+          <p className="text-sm text-amber-900 mt-1">
+            Board-pack and flash figures shown below are sample/mock data until both actual and budget uploads are available.
+          </p>
+        </div>
+      )}
+
+      {unmappedExpenseWarning(actualData) && (
+        <div role="status" className="max-w-[1800px] mx-auto mb-6 bg-amber-50 border border-amber-300 px-6 py-4 rounded-lg">
+          <p className="text-sm font-semibold text-amber-950">{unmappedExpenseWarning(actualData)}</p>
+        </div>
+      )}
+
+      <div className="max-w-[1800px] mx-auto mb-6 grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="bg-white rounded-lg border border-gray-200 px-4 py-3 text-sm">
+          <div className="font-semibold text-gray-900">{sourceLabel(reportingSource.kind, 'actual')}</div>
+          <div className="text-gray-600">{reportingSource.hasActual ? `Loaded from ${describeFpaSource(actualData)} · ${describeFpaPeriod(actualData)}` : 'No uploaded actuals'}</div>
+        </div>
+        <div className="bg-white rounded-lg border border-gray-200 px-4 py-3 text-sm">
+          <div className="font-semibold text-gray-900">{sourceLabel(reportingSource.kind, 'budget')}</div>
+          <div className="text-gray-600">{reportingSource.hasBudget ? `Loaded from ${describeFpaSource(budgetData)} · ${describeFpaPeriod(budgetData)}` : 'No uploaded budget'}</div>
+        </div>
+        <div className="bg-white rounded-lg border border-gray-200 px-4 py-3 text-sm">
+          <div className="font-semibold text-gray-900">{sourceLabel(reportingSource.kind, 'sample')}</div>
+          <div className="text-gray-600">
+            {usingSampleBoardPack ? 'Currently displayed for incomplete uploads' : 'Not used for board-pack sections'}
+          </div>
+        </div>
+      </div>
+
       {/* Data Missing Warning Banner */}
       {!dataCheck.available && !glSummary && (
         <div className="bg-yellow-50 border-b-2 border-yellow-400 px-6 py-4 rounded-lg mb-6">
@@ -181,7 +233,7 @@ const ManagementReporting: React.FC = () => {
           <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
             <div>
               <h2 className="text-lg font-bold text-gray-900">P&L — Generated from UAE GL</h2>
-              <p className="text-sm text-gray-500">{glSummary.period.start} to {glSummary.period.end} · {glSummary.je_count} JEs</p>
+              <p className="text-sm text-gray-500">{glSummary.period.start} to {glSummary.period.end} · {glSummary.je_count} JEs · GL source, not combined with Master P&L</p>
             </div>
             <div className="flex items-center gap-2">
               <PeriodSelector workspaceId={workspaceId} onPeriodChange={(s, e) => setPeriodRange({ start: s, end: e })} />
@@ -418,30 +470,63 @@ const ManagementReporting: React.FC = () => {
                     
                     {section.id === 'exec-summary' && (
                       <div className="text-xs text-gray-700 leading-relaxed">
-                        {aiCommentary.executiveSummary?.content || 
-                          "October 2025 delivered revenue of ₹33.0Cr against a budget of ₹35.0Cr (-5.7%). While revenue missed target, cost management improved with distribution expenses 7.7% under budget..."}
+                        {aiCommentary.executiveSummary?.content || (
+                          usingSampleBoardPack
+                            ? `${DEMO_DATA_NOTICE}. Sample executive commentary is not an actual company result.`
+                            : Array.isArray((section as any).metrics)
+                              ? (section as any).metrics.map((metric: any) => `${metric.label}: ${metric.value} (${metric.change})`).join(' · ')
+                              : 'Executive summary will use uploaded actual and budget figures.'
+                        )}
                       </div>
                     )}
                     
-                    {section.id === 'fin-highlights' && (
+                    {(section.id === 'fin-highlights' || section.id === 'financial-summary') && (
                       <div className="grid grid-cols-2 gap-2 text-xs">
-                        <div><span className="font-semibold">Revenue:</span> ₹33.0Cr <span className="text-red-600">▼5.7%</span></div>
-                        <div><span className="font-semibold">Gr Profit:</span> ₹14.5Cr <span className="text-red-600">▼19.4%</span></div>
-                        <div><span className="font-semibold">EBITDA:</span> ₹8.6Cr <span className="text-red-600">▼3.9%</span></div>
-                        <div><span className="font-semibold">Net Profit:</span> ₹5.1Cr <span className="text-red-600">▼37%</span></div>
+                        {usingSampleBoardPack ? (
+                          <>
+                            <div className="col-span-2 font-semibold text-amber-800">{DEMO_DATA_NOTICE}</div>
+                            <div><span className="font-semibold">Sample revenue:</span> ₹33.0Cr</div>
+                            <div><span className="font-semibold">Sample gross profit:</span> ₹14.5Cr</div>
+                            <div><span className="font-semibold">Sample EBITDA:</span> ₹8.6Cr</div>
+                            <div><span className="font-semibold">Sample net profit:</span> ₹5.1Cr</div>
+                          </>
+                        ) : Array.isArray((section as any).metrics) ? (
+                          (section as any).metrics.map((metric: any) => (
+                            <div key={metric.label}>
+                              <span className="font-semibold">{metric.label}:</span> {metric.value}{' '}
+                              <span className="text-gray-600">{metric.change}</span>
+                            </div>
+                          ))
+                        ) : (
+                          <div className="col-span-2 text-gray-500">Uploaded financial highlights are not available for this section.</div>
+                        )}
                       </div>
                     )}
                     
-                    {section.id === 'variance' && (
+                    {(section.id === 'variance' || section.id === 'variance-analysis') && (
                       <div className="text-xs text-gray-700 leading-relaxed">
-                        {aiCommentary.varianceCommentary?.content || 
-                          "Key unfavorable variances include Admin costs +20.8% (₹25L over), Export sales -11.1% (₹100L under), and COGS +8.8%..."}
+                        {aiCommentary.varianceCommentary?.content || (
+                          usingSampleBoardPack
+                            ? `${DEMO_DATA_NOTICE}. Sample variance commentary is not an actual company result.`
+                            : Array.isArray((section as any).metrics)
+                              ? (section as any).metrics.map((metric: any) => `${metric.label}: ${metric.value} (${metric.change})`).join(' · ')
+                              : 'Variance commentary will use uploaded actual and budget figures.'
+                        )}
                       </div>
                     )}
                     
-                    {!['exec-summary', 'fin-highlights', 'variance'].includes(section.id) && (
+                    {!['exec-summary', 'fin-highlights', 'financial-summary', 'variance', 'variance-analysis'].includes(section.id) && (
                       <div className="text-xs text-gray-500 italic">
-                        [Section content from {section.title.split('—')[0].trim()} module]
+                        {usingSampleBoardPack
+                          ? `${DEMO_DATA_NOTICE}. [${section.title.split('—')[0].trim()} sample section]`
+                          : `[Section content from uploaded ${section.title.split('—')[0].trim()} figures]`}
+                        {!usingSampleBoardPack && Array.isArray((section as any).metrics) && (
+                          <div className="mt-2 not-italic text-gray-700">
+                            {(section as any).metrics.map((metric: any) => (
+                              <div key={metric.label}>{metric.label}: {metric.value} ({metric.change})</div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -459,13 +544,20 @@ const ManagementReporting: React.FC = () => {
             <div className="border-t-4 border-b-4 border-gray-800 py-4 mb-6">
               <h2 className="text-2xl font-bold text-center text-gray-900">FINREPORT AI — FLASH REPORT</h2>
               <p className="text-center text-gray-600 mt-1">{period} | Generated: {new Date().toLocaleDateString()}</p>
+              {(!uploadedFlashMetrics || reportingSource.usingSampleFlashReport) && (
+                <p className="text-center font-bold text-amber-800 mt-2">{DEMO_DATA_NOTICE}</p>
+              )}
             </div>
 
             <div className="space-y-6">
               {/* Headline */}
               <div>
                 <h3 className="text-sm font-bold text-gray-700 mb-2 uppercase">Headline</h3>
-                <p className="text-lg text-gray-900 font-medium">{flashReportData.headline}</p>
+                <p className="text-lg text-gray-900 font-medium">
+                  {uploadedFlashMetrics && !reportingSource.usingSampleFlashReport
+                    ? 'Flash metrics below are calculated from uploaded actual and budget totals.'
+                    : `${DEMO_DATA_NOTICE}. ${flashReportData.headline}`}
+                </p>
               </div>
 
               {/* Key Metrics */}
@@ -475,23 +567,30 @@ const ManagementReporting: React.FC = () => {
                   <thead className="bg-gray-100">
                     <tr>
                       <th className="py-2 px-4 text-left">Metric</th>
-                      <th className="py-2 px-4 text-right">Actual</th>
-                      <th className="py-2 px-4 text-right">Budget</th>
+                      <th className="py-2 px-4 text-right">
+                        {uploadedFlashMetrics && !reportingSource.usingSampleFlashReport ? 'Actual uploaded' : 'Sample figure'}
+                      </th>
+                      <th className="py-2 px-4 text-right">
+                        {uploadedFlashMetrics && !reportingSource.usingSampleFlashReport ? 'Budget' : 'Sample budget'}
+                      </th>
                       <th className="py-2 px-4 text-right">Var</th>
                       <th className="py-2 px-4 text-right">Var %</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {flashReportData.keyMetrics.map((metric, idx) => (
+                    {(uploadedFlashMetrics && !reportingSource.usingSampleFlashReport
+                      ? uploadedFlashMetrics
+                      : flashReportData.keyMetrics
+                    ).map((metric, idx) => (
                       <tr key={idx} className="border-b border-gray-200">
                         <td className="py-2 px-4 font-medium">{metric.label}</td>
                         <td className="py-2 px-4 text-right">{formatCurrency(metric.actual)}</td>
                         <td className="py-2 px-4 text-right">{formatCurrency(metric.budget)}</td>
-                        <td className={`py-2 px-4 text-right font-semibold ${metric.variance >= 0 ? 'text-green-600' : 'text-red-600'}`}>
-                          {metric.variance >= 0 ? '▲' : '▼'}{formatCurrency(Math.abs(metric.variance))}
+                        <td className={`py-2 px-4 text-right font-semibold ${Number(metric.variance) >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                          {metric.variance === null || metric.variance === undefined ? 'Unavailable' : `${metric.variance >= 0 ? '▲' : '▼'}${formatCurrency(Math.abs(metric.variance))}`}
                         </td>
-                        <td className={`py-2 px-4 text-right font-semibold ${metric.variancePct >= 0 ? 'text-green-600' : 'text-red-600'}`}>
-                          {metric.variancePct.toFixed(1)}%
+                        <td className={`py-2 px-4 text-right font-semibold ${Number(metric.variancePct) >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                          {metric.variancePct === null || metric.variancePct === undefined ? 'Unavailable' : `${Number(metric.variancePct).toFixed(1)}%`}
                         </td>
                       </tr>
                     ))}
@@ -500,6 +599,7 @@ const ManagementReporting: React.FC = () => {
               </div>
 
               {/* Top Variances */}
+              {(!uploadedFlashMetrics || reportingSource.usingSampleFlashReport) && (
               <div className="grid grid-cols-2 gap-6">
                 <div>
                   <h3 className="text-sm font-bold text-green-700 mb-2 uppercase">✅ Favorable</h3>
@@ -518,26 +618,33 @@ const ManagementReporting: React.FC = () => {
                   </ul>
                 </div>
               </div>
+              )}
 
               {/* Key Messages */}
+              {(!uploadedFlashMetrics || reportingSource.usingSampleFlashReport) && (
               <div>
                 <h3 className="text-sm font-bold text-gray-700 mb-2 uppercase">Key Messages</h3>
+                <p className="text-xs font-semibold text-amber-800 mb-2">{DEMO_DATA_NOTICE}</p>
                 <ul className="space-y-2 text-sm text-gray-700">
                   {flashReportData.keyMessages.map((msg, idx) => (
                     <li key={idx}>• {msg}</li>
                   ))}
                 </ul>
               </div>
+              )}
 
               {/* Immediate Actions */}
+              {(!uploadedFlashMetrics || reportingSource.usingSampleFlashReport) && (
               <div>
                 <h3 className="text-sm font-bold text-gray-700 mb-2 uppercase">Immediate Actions</h3>
+                <p className="text-xs font-semibold text-amber-800 mb-2">{DEMO_DATA_NOTICE}</p>
                 <ol className="space-y-2 text-sm text-gray-700">
                   {flashReportData.immediateActions.map((action, idx) => (
                     <li key={idx}>{idx + 1}. {action}</li>
                   ))}
                 </ol>
               </div>
+              )}
             </div>
           </div>
         </div>
@@ -613,6 +720,7 @@ const ManagementReporting: React.FC = () => {
       <div className="max-w-[1800px] mx-auto mb-6">
         <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
           <h2 className="text-xl font-bold text-gray-900 mb-4">Report History</h2>
+          <p className="text-sm font-semibold text-amber-800 mb-3">{DEMO_DATA_NOTICE}. Report history rows are sample records, not generated company reports.</p>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="bg-gray-50">

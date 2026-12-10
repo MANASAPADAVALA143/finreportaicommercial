@@ -48,6 +48,7 @@ export default function BoardPack() {
 
   return (
     <FpaPageShell title="Board pack" subtitle="HTML preview · PDF (server)">
+      <p className="mb-4 rounded-lg border border-amber-400 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-950">DEMO DATA — NOT ACTUAL FINANCIAL RESULTS. Default company and liquidity wording are editable assumptions until source figures are entered.</p>
       <ErrorBanner message={err} />
       <div className="grid gap-6 lg:grid-cols-2">
         <div className="space-y-3 rounded-xl border border-slate-700 bg-slate-900/50 p-4">

@@ -1,4 +1,5 @@
 import React from 'react';
+import { formatFpaAmount } from '../../utils/fpaReportingIntegrity';
 
 const KPI_CONFIG = [
   { key: 'revenue' as const, label: 'Revenue', format: '₹Cr' as const, higherIsBetter: true },
@@ -18,8 +19,8 @@ interface AnnualKPIs {
   endCash: number;
 }
 
-function formatValue(value: number, format: '₹Cr' | '%'): string {
-  if (format === '₹Cr') return `₹${value.toFixed(1)} Cr`;
+function formatValue(value: number, format: '₹Cr' | '%', currency?: string | null): string {
+  if (format === '₹Cr') return `Simulated ${formatFpaAmount(value, currency)}`;
   return `${value.toFixed(1)}%`;
 }
 
@@ -27,9 +28,11 @@ interface ScenarioKPIBarProps {
   kpis: AnnualKPIs;
   baseKPIs: AnnualKPIs;
   isBaseCase: boolean;
+  currency?: string | null;
+  cashUnavailable?: boolean;
 }
 
-export const ScenarioKPIBar: React.FC<ScenarioKPIBarProps> = ({ kpis, baseKPIs, isBaseCase }) => {
+export const ScenarioKPIBar: React.FC<ScenarioKPIBarProps> = ({ kpis, baseKPIs, isBaseCase, currency = null, cashUnavailable = false }) => {
   return (
     <div className="flex flex-wrap gap-2 p-4 bg-[#111827] border-b border-[#1E2D45]">
       {KPI_CONFIG.map((c) => {
@@ -47,7 +50,7 @@ export const ScenarioKPIBar: React.FC<ScenarioKPIBarProps> = ({ kpis, baseKPIs, 
             <div className="text-[10px] text-[#94A3B8] uppercase tracking-wider mb-0.5">
               {c.label}
             </div>
-            <div className="text-lg font-bold text-[#F1F5F9]">{formatValue(val, c.format)}</div>
+            <div className="text-lg font-bold text-[#F1F5F9]">{c.key === 'endCash' && cashUnavailable ? 'Unavailable' : formatValue(val, c.format, currency)}</div>
             {isBaseCase ? (
               <div className="text-xs text-[#64748B]">— Base</div>
             ) : (
@@ -61,7 +64,7 @@ export const ScenarioKPIBar: React.FC<ScenarioKPIBarProps> = ({ kpis, baseKPIs, 
                   ? ''
                   : `${delta >= 0 ? '+' : ''}${
                       c.format === '₹Cr'
-                        ? `₹${delta.toFixed(1)} Cr`
+                        ? formatFpaAmount(delta, currency)
                         : `${delta >= 0 ? '+' : ''}${delta.toFixed(1)}pp`
                     } vs Base`}
               </div>

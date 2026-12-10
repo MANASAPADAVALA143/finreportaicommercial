@@ -2,9 +2,12 @@ import React, { useState, useCallback } from 'react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from 'recharts';
 import { runMonteCarlo, type MonteCarloResult } from '../../services/scenarioCalculator';
 import type { ScenarioAssumptions } from '../../types/scenarioEngine';
+import { formatFpaAmount } from '../../utils/fpaReportingIntegrity';
+
+let scenarioDisplayCurrency: string | null = null;
 
 function fmtCr(n: number) {
-  return `₹${n.toFixed(1)} Cr`;
+  return `Simulated ${formatFpaAmount(n, scenarioDisplayCurrency)}`;
 }
 
 function buildHistogram(data: number[], bins: number, threshold?: number) {
@@ -30,13 +33,18 @@ interface MonteCarloViewProps {
   baseAssumptions: ScenarioAssumptions;
   baseAnnualRevenue?: number;
   openingCashCr?: number;
+  assumptionScale?: number;
+  currency?: string | null;
 }
 
 export const MonteCarloView: React.FC<MonteCarloViewProps> = ({
   baseAssumptions,
   baseAnnualRevenue,
   openingCashCr,
+  assumptionScale = 1,
+  currency = null,
 }) => {
+  scenarioDisplayCurrency = currency;
   const [result, setResult] = useState<MonteCarloResult | null>(null);
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -47,12 +55,12 @@ export const MonteCarloView: React.FC<MonteCarloViewProps> = ({
     setProgress(0);
     const ITER = iterations;
     setTimeout(() => {
-      const r = runMonteCarlo(baseAssumptions, ITER);
+      const r = runMonteCarlo(baseAssumptions, ITER, baseAnnualRevenue, openingCashCr, assumptionScale);
       setResult(r);
       setProgress(ITER);
       setRunning(false);
     }, 100);
-  }, [baseAssumptions, iterations, baseAnnualRevenue, openingCashCr]);
+  }, [baseAssumptions, iterations, baseAnnualRevenue, openingCashCr, assumptionScale]);
 
   if (!result) {
     return (
@@ -86,9 +94,9 @@ export const MonteCarloView: React.FC<MonteCarloViewProps> = ({
 
   const probCards = [
     { label: 'P(EBITDA > 0)', value: result.probabilities.ebitdaPositive, sub: 'Positive EBITDA' },
-    { label: 'P(Revenue>₹40Cr)', value: result.probabilities.revenueAbove40, sub: 'Base target' },
-    { label: 'P(Revenue>₹50Cr)', value: result.probabilities.revenueAbove50, sub: 'Stretch goal' },
-    { label: 'P(Cash > ₹15Cr)', value: result.probabilities.cashAbove15, sub: 'Cash target' },
+    { label: 'P(Revenue > source base)', value: result.probabilities.revenueAbove40, sub: 'Simulated base target' },
+    { label: 'P(Revenue > 125% of source base)', value: result.probabilities.revenueAbove50, sub: 'Simulated stretch goal' },
+    { label: 'P(Cash > opening cash)', value: result.probabilities.cashAbove15, sub: 'Simulated cash target' },
   ];
 
   const revHist = buildHistogram(result.results.map((r) => r.revenue), 15);
@@ -223,7 +231,7 @@ export const MonteCarloView: React.FC<MonteCarloViewProps> = ({
           (range {fmtCr(result.percentiles.revenue.p10)} to {fmtCr(result.percentiles.revenue.p90)} at 80% confidence).
           EBITDA has {Math.round(result.probabilities.ebitdaPositive * 100)}% probability of being positive, with median{' '}
           {fmtCr(result.percentiles.ebitda.p50)} and P90 upside of {fmtCr(result.percentiles.ebitda.p90)}.
-          Cash position remains above ₹11Cr even in downside scenarios.
+          Cash figures are simulated scenario outputs, not actual company cash.
         </p>
       </div>
     </div>
