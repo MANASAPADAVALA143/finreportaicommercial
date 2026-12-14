@@ -1235,11 +1235,20 @@ export function InvoiceDetailModal({
       }
 
       // Slice 1: settlement JE first — never mark Paid if GL settle fails.
-      const { settleApInvoice } = await import('../../lib/ap-invoice/paymentService');
+      const {
+        settleApInvoice,
+        mapPaymentBankSelectionToGlCode,
+        apSettlementBankLabel,
+      } = await import('../../lib/ap-invoice/paymentService');
       const companyIdForLog = invoice.company_id ?? company.id;
       if (!companyIdForLog) {
         throw new Error('Missing company_id on invoice; cannot settle or append payment_log.');
       }
+      // Map UI bank → approved GL leaf before settle (unknown selection fails closed).
+      const bankSelection = markPaidForm.payment_bank.trim();
+      const bankAccountCode = mapPaymentBankSelectionToGlCode(bankSelection || null);
+      const paymentBankLabel =
+        (bankAccountCode && apSettlementBankLabel(bankAccountCode)) || bankSelection || null;
       // Settle current outstanding only — never resubmit original invoice total.
       const settle = await settleApInvoice({
         invoiceId: invoice.id,
@@ -1247,6 +1256,8 @@ export function InvoiceDetailModal({
         paymentReference: utrTrim || `mark-paid:${invoice.id}`,
         paymentDate: payDate,
         idempotencyKey: utrTrim || `mark-paid:${invoice.id}`,
+        bankAccountCode,
+        paymentBank: bankSelection || null,
       });
       if (!settle.ok) {
         throw new Error(settle.message || 'Settlement journal was not posted');
@@ -1262,7 +1273,7 @@ export function InvoiceDetailModal({
           utr_number: utrTrim || null,
           payment_method: markPaidForm.payment_method || null,
           payment_date: payDate,
-          payment_bank: markPaidForm.payment_bank.trim() || null,
+          payment_bank: paymentBankLabel,
           payment_note: markPaidForm.payment_note.trim() || null,
           payment_reference: utrTrim || settle.je_reference || null,
           payment_proof_url: proofUrl,
@@ -1281,7 +1292,7 @@ export function InvoiceDetailModal({
         payment_method: markPaidForm.payment_method || null,
         utr_number: utrTrim || null,
         payment_date: payDate,
-        payment_bank: markPaidForm.payment_bank.trim() || null,
+        payment_bank: paymentBankLabel,
         payment_note: markPaidForm.payment_note.trim() || settle.je_reference || null,
         paid_by: email,
       });
@@ -4059,13 +4070,31 @@ export function InvoiceDetailModal({
           </div>
           <div className="space-y-2">
             <Label>
-              Paying bank <span className="text-muted-foreground font-normal">(optional)</span>
+              Paying bank{' '}
+              <span className="text-muted-foreground font-normal">
+                (optional — blank defaults to ENBD 1002)
+              </span>
             </Label>
-            <Input
-              placeholder="e.g. HDFC Bank"
-              value={markPaidForm.payment_bank}
-              onChange={(e) => setMarkPaidForm((s) => ({ ...s, payment_bank: e.target.value }))}
-            />
+            <Select
+              value={markPaidForm.payment_bank || '__default__'}
+              onValueChange={(v) =>
+                setMarkPaidForm((s) => ({
+                  ...s,
+                  payment_bank: v === '__default__' ? '' : v,
+                }))
+              }
+            >
+              <SelectTrigger>
+                <SelectValue placeholder="Default: Cash at Bank - ENBD (1002)" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__default__">Default: Cash at Bank - ENBD (1002)</SelectItem>
+                <SelectItem value="1001">1001 — Cash in Hand - AED</SelectItem>
+                <SelectItem value="1002">1002 — Cash at Bank - ENBD</SelectItem>
+                <SelectItem value="1003">1003 — Cash at Bank - FAB</SelectItem>
+                <SelectItem value="1004">1004 — Cash at Bank - ADCB</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
           <div className="space-y-2">
             <Label>

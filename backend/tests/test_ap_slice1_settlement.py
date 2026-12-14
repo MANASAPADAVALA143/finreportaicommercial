@@ -365,6 +365,79 @@ def test_settle_posts_dr_3001_cr_bank_leaf_1002(monkeypatch):
     db.commit.assert_called()
 
 
+def test_settle_selected_bank_1003_is_credited_not_default_1002(monkeypatch):
+    """Mark Paid / settle with explicit FAB leaf must credit 1003, not silently 1002."""
+    inv = {
+        "id": "inv-fab",
+        "invoice_number": "INV-FAB",
+        "company_id": "co-a",
+        "total_amount": 500.0,
+        "status": "Approved",
+    }
+    pi = _pi("500", "INV-FAB")
+    created = {}
+
+    def fake_create(**kwargs):
+        created["kwargs"] = kwargs
+        return _JE(id="je-fab", entry_number="JE-FAB", reference=kwargs.get("reference"))
+
+    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
+    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
+    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
+    monkeypatch.setattr(settle, "create_journal_entry", fake_create)
+
+    result = settle.settle_ap_invoice(
+        MagicMock(),
+        tenant_id="ws-a",
+        company_id="co-a",
+        invoice_id="inv-fab",
+        amount=500.0,
+        bank_account_code="1003",
+        idempotency_key="fab-key",
+    )
+    assert result["ok"] is True
+    assert result["bank_account_code"] == "1003"
+    lines = created["kwargs"]["lines"]
+    assert lines[0]["account_code"] == "3001"
+    assert lines[0]["debit"] == 500.0
+    assert lines[1]["account_code"] == "1003"
+    assert lines[1]["account_name"] == "Cash at Bank - FAB"
+    assert lines[1]["credit"] == 500.0
+    assert lines[1]["account_code"] != "1002"
+
+
+def test_settle_selected_bank_1004_is_credited(monkeypatch):
+    inv = {
+        "id": "inv-adcb",
+        "invoice_number": "INV-ADCB",
+        "company_id": "co-a",
+        "total_amount": 200.0,
+        "status": "Approved",
+    }
+    pi = _pi("200", "INV-ADCB")
+    created = {}
+
+    def fake_create(**kwargs):
+        created["kwargs"] = kwargs
+        return _JE(id="je-adcb", entry_number="JE-ADCB", reference=kwargs.get("reference"))
+
+    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
+    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
+    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
+    monkeypatch.setattr(settle, "create_journal_entry", fake_create)
+
+    result = settle.settle_ap_invoice(
+        MagicMock(),
+        tenant_id="ws-a",
+        company_id="co-a",
+        invoice_id="inv-adcb",
+        bank_account_code="1004",
+    )
+    assert result["bank_account_code"] == "1004"
+    assert created["kwargs"]["lines"][1]["account_code"] == "1004"
+    assert "ADCB" in created["kwargs"]["lines"][1]["account_name"]
+
+
 def test_default_amount_uses_outstanding_not_invoice_total(monkeypatch):
     """After partial settlement, amount=None must settle remaining outstanding only."""
     inv = {

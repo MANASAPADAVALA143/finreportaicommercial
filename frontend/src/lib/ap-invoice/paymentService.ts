@@ -22,6 +22,17 @@ export {
 
 const API_BASE = (import.meta.env.VITE_API_URL && String(import.meta.env.VITE_API_URL).trim()) || '';
 
+export {
+  AP_SETTLEMENT_CASH_LEAVES,
+  DEFAULT_AP_SETTLEMENT_BANK_CODE,
+  apSettlementBankLabel,
+  buildSettleInvoicePayload,
+  mapPaymentBankSelectionToGlCode,
+  resolveSettleBankAccountCode,
+} from './paymentBankGl';
+
+import { buildSettleInvoicePayload } from './paymentBankGl';
+
 /** Mark selected invoices as scheduled for a given payment date */
 export async function schedulePayments(invoiceIds: string[], paymentDate: string) {
   if (!invoiceIds.length) return;
@@ -61,6 +72,10 @@ export async function settleApInvoice(params: {
   paymentReference?: string;
   paymentDate?: string;
   idempotencyKey?: string;
+  /** Approved GL cash leaf (1001–1004). Omit/blank → backend defaults to 1002. */
+  bankAccountCode?: string | null;
+  /** UI selection (code or known label); mapped before send. Unknown → throw. */
+  paymentBank?: string | null;
 }): Promise<SettleApResult> {
   const token = getStoredAccessToken();
   const workspace_id =
@@ -68,21 +83,24 @@ export async function settleApInvoice(params: {
     getStoredWorkspaceId() ||
     localStorage.getItem('gnanova_workspace_id') ||
     '';
+  const body = buildSettleInvoicePayload({
+    invoiceId: params.invoiceId,
+    companyId: params.companyId,
+    workspaceId: workspace_id,
+    amount: params.amount,
+    paymentReference: params.paymentReference,
+    paymentDate: params.paymentDate,
+    idempotencyKey: params.idempotencyKey,
+    bankAccountCode: params.bankAccountCode,
+    paymentBank: params.paymentBank,
+  });
   const res = await fetch(`${API_BASE}/api/uae/ap/settle-invoice`, {
     method: 'POST',
     headers: {
       ...workspaceHeaders(token, { 'Content-Type': 'application/json' }),
     },
     credentials: 'include',
-    body: JSON.stringify({
-      invoice_id: params.invoiceId,
-      company_id: params.companyId,
-      workspace_id,
-      amount: params.amount,
-      payment_reference: params.paymentReference || undefined,
-      payment_date: params.paymentDate || undefined,
-      idempotency_key: params.idempotencyKey || params.paymentReference || undefined,
-    }),
+    body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
