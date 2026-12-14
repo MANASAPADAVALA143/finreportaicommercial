@@ -9,6 +9,8 @@ import {
   isInvoiceOverdueByDate,
   normalizedOpenPaymentStatus,
 } from './paymentStatus';
+import { getStoredWorkspaceId, workspaceHeaders } from '../../services/workspaceService';
+import { getStoredAccessToken } from '../../utils/authToken';
 
 export {
   normalizedOpenPaymentStatus,
@@ -17,6 +19,8 @@ export {
   effectivePaymentDate,
   buildCashFlowWeeks,
 } from './paymentStatus';
+
+const API_BASE = (import.meta.env.VITE_API_URL && String(import.meta.env.VITE_API_URL).trim()) || '';
 
 /** Mark selected invoices as scheduled for a given payment date */
 export async function schedulePayments(invoiceIds: string[], paymentDate: string) {
@@ -35,28 +39,111 @@ export async function schedulePayments(invoiceIds: string[], paymentDate: string
   });
 }
 
-/** Mark invoices as paid (updates workflow status + payment fields) */
+export type SettleApResult = {
+  ok: boolean;
+  duplicate?: boolean;
+  journal_entry_id?: string;
+  je_reference?: string;
+  amount?: number;
+  outstanding_after?: number | null;
+  fully_settled?: boolean;
+  message?: string;
+};
+
+/**
+ * Slice 1: post settlement JE (Dr 3001 / Cr bank) before any Paid status write.
+ * Fail-closed — do not mark Paid if this throws.
+ */
+export async function settleApInvoice(params: {
+  invoiceId: string;
+  companyId: string;
+  amount?: number;
+  paymentReference?: string;
+  paymentDate?: string;
+  idempotencyKey?: string;
+}): Promise<SettleApResult> {
+  const token = getStoredAccessToken();
+  const workspace_id =
+    localStorage.getItem('active_workspace_id') ||
+    getStoredWorkspaceId() ||
+    localStorage.getItem('gnanova_workspace_id') ||
+    '';
+  const res = await fetch(`${API_BASE}/api/uae/ap/settle-invoice`, {
+    method: 'POST',
+    headers: {
+      ...workspaceHeaders(token, { 'Content-Type': 'application/json' }),
+    },
+    credentials: 'include',
+    body: JSON.stringify({
+      invoice_id: params.invoiceId,
+      company_id: params.companyId,
+      workspace_id,
+      amount: params.amount,
+      payment_reference: params.paymentReference || undefined,
+      payment_date: params.paymentDate || undefined,
+      idempotency_key: params.idempotencyKey || params.paymentReference || undefined,
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const detail = data?.detail;
+    const msg =
+      typeof detail === 'string'
+        ? detail
+        : detail?.message || detail?.code || `Settlement failed (${res.status})`;
+    throw new Error(msg);
+  }
+  return data as SettleApResult;
+}
+
+/** Mark invoices as paid — settlement JE required first (Slice 1 gate). */
 export async function markAsPaid(invoiceIds: string[], paymentReference: string) {
   if (!invoiceIds.length) return;
+  const company = await getMyCompany();
+  if (!company?.id) {
+    throw new Error('Select a company before marking invoices paid.');
+  }
 
-  const { error } = await supabase
-    .from('invoices')
-    .update({
-      payment_status: 'paid',
-      payment_reference: paymentReference,
-      paid_at: new Date().toISOString(),
-      status: 'Paid',
-    })
-    .in('id', invoiceIds);
-  if (error) throw error;
+  for (const id of invoiceIds) {
+    // Do not pass invoice total — backend settles current outstanding.
+    const settle = await settleApInvoice({
+      invoiceId: id,
+      companyId: company.id,
+      paymentReference,
+      idempotencyKey: paymentReference || `mark-paid:${id}`,
+    });
+    if (!settle.ok) {
+      throw new Error(settle.message || 'Settlement journal was not posted');
+    }
+    // Require explicit fully_settled === true (missing/undefined is NOT paid).
+    if (settle.fully_settled !== true) {
+      const { error: partialErr } = await supabase
+        .from('invoices')
+        .update({
+          payment_status: 'partial',
+          payment_reference: paymentReference,
+        })
+        .eq('id', id);
+      if (partialErr) throw partialErr;
+      continue;
+    }
+    const { error } = await supabase
+      .from('invoices')
+      .update({
+        payment_status: 'paid',
+        payment_reference: paymentReference,
+        paid_at: new Date().toISOString(),
+        status: 'Paid',
+      })
+      .eq('id', id);
+    if (error) throw error;
+    void notifyVendorStatusByInvoiceId(id, 'Paid');
+  }
+
   logAction('payment.marked_paid', 'invoice', null, getInvoiceflowWorkEmail(), {
     invoiceIds,
     paymentReference,
   });
-
-  for (const id of invoiceIds) {
-    void notifyVendorStatusByInvoiceId(id, 'Paid');
-  }
 }
 
 /** Invoices in the payment queue: unpaid / overdue / scheduled, not fully paid in workflow */

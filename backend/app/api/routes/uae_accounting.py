@@ -971,6 +971,81 @@ async def list_ap_goods_receipts(
     )
 
 
+class ApSettleIn(BaseModel):
+    invoice_id: str = Field(..., description="Supabase AP invoice UUID")
+    company_id: str
+    workspace_id: str = ""
+    amount: float | None = Field(None, description="Settlement amount; default = outstanding")
+    payment_reference: str | None = None
+    payment_date: str | None = Field(None, description="ISO date YYYY-MM-DD")
+    idempotency_key: str | None = None
+    bank_account_code: str | None = None
+
+
+@router.post("/ap/settle-invoice", summary="Settle AP invoice (Dr 3001 / Cr bank) — Mark Paid gate")
+async def settle_ap_invoice_route(
+    body: ApSettleIn,
+    ctx: WorkspaceContext = Depends(validate_workspace),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Fail-closed settlement JE. Caller may update Supabase Paid only after ok=true."""
+    from datetime import date as _date
+
+    from app.exceptions.period_control import PeriodControlError
+    from app.services.ap_settlement_service import ApSettlementError, settle_ap_invoice
+
+    tenant_id = ctx.workspace_id
+    body.workspace_id = _authorize_invoice_write(
+        db, ctx, [body.invoice_id], body.company_id, body.workspace_id
+    )
+    pay_date = None
+    if body.payment_date:
+        try:
+            pay_date = _date.fromisoformat(body.payment_date[:10])
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid payment_date") from exc
+    try:
+        return settle_ap_invoice(
+            db,
+            tenant_id=body.workspace_id or tenant_id,
+            company_id=body.company_id,
+            invoice_id=body.invoice_id,
+            amount=body.amount,
+            payment_reference=body.payment_reference,
+            payment_date=pay_date,
+            idempotency_key=body.idempotency_key,
+            bank_account_code=body.bank_account_code,
+            actor=getattr(ctx, "user_email", None) or getattr(ctx, "email", None),
+        )
+    except PeriodControlError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": exc.payload.get("error", "PERIOD"), "message": str(exc)},
+        ) from exc
+    except ApSettlementError as exc:
+        raise HTTPException(status_code=422, detail={"code": exc.code, "message": exc.message}) from exc
+
+
+@router.get("/ap/control-reconciliation", summary="AP control recon v0: GL 3001 vs open supporting AP")
+async def ap_control_reconciliation(
+    company_id: str = Query(...),
+    workspace_id: str = Query(""),
+    tolerance: float = Query(1.0),
+    ctx: WorkspaceContext = Depends(validate_workspace),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.ap_settlement_service import reconcile_ap_control
+
+    require_company_access(db, ctx, company_id, "read")
+    ws = resolve_workspace(db, ctx, workspace_id) or ctx.workspace_id
+    return reconcile_ap_control(
+        db,
+        tenant_id=ws,
+        company_id=company_id,
+        tolerance=tolerance,
+    )
+
+
 @router.get("/ap/gulftax-status", summary="GulfTax AI health check")
 async def gulftax_status() -> dict[str, Any]:
     """

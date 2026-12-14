@@ -29,7 +29,7 @@ class ApPaymentRun(Base):
     approved_at = Column(DateTime, nullable=True)
     executed_at = Column(DateTime, nullable=True)
     status = Column(String(32), nullable=False, default="draft", index=True)
-    # draft | pending_approval | approved | executed | rejected | cancelled
+    # draft | pending_approval | approved | executed | executed_sync_pending | execute_aborted | rejected | cancelled
     rejection_reason = Column(Text, nullable=True)
     payment_date = Column(Date, nullable=True)
     notes = Column(Text, nullable=True)

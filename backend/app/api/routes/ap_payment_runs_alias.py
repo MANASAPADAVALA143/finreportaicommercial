@@ -19,5 +19,6 @@ router.add_api_route("/{run_id}/approve", pr.approve_payment_run, methods=["POST
 router.add_api_route("/{run_id}/reject", pr.reject_payment_run, methods=["POST"])
 router.add_api_route("/{run_id}/cancel", pr.cancel_payment_run, methods=["POST"])
 router.add_api_route("/{run_id}/execute", pr.execute_payment_run, methods=["POST"])
+router.add_api_route("/{run_id}/retry-sync", pr.retry_payment_run_sync, methods=["POST"])
 router.add_api_route("/{run_id}/bank-file", pr.download_bank_file, methods=["GET"])
 router.add_api_route("/{run_id}/remittance", pr.download_remittance, methods=["GET"])

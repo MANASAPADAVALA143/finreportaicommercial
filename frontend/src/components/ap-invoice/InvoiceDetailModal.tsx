@@ -1234,18 +1234,37 @@ export function InvoiceDetailModal({
         setPaymentProofUploading(false);
       }
 
+      // Slice 1: settlement JE first — never mark Paid if GL settle fails.
+      const { settleApInvoice } = await import('../../lib/ap-invoice/paymentService');
+      const companyIdForLog = invoice.company_id ?? company.id;
+      if (!companyIdForLog) {
+        throw new Error('Missing company_id on invoice; cannot settle or append payment_log.');
+      }
+      // Settle current outstanding only — never resubmit original invoice total.
+      const settle = await settleApInvoice({
+        invoiceId: invoice.id,
+        companyId: companyIdForLog,
+        paymentReference: utrTrim || `mark-paid:${invoice.id}`,
+        paymentDate: payDate,
+        idempotencyKey: utrTrim || `mark-paid:${invoice.id}`,
+      });
+      if (!settle.ok) {
+        throw new Error(settle.message || 'Settlement journal was not posted');
+      }
+
+      const fullySettled = settle.fully_settled === true;
       const { error: upErr } = await supabase
         .from('invoices')
         .update({
-          status: 'Paid',
-          payment_status: 'paid',
-          paid_at: now,
+          status: fullySettled ? 'Paid' : invoice.status,
+          payment_status: fullySettled ? 'paid' : 'partial',
+          paid_at: fullySettled ? now : null,
           utr_number: utrTrim || null,
           payment_method: markPaidForm.payment_method || null,
           payment_date: payDate,
           payment_bank: markPaidForm.payment_bank.trim() || null,
           payment_note: markPaidForm.payment_note.trim() || null,
-          payment_reference: utrTrim || null,
+          payment_reference: utrTrim || settle.je_reference || null,
           payment_proof_url: proofUrl,
           updated_at: now,
         })
@@ -1253,23 +1272,17 @@ export function InvoiceDetailModal({
 
       if (upErr) throw upErr;
 
-      // Must match invoice tenant for payment_log RLS (company_id = get_effective_company_id()).
-      const companyIdForLog = invoice.company_id ?? company.id;
-      if (!companyIdForLog) {
-        throw new Error('Missing company_id on invoice; cannot append payment_log.');
-      }
-
       const { error: logErr } = await supabase.from('payment_log').insert({
         company_id: companyIdForLog,
         invoice_id: invoice.id,
         invoice_number: invoice.invoice_number,
         vendor_name: invoice.vendor_name,
-        amount: invoice.total_amount,
+        amount: settle.amount ?? invoice.total_amount,
         payment_method: markPaidForm.payment_method || null,
         utr_number: utrTrim || null,
         payment_date: payDate,
         payment_bank: markPaidForm.payment_bank.trim() || null,
-        payment_note: markPaidForm.payment_note.trim() || null,
+        payment_note: markPaidForm.payment_note.trim() || settle.je_reference || null,
         paid_by: email,
       });
       if (logErr) throw logErr;
@@ -1290,11 +1303,17 @@ export function InvoiceDetailModal({
         user_name: email || 'System User',
       });
 
-      void notifyVendorStatusByInvoiceId(invoice.id, 'Paid');
+      if (fullySettled) {
+        void notifyVendorStatusByInvoiceId(invoice.id, 'Paid');
+      }
 
       toast({
-        title: 'Payment recorded',
-        description: utrTrim ? `UTR / reference: ${utrTrim}` : 'Invoice marked as paid.',
+        title: fullySettled ? 'Payment settled' : 'Partial settlement posted',
+        description: settle.je_reference
+          ? `JE ${settle.je_reference}${utrTrim ? ` · UTR ${utrTrim}` : ''}`
+          : utrTrim
+            ? `UTR / reference: ${utrTrim}`
+            : 'Settlement journal posted.',
       });
       setMarkPaidOpen(false);
       setPaymentMetaFromLog({ paid_by: email });

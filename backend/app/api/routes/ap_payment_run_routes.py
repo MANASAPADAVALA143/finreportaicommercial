@@ -305,7 +305,40 @@ def execute_payment_run(
         logger.exception("Payment run execute failed")
         raise HTTPException(status_code=500, detail=f"Execute failed: {exc}") from exc
     payload = svc.run_to_dict(run, svc.invoices_for_run(db, run))
-    payload["message"] = "Payment run executed — invoices marked paid and GL journal posted"
+    if run.status == "executed_sync_pending":
+        payload["message"] = (
+            "Settlement posted; Supabase payment status sync pending — retry sync required"
+        )
+    else:
+        payload["message"] = "Payment run executed — invoices marked paid and GL journal posted"
+    return payload
+
+
+@router.post("/{run_id}/retry-sync")
+def retry_payment_run_sync(
+    run_id: str,
+    request: Request,
+    workspace_id: Optional[str] = Query(None),
+    company_id: Optional[str] = Query(None),
+    x_company_id: Optional[str] = Header(None, alias="X-Company-Id"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Retry failed Supabase status updates only — never posts another settlement JE."""
+    ws = request_workspace(request, workspace_id)
+    cid = _company(request, company_id, x_company_id) or None
+    run = svc.get_run(db, run_id=run_id, workspace_id=ws, company_id=cid)
+    if not run:
+        raise HTTPException(status_code=404, detail="Payment run not found")
+    try:
+        run = svc.retry_supabase_sync(db, run)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    payload = svc.run_to_dict(run, svc.invoices_for_run(db, run))
+    payload["message"] = (
+        "Supabase sync completed"
+        if run.status == "executed"
+        else "Supabase sync still pending — see supabase_sync_failures"
+    )
     return payload
 
 
@@ -323,9 +356,17 @@ def download_bank_file(
     run = svc.get_run(db, run_id=run_id, workspace_id=ws, company_id=cid)
     if not run:
         raise HTTPException(status_code=404, detail="Payment run not found")
-    if run.status not in {"approved", "executed"}:
+    if run.status == "execute_aborted":
+        raise HTTPException(
+            status_code=400,
+            detail="Bank file blocked for execute_aborted runs — reconcile partial settlements first",
+        )
+    if run.status not in {"approved", "executed", "executed_sync_pending"}:
         raise HTTPException(status_code=400, detail="Bank file available after approval")
-    csv_text = svc.build_bank_file_csv(db, run)
+    try:
+        csv_text = svc.build_bank_file_csv(db, run)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     fname = f"{run.run_number}_bank_file.csv"
     return Response(
         content=csv_text,
@@ -348,9 +389,17 @@ def download_remittance(
     run = svc.get_run(db, run_id=run_id, workspace_id=ws, company_id=cid)
     if not run:
         raise HTTPException(status_code=404, detail="Payment run not found")
-    if run.status != "executed":
+    if run.status == "execute_aborted":
+        raise HTTPException(
+            status_code=400,
+            detail="Remittance blocked for execute_aborted runs — reconcile partial settlements first",
+        )
+    if run.status not in {"executed", "executed_sync_pending"}:
         raise HTTPException(status_code=400, detail="Remittance available after execution")
-    csv_text = svc.build_remittance_csv(db, run)
+    try:
+        csv_text = svc.build_remittance_csv(db, run)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     fname = f"{run.run_number}_remittance.csv"
     return Response(
         content=csv_text,

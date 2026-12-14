@@ -12,7 +12,7 @@ from app.models.company_setup import AccountingControls, AccountingPeriod
 
 SYSTEM_SOURCES = frozenset({
     "AR_INVOICE", "AR_RECEIPT", "ar_invoice", "ap_invoice", "AP_INVOICE",
-    "AP_INVOICE_VAT", "AP_PAYMENT", "AP_RECEIPT",
+    "AP_INVOICE_VAT", "AP_PAYMENT", "AP_RECEIPT", "AP_SETTLEMENT", "ap_payment_run",
     "opening_balance", "depreciation", "accrual", "accrual_reversal",
     "bank_recon", "reversal",
 })

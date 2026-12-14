@@ -323,8 +323,8 @@ def _finish(ctx: CloseContext, data: dict[str, list[dict[str, Any]]], invoices: 
             "due_schedule": {k: round(v, 2) for k, v in due_schedule.items()},
             "grni": grni, "grni_total": round(sum(r["amount"] for r in grni), 2), "goods_receipts_evaluated": grns_evaluated,
             "limitations": [
-                "Supplier invoices are read from AP InvoiceFlow; they reach the ledger (3001) only once approved and posted, "
-                "so a payables control reconciliation is not performed.",
+                "Supplier invoices are read from AP InvoiceFlow; they reach the ledger (3001) only once approved and posted. "
+                "Use GET /api/uae/ap/control-reconciliation for GL 3001 vs open supporting AP (Slice 1 v0).",
                 "Payment proposals are for review only; no payment has been made.",
             ] + [f"Only the first {MAX_ROWS:,} {t.replace('_', ' ')} were read." for t in data.get("truncated", [])],
         },
