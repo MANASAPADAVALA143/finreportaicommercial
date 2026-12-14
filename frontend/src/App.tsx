@@ -8,6 +8,7 @@ import { ClientProvider } from './context/ClientContext';
 import { WorkspaceProvider } from './context/WorkspaceContext';
 import { IndustryConfigProvider } from './context/IndustryConfigContext';
 import { CompanyProvider } from './context/CompanyContext';
+import { FpaScopeProvider } from './context/FpaScopeContext';
 import { SuiteProvider } from './context/SuiteContext';
 import { MarketProvider } from './contexts/MarketContext';
 import { MarketToggle } from './components/MarketToggle';
@@ -589,6 +590,7 @@ function App() {
         <WorkspaceProvider>
           <IndustryConfigProvider>
           <CompanyProvider>
+            <FpaScopeProvider>
             <MarketProvider>
             <SuiteProvider>
         <BrowserRouter
@@ -883,6 +885,7 @@ function App() {
         </BrowserRouter>
             </SuiteProvider>
             </MarketProvider>
+            </FpaScopeProvider>
           </CompanyProvider>
           </IndustryConfigProvider>
         </WorkspaceProvider>

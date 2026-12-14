@@ -11,6 +11,9 @@ import { DEFAULT_ASSUMPTIONS } from '../../types/scenarioEngine';
 import { calculateScenario } from '../../services/scenarioCalculator';
 import { loadFPAData } from '../../services/fpaDataService';
 import { formatFpaAmount, scenarioBaseFromSource } from '../../utils/fpaReportingIntegrity';
+import { loadFpaCurrencyPreference } from '../../utils/fpaDataLoader';
+import { readFpaScopedRecord, writeFpaScopedRecord } from '../../utils/fpaScopedStorage';
+import { useFpaScopedDataEpoch } from '../../hooks/useFpaScopedDataEpoch';
 import { api } from '../../services/api';
 import toast from 'react-hot-toast';
 
@@ -62,16 +65,24 @@ export const ScenarioEngine: React.FC = () => {
     stress: '',
   });
 
-  useEffect(() => {
-    setFpaData(loadFPAData());
-  }, []);
+  useFpaScopedDataEpoch({
+    clear: () => {
+      setFpaData(null);
+      setAiNarratives({ base: '', growth: '', conservative: '', stress: '' });
+    },
+    reload: (key, stillCurrent) => {
+      const next = loadFPAData();
+      if (!stillCurrent(key)) return;
+      setFpaData(next);
+    },
+  });
 
   const scenarioBase = scenarioBaseFromSource(fpaData as { totalRevenue?: unknown; cashAndEquivalents?: unknown; currency?: unknown } | null);
   const baseRevenueCr = scenarioBase.assumptionDefaults ? BASE_REVENUE_CR : scenarioBase.revenue;
   const openingCashMissing = !scenarioBase.assumptionDefaults && scenarioBase.cash === null;
   const openingCashCr = scenarioBase.assumptionDefaults ? OPENING_CASH_CR : (scenarioBase.cash ?? 0);
   const assumptionScale = scenarioBase.assumptionDefaults ? 1 : scenarioBase.revenue / BASE_REVENUE_CR;
-  const scenarioCurrency = scenarioBase.currency || (typeof localStorage !== 'undefined' ? localStorage.getItem('fpa_currency') : null);
+  const scenarioCurrency = scenarioBase.currency || loadFpaCurrencyPreference();
   const money = (value: number) => formatFpaAmount(value, scenarioCurrency);
 
   const baseResult = useMemo(
@@ -160,10 +171,25 @@ Be specific with numbers. Professional tone. No bullet points.`;
       kpis: { ...currentResult.annualKPIs },
     };
     try {
-      const stored = localStorage.getItem(SNAPSHOT_KEY);
-      const list: SavedSnapshot[] = stored ? JSON.parse(stored) : [];
+      const stored = readFpaScopedRecord(SNAPSHOT_KEY);
+      const list: SavedSnapshot[] = Array.isArray(stored?.snapshots)
+        ? stored.snapshots
+        : Array.isArray(stored)
+          ? stored
+          : [];
       list.unshift(snap);
-      localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(list.slice(0, 20)));
+      const ok = writeFpaScopedRecord(
+        SNAPSHOT_KEY,
+        { snapshots: list.slice(0, 20) },
+        {
+          sourceKind: 'module_upload',
+          sourceLabel: 'Scenario snapshot',
+          writer: 'ScenarioEngine',
+          mode: 'explicit',
+          period: 'n/a',
+        },
+      );
+      if (!ok) throw new Error('scope unavailable');
       toast.success('Scenario snapshot saved');
     } catch {
       toast.error('Failed to save snapshot');

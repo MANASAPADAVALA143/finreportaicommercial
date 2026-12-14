@@ -41,10 +41,13 @@ export default defineConfig(({ mode }) => ({
     /** Opens the correct URL; this project uses 3006 (not Vite’s default 5173). */
     open: true,
     proxy: {
+      // Local M02.1 E2E: browser calls same-origin /api → proxy to Render.
+      // Render CORS allows localhost:3000/5173 but NOT 127.0.0.1:3006.
       '/api': {
-        target: 'http://localhost:8000',
+        target: process.env.VITE_DEV_PROXY_TARGET || 'https://finreportaicommercial.onrender.com',
         changeOrigin: true,
-      }
-    }
+        secure: true,
+      },
+    },
   }
 }));

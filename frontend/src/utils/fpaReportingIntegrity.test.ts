@@ -8,6 +8,14 @@ import {
   scenarioBaseFromSource,
   writeFpaSharedRecord,
 } from './fpaReportingIntegrity';
+import { previousKey } from './fpaLegacyKeys';
+import {
+  __setActiveFpaScopeForTests,
+  buildFpaScopedKey,
+  readFpaScopedRecord,
+} from './fpaScopedStorage';
+
+const TEST_SCOPE = { workspaceId: 'ws-a', companyId: 'co-a', userId: 'user-a' };
 
 const masterLines = [
   { account: 'Product Revenue', accountType: 'income', actual: 1332000, budget: 1200000, currency: 'AED' },
@@ -54,6 +62,7 @@ function installStorage() {
 describe('FPA reporting integrity', () => {
   beforeEach(() => {
     installStorage();
+    __setActiveFpaScopeForTests(TEST_SCOPE);
   });
 
   it('formats source currency and keeps missing amounts unavailable', () => {
@@ -111,25 +120,34 @@ describe('FPA reporting integrity', () => {
   });
 
   it('does not overwrite shared actuals when master sync only fills empty keys', () => {
-    localStorage.setItem('fpa_actual', JSON.stringify({ totalRevenue: 10, sourceLabel: 'Variance Analysis upload' }));
+    writeFpaSharedRecord(
+      'fpa_actual',
+      { totalRevenue: 10, sourceLabel: 'Variance Analysis upload' },
+      { sourceKind: 'module_upload', sourceLabel: 'Variance Analysis upload', writer: 'test', mode: 'explicit', period: 'Annual total' },
+    );
     const wrote = writeFpaSharedRecord(
       'fpa_actual',
       { totalRevenue: 1596000 },
       { sourceKind: 'master_pl', sourceLabel: 'Master P&L', writer: 'test', mode: 'fill-if-empty', period: 'Annual total' },
     );
     expect(wrote).toBe(false);
-    expect(JSON.parse(localStorage.getItem('fpa_actual') || '{}').totalRevenue).toBe(10);
+    expect(readFpaScopedRecord('fpa_actual')?.totalRevenue).toBe(10);
   });
 
   it('preserves the previous shared record on an explicit write', () => {
-    localStorage.setItem('fpa_budget', JSON.stringify({ totalRevenue: 738000 }));
+    writeFpaSharedRecord(
+      'fpa_budget',
+      { totalRevenue: 738000 },
+      { sourceKind: 'module_upload', sourceLabel: 'seed', writer: 'test', mode: 'explicit', period: 'Annual total' },
+    );
     writeFpaSharedRecord(
       'fpa_budget',
       { totalRevenue: 1440000 },
       { sourceKind: 'module_upload', sourceLabel: 'Budget Management upload', writer: 'test', mode: 'explicit', period: 'Annual total' },
     );
-    expect(JSON.parse(localStorage.getItem('fpa_budget') || '{}').totalRevenue).toBe(1440000);
-    expect(JSON.parse(localStorage.getItem('fpa_budget__previous') || '{}').totalRevenue).toBe(738000);
+    expect(readFpaScopedRecord('fpa_budget')?.totalRevenue).toBe(1440000);
+    const prevKey = previousKey(buildFpaScopedKey(TEST_SCOPE, 'budget'));
+    expect(JSON.parse(localStorage.getItem(prevKey) || '{}').totalRevenue).toBe(738000);
   });
 
   it('does not invent revenue splits or assume AED when master rows have no currency', () => {
@@ -145,7 +163,11 @@ describe('FPA reporting integrity', () => {
   });
 
   it('fills empty master keys without replacing an existing authoritative record', () => {
-    localStorage.setItem('fpa_actual', JSON.stringify({ totalRevenue: 42, sourceLabel: 'kept' }));
+    writeFpaSharedRecord(
+      'fpa_actual',
+      { totalRevenue: 42, sourceLabel: 'kept' },
+      { sourceKind: 'module_upload', sourceLabel: 'kept', writer: 'test', mode: 'explicit', period: 'Annual total' },
+    );
     persistFpaMasterPayloads(
       {
         actualPayload: { totalRevenue: 1596000 },
@@ -155,8 +177,8 @@ describe('FPA reporting integrity', () => {
       },
       { overwrite: false },
     );
-    expect(JSON.parse(localStorage.getItem('fpa_actual') || '{}').totalRevenue).toBe(42);
-    expect(JSON.parse(localStorage.getItem('fpa_budget') || '{}').totalRevenue).toBe(1440000);
+    expect(readFpaScopedRecord('fpa_actual')?.totalRevenue).toBe(42);
+    expect(readFpaScopedRecord('fpa_budget')?.totalRevenue).toBe(1440000);
   });
 
   it('describes master source and annual period separately from demo data', () => {

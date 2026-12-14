@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Copy, RefreshCw } from 'lucide-react';
 import type { VarianceRow } from '../../types/fpa';
+import { readFpaScopedCurrency } from '../../utils/fpaScopedStorage';
 
 const API_BASE = (import.meta.env.VITE_API_URL && String(import.meta.env.VITE_API_URL).trim()) || '';
 
@@ -206,7 +207,7 @@ export const AICommentary = ({ varianceData, period, entityName, currency }: Pro
 
     if (!usedBackend) {
       // Client-side commentary — always works, no backend needed
-      const cur = currency || localStorage.getItem('fpa_currency') || 'AED';
+      const cur = currency || readFpaScopedCurrency() || 'AED';
       const text = buildLocalCommentary(type, payloadRows, period, entityName, cur);
       // Simulate typing effect for better UX
       let i = 0;

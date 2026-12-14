@@ -1,3 +1,5 @@
+import { readFpaScopedCurrency } from './fpaScopedStorage';
+
 export type ExpenseCategoryKey =
   | 'costOfGoodsSold'
   | 'payroll'
@@ -207,7 +209,7 @@ export function withMappedExpenseCategories<T extends Record<string, any>>(
     missingExpenseAmounts: mapped.missingExpenseAmounts,
     mixedExpenseCurrency: mapped.mixedCurrency,
       totalOperatingExpenses: mapped.totalOperatingExpenses,
-    currency: payload.currency || mapped.currency || (typeof localStorage !== 'undefined' ? localStorage.getItem('fpa_currency') : null) || undefined,
+    currency: payload.currency || mapped.currency || readFpaScopedCurrency() || undefined,
     expenseSource: payload.fileName || payload.expenseSource || 'line_items',
   };
 }

@@ -18,7 +18,8 @@ import {
   DollarSign,
   Clock
 } from 'lucide-react';
-import { loadFPAActual, checkDataAvailability, getMissingDataMessage } from '../../utils/fpaDataLoader';
+import { loadFPAActual, loadFPABudget, loadFpaCurrencyPreference, checkDataAvailability, getMissingDataMessage } from '../../utils/fpaDataLoader';
+import { useFpaScopedDataEpoch } from '../../hooks/useFpaScopedDataEpoch';
 import { Scenario } from '../../types/scenario';
 import { scenarios as initialScenarios, sensitivityData } from '../../data/scenarioMockData';
 import {
@@ -53,12 +54,6 @@ const ScenarioPlanning: React.FC = () => {
   // Check data availability
   const dataCheck = checkDataAvailability(['fpa_actual']);
   const [actualData, setActualData] = useState<any>(null);
-
-  useEffect(() => {
-    if (dataCheck.available) {
-      setActualData(loadFPAActual());
-    }
-  }, [dataCheck.available]);
   
   const [scenarios, setScenarios] = useState<Scenario[]>(initialScenarios);
   const [activeScenarioId, setActiveScenarioId] = useState('base');
@@ -71,24 +66,23 @@ const ScenarioPlanning: React.FC = () => {
   const [showWorkingCapital, setShowWorkingCapital] = useState(false);
   const [showNewScenarioModal, setShowNewScenarioModal] = useState(false);
 
-  // Load data from localStorage on mount
-  // Priority: finreportai_fpa_data (direct upload) → fpa_actual (master/budget upload)
-  useEffect(() => {
-    let storedData = loadFPAData();
+  useFpaScopedDataEpoch({
+    clear: () => {
+      setActualData(null);
+      setUploadedData(null);
+      setAiAnalysis(null);
+    },
+    reload: (key, stillCurrent) => {
+      const actual = loadFPAActual();
+      if (!stillCurrent(key)) return;
+      setActualData(actual);
 
-    if (!storedData) {
-      // Fall back to fpa_actual / fpa_budget from master upload or Budget Management
-      try {
-        const keys = ['fpa_actual', 'fpa_actual_tb', 'fpa_india_actual'];
-        for (const k of keys) {
-          const raw = localStorage.getItem(k);
-          if (!raw) continue;
-          const d = JSON.parse(raw);
+      let storedData = loadFPAData();
+      if (!storedData) {
+        try {
+          const d = loadFPAActual() || loadFPABudget();
           if (d?.totalRevenue > 0) {
-            const bRaw = localStorage.getItem(k.replace('actual', 'budget')) || raw;
-            const b = JSON.parse(bRaw);
             const openingCash = d.cashAndEquivalents || d.opening_cash || 0;
-            // Build UploadedFinancialData-compatible object
             storedData = {
               totalRevenue: d.totalRevenue || 0,
               domesticRevenue: d.totalRevenue * 0.7,
@@ -109,20 +103,19 @@ const ScenarioPlanning: React.FC = () => {
               fileName: d.fileName || 'uploaded data',
               uploadedAt: d.uploadedAt || new Date().toISOString(),
             } as any;
-            break;
           }
-        }
-      } catch (_e) { /* ignore */ }
-    }
-
-    if (storedData) {
-      setUploadedData(storedData);
-      const cur = (storedData as UploadedFinancialData & { currency?: string }).currency || localStorage.getItem('fpa_currency');
-      const rev = storedData.totalRevenue;
-      const revFmt = rev === null || rev === undefined ? 'Unavailable' : `${cur || 'currency unavailable'} ${Number(rev).toLocaleString('en-US')}`;
-      toast.success(`📊 Scenarios loaded — Base revenue: ${revFmt}`);
-    }
-  }, []);
+        } catch (_e) { /* ignore */ }
+      }
+      if (!stillCurrent(key)) return;
+      if (storedData) {
+        setUploadedData(storedData);
+        const cur = (storedData as UploadedFinancialData & { currency?: string }).currency || loadFpaCurrencyPreference();
+        const rev = storedData.totalRevenue;
+        const revFmt = rev === null || rev === undefined ? 'Unavailable' : `${cur || 'currency unavailable'} ${Number(rev).toLocaleString('en-US')}`;
+        toast.success(`📊 Scenarios loaded — Base revenue: ${revFmt}`);
+      }
+    },
+  });
 
   // Driver-Based Revenue state
   const [revenueDrivers, setRevenueDrivers] = useState<RevenueDrivers>({
@@ -161,7 +154,7 @@ const ScenarioPlanning: React.FC = () => {
 
   const formatCurrency = (value: number): string => {
     if (value === null || value === undefined || !Number.isFinite(Number(value))) return 'Unavailable';
-    const cur = (uploadedData as (UploadedFinancialData & { currency?: string }) | null)?.currency || localStorage.getItem('fpa_currency');
+    const cur = (uploadedData as (UploadedFinancialData & { currency?: string }) | null)?.currency || loadFpaCurrencyPreference();
     return `${cur ? `${cur} ` : ''}${Number(value).toLocaleString('en-US')}${cur ? '' : ' (currency unavailable)'}`;
   };
 

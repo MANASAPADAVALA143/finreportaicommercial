@@ -1,3 +1,5 @@
+import { clearFpaSessionIdentity } from './fpaScopedStorage';
+
 /** In-memory token mirror — AuthContext updates this on every session change. */
 let memoryAccessToken: string | null = null;
 
@@ -49,6 +51,8 @@ export function clearAllAuthStorage(): void {
   if (typeof sessionStorage !== 'undefined') {
     sessionStorage.removeItem(REFRESH_KEY);
   }
+  // M02.1 D02: clear FP&A session identity without deleting financial records.
+  clearFpaSessionIdentity();
   if (typeof localStorage === 'undefined') return;
   localStorage.removeItem('token');
   localStorage.removeItem('user');

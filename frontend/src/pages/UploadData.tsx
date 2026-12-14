@@ -121,12 +121,8 @@ export const UploadData: React.FC = () => {
           writeFpaSharedRecord('finreport_fpa_budget', fpaParsed, { sourceKind: 'uploaded', sourceLabel: 'Upload Data', writer: 'UploadData', mode: 'explicit', period: 'Annual total' });
           writeFpaSharedRecord('finreport_fpa_actuals', fpaParsed, { sourceKind: 'uploaded', sourceLabel: 'Upload Data', writer: 'UploadData', mode: 'explicit', period: 'Annual total' });
         } else {
-          const previousBudget = localStorage.getItem('finreport_fpa_budget');
-          const previousActual = localStorage.getItem('finreport_fpa_actuals');
-          if (previousBudget) localStorage.setItem('finreport_fpa_budget__previous', previousBudget);
-          if (previousActual) localStorage.setItem('finreport_fpa_actuals__previous', previousActual);
-          localStorage.setItem('finreport_fpa_budget', JSON.stringify(fpaData));
-          localStorage.setItem('finreport_fpa_actuals', JSON.stringify(fpaData));
+          writeFpaSharedRecord('finreport_fpa_budget', { rows: fpaData }, { sourceKind: 'uploaded', sourceLabel: 'Upload Data', writer: 'UploadData', mode: 'explicit', period: 'Annual total' });
+          writeFpaSharedRecord('finreport_fpa_actuals', { rows: fpaData }, { sourceKind: 'uploaded', sourceLabel: 'Upload Data', writer: 'UploadData', mode: 'explicit', period: 'Annual total' });
         }
       }
       if (cfoDecisionData) localStorage.setItem('finreport_cfo_decisions', JSON.stringify(cfoDecisionData));

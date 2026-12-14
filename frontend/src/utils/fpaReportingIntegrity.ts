@@ -1,3 +1,5 @@
+import { writeFpaScopedRecord } from './fpaScopedStorage';
+
 export function presentAmount(value: unknown): number | null {
   if (value === null || value === undefined || value === '') return null;
   const n = Number(value);
@@ -74,20 +76,6 @@ export function writeFpaSharedRecord(
     period?: string;
   },
 ): boolean {
-  if (typeof localStorage === 'undefined') return false;
-  const existing = localStorage.getItem(key);
-  if (meta.mode === 'fill-if-empty' && existing) return false;
-  if (existing) localStorage.setItem(`${key}__previous`, existing);
-  localStorage.setItem(
-    key,
-    JSON.stringify({
-      ...(payload as Record<string, unknown>),
-      sourceKind: meta.sourceKind,
-      sourceLabel: meta.sourceLabel,
-      writtenBy: meta.writer,
-      writtenAt: new Date().toISOString(),
-      period: meta.period || ((payload as { period?: string }).period) || 'Annual total',
-    }),
-  );
-  return true;
+  // M02.1: write only into validated scoped storage. Never recreate unscoped legacy keys.
+  return writeFpaScopedRecord(key, payload, meta);
 }

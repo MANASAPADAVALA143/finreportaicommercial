@@ -23,6 +23,7 @@ import {
 import { KPIMetric } from '../../../types/kpi';
 import { LineChart, Line, ResponsiveContainer } from 'recharts';
 import { formatFpaAmount } from '../../../utils/fpaReportingIntegrity';
+import { readFpaScopedCurrency } from '../../../utils/fpaScopedStorage';
 
 interface KPICardProps {
   kpi: KPIMetric;
@@ -117,8 +118,7 @@ const KPICard: React.FC<KPICardProps> = ({ kpi, delay = 0 }) => {
   const formatValue = (value: number) => {
     if (!Number.isFinite(value)) return 'Unavailable';
     if (kpi.unit === 'currency') {
-      const currency = typeof localStorage !== 'undefined' ? localStorage.getItem('fpa_currency') : null;
-      return formatFpaAmount(value, currency);
+      return formatFpaAmount(value, readFpaScopedCurrency());
     } else if (kpi.unit === 'percentage') {
       return `${value.toFixed(1)}%`;
     } else if (kpi.unit === 'days') {

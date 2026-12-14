@@ -39,15 +39,18 @@ import {
   formatCurrency,
   formatCurrencyFull,
   getCurrencyDisplaySymbol,
-  LS_FPA_CURRENCY_KEY,
-  LS_APP_CURRENCY_FALLBACK_KEY,
-  LS_CURRENCY_FORMAT_KEY,
 } from '../../utils/varianceUtils';
 import type { CurrencyType, CurrencyFormatLocale } from '../../types/fpa';
 import { callAI } from '../../services/aiProvider';
 import { postCfoAgentRun } from '../../services/cfoAgents';
-import { getActiveCompanyId } from '../../context/CompanyContext';
 import { loadFPAActual, loadFPABudget, convertToVarianceData, syncFpaMasterFromApi, FPA_MASTER_UPDATED_EVENT } from '../../utils/fpaDataLoader';
+import {
+  readFpaScopedCurrency,
+  readFpaScopedCurrencyFormat,
+  writeFpaScopedCurrency,
+  writeFpaScopedCurrencyFormat,
+} from '../../utils/fpaScopedStorage';
+import { useFpaScopedDataEpoch } from '../../hooks/useFpaScopedDataEpoch';
 
 const API_BASE = (import.meta.env.VITE_API_URL && String(import.meta.env.VITE_API_URL).trim()) || '';
 
@@ -282,7 +285,6 @@ function computeVarianceAnalysis(items: VarianceLineItem[]) {
 
 export function VarianceAnalysisPage() {
   const navigate = useNavigate();
-  const tenantId = getActiveCompanyId() || '';
   const [rawItems, setRawItems] = useState<VarianceLineItem[]>([]);
   const [activeTab, setActiveTab] = useState<'overview' | 'table' | 'charts' | 'ai'>('overview');
   const [uploadModal, setUploadModal] = useState(false);
@@ -309,106 +311,147 @@ export function VarianceAnalysisPage() {
   const [aiMode, setAiMode] = useState<'cfo' | 'board' | 'investor'>('cfo');
   const [showAiModeMenu, setShowAiModeMenu] = useState(false);
   const [currency, setCurrency] = useState<CurrencyType>(() => {
-    const stored = (localStorage.getItem(LS_FPA_CURRENCY_KEY) || localStorage.getItem(LS_APP_CURRENCY_FALLBACK_KEY) || 'AED').toUpperCase();
+    const stored = (readFpaScopedCurrency() || 'AED').toUpperCase();
     if (['INR', 'USD', 'EUR', 'GBP', 'AED'].includes(stored)) return stored as CurrencyType;
     return 'AED';
   });
   const [currencyFormat, setCurrencyFormat] = useState<CurrencyFormatLocale>(() => {
-    const stored = String(localStorage.getItem(LS_CURRENCY_FORMAT_KEY) || 'GLOBAL').toUpperCase();
+    const stored = String(readFpaScopedCurrencyFormat() || 'GLOBAL').toUpperCase();
     return stored === 'IN' ? 'IN' : 'GLOBAL';
   });
 
-  useEffect(() => {
-    localStorage.setItem(LS_FPA_CURRENCY_KEY, currency);
-  }, [currency]);
+  const hydrateFromStorage = (stillCurrent: (key: string) => boolean, key: string): boolean => {
+    const actualData = loadFPAActual();
+    const budgetData = loadFPABudget();
+    if (!actualData) return false;
 
-  useEffect(() => {
-    localStorage.setItem(LS_CURRENCY_FORMAT_KEY, currencyFormat);
-  }, [currencyFormat]);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    const hydrateFromStorage = (): boolean => {
-      const actualData = loadFPAActual();
-      const budgetData = loadFPABudget();
-      if (!actualData) return false;
-
-      const srcItems = actualData.lineItems || budgetData?.lineItems || [];
-      if (srcItems.length > 0) {
-        const MONTHS = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
-        const rows: VarianceLineItem[] = srcItems.map((item: any, idx: number) => {
-          const actArr: number[] = item.monthlyActuals || (item.monthly ? MONTHS.map((k: string) => Number(item.monthly[k]) || 0) : []);
-          const budArr: number[] = item.monthlyBudgets || (item.monthly ? MONTHS.map((k: string) => Number((budgetData?.lineItems?.[idx] as any)?.monthly?.[k] || item.monthly[k]) || 0) : []);
-          const ytdM = actArr.reduce((last, v, i) => (v > 0 ? i + 1 : last), 0) || MONTHS.length;
-          const actual  = actArr.slice(0, ytdM).reduce((s, v) => s + v, 0) || Number(item.actual || 0);
-          const budget  = budArr.slice(0, ytdM).reduce((s, v) => s + v, 0) || Number(item.budget || 0);
-          const accType = String(item.accountType || item.account_type || '').toLowerCase();
-          const name    = String(item.account || item.account_name || item.category || '');
-          return {
-            account:     name,
-            department:  String(item.department || 'All Depts'),
-            budget, actual,
-            accountType: (accType === 'income' || accType === 'revenue' ? 'income' : accType === 'expense' || accType === 'cost' ? 'expense' : 'other') as any,
-          };
-        }).filter((r: VarianceLineItem) => r.account && (r.budget !== 0 || r.actual !== 0));
-
-        if (rows.length) {
-          setRawItems(rows);
-          const cur = localStorage.getItem('fpa_currency') || 'AED';
-          setLoadBanner(`✅ ${rows.length} lines loaded from master upload (${cur})`);
-          window.setTimeout(() => setLoadBanner(null), 6000);
-          return true;
-        }
+    const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+    const toMonthlyArr = (value: unknown, fallbackMonthly?: unknown): number[] => {
+      if (Array.isArray(value)) return value.map((v) => Number(v) || 0);
+      if (value && typeof value === 'object') {
+        return MONTHS.map((k) => Number((value as Record<string, unknown>)[k]) || 0);
       }
-
-      const rows = convertToVarianceData(actualData, budgetData || actualData)
-        .filter((r: any) => !r.isHeader)
-        .map((r: any) => ({
-          account: String(r.category ?? ''),
-          department: 'All Depts',
-          budget: Number(r.budget) || 0,
-          actual: Number(r.actual) || 0,
-        }))
-        .filter((r: VarianceLineItem) => r.account && (r.budget !== 0 || r.actual !== 0));
-
-      if (!rows.length) return false;
-      setRawItems(rows);
-      setLoadBanner(`Data loaded: ${rows.length} variance lines`);
-      window.setTimeout(() => setLoadBanner(null), 5000);
-      return true;
+      if (fallbackMonthly && typeof fallbackMonthly === 'object' && !Array.isArray(fallbackMonthly)) {
+        return MONTHS.map((k) => Number((fallbackMonthly as Record<string, unknown>)[k]) || 0);
+      }
+      return [];
     };
 
-    const loadFromMaster = async () => {
-      const sync = await syncFpaMasterFromApi(tenantId);
-      if (cancelled) return;
-      const loaded = hydrateFromStorage();
+    const srcItems = actualData.lineItems || budgetData?.lineItems || [];
+    if (srcItems.length > 0) {
+      const rows: VarianceLineItem[] = srcItems.map((item: any, idx: number) => {
+        const budItem = budgetData?.lineItems?.[idx] as any;
+        const actArr = toMonthlyArr(item.monthlyActuals, item.monthly);
+        const budArr = toMonthlyArr(
+          item.monthlyBudgets?.length ? item.monthlyBudgets : budItem?.monthlyBudgets,
+          budItem?.monthly || item.monthly,
+        );
+        const monthlyAct = actArr.reduce((s, v) => s + v, 0);
+        const monthlyBud = budArr.reduce((s, v) => s + v, 0);
+        // Master CSV often has annual totals only (monthly maps are all zeros).
+        const actual = monthlyAct || Number(item.actual || 0);
+        const budget = monthlyBud || Number(item.budget ?? budItem?.budget || 0);
+        const accType = String(item.accountType || item.account_type || '').toLowerCase();
+        const name = String(item.account || item.account_name || item.category || '');
+        return {
+          account: name,
+          department: String(item.department || 'All Depts'),
+          budget,
+          actual,
+          accountType: (accType === 'income' || accType === 'revenue'
+            ? 'income'
+            : accType === 'expense' || accType === 'cost'
+              ? 'expense'
+              : 'other') as any,
+        };
+      }).filter((r: VarianceLineItem) => r.account && (r.budget !== 0 || r.actual !== 0));
+
+      if (rows.length) {
+        if (!stillCurrent(key)) return false;
+        setRawItems(rows);
+        const cur = readFpaScopedCurrency() || 'AED';
+        setLoadBanner(`${rows.length} lines loaded from master upload (${cur})`);
+        window.setTimeout(() => setLoadBanner(null), 6000);
+        return true;
+      }
+    }
+
+    const rows = convertToVarianceData(actualData, budgetData || actualData)
+      .filter((r: any) => !r.isHeader)
+      .map((r: any) => ({
+        account: String(r.category ?? ''),
+        department: 'All Depts',
+        budget: Number(r.budget) || 0,
+        actual: Number(r.actual) || 0,
+      }))
+      .filter((r: VarianceLineItem) => r.account && (r.budget !== 0 || r.actual !== 0));
+
+    if (!rows.length) return false;
+    if (!stillCurrent(key)) return false;
+    setRawItems(rows);
+    setLoadBanner(`Data loaded: ${rows.length} variance lines`);
+    window.setTimeout(() => setLoadBanner(null), 5000);
+    return true;
+  };
+
+  const { scope, scopeKey, isCurrent } = useFpaScopedDataEpoch({
+    clear: () => {
+      setRawItems([]);
+      setUploadFile(null);
+      setAiNarrative(null);
+      setNarrativeFallback(false);
+      setLoadBanner(null);
+      setSyncActualsMsg('');
+    },
+    reload: async (key, stillCurrent) => {
+      // Prefer scoped master storage first (hub upload). API sync is fill-only when empty.
+      let loaded = hydrateFromStorage(stillCurrent, key);
+      if (!stillCurrent(key)) return;
+      if (loaded) return;
+      const companyId = key.split('|')[1] || '';
+      const sync = companyId
+        ? await syncFpaMasterFromApi(companyId)
+        : { ok: false, rowCount: 0, usableRowCount: 0, message: '' };
+      if (!stillCurrent(key)) return;
+      loaded = hydrateFromStorage(stillCurrent, key);
+      if (!stillCurrent(key)) return;
       if (!loaded && sync.rowCount > 0 && sync.usableRowCount === 0) {
         setLoadBanner(
-          '⚠️ Master file has no budget/actual values. Add Account + Budget + Actual columns, then re-upload.'
+          '⚠️ Master file has no budget/actual values. Add Account + Budget + Actual columns, then re-upload.',
         );
         window.setTimeout(() => setLoadBanner(null), 8000);
       }
-    };
+    },
+  });
+  const tenantId = scope?.companyId || '';
 
-    void loadFromMaster();
+  useEffect(() => {
+    writeFpaScopedCurrency(currency, 'explicit');
+  }, [currency]);
 
+  useEffect(() => {
+    writeFpaScopedCurrencyFormat(currencyFormat);
+  }, [currencyFormat]);
+
+  useEffect(() => {
+    if (!scopeKey) return;
+    const requestKey = scopeKey;
     const onMasterUpdated = () => {
-      void loadFromMaster();
+      // Hub already wrote scoped storage — hydrate immediately (do not wait on API sync).
+      if (!isCurrent(requestKey)) return;
+      hydrateFromStorage(isCurrent, requestKey);
     };
     window.addEventListener(FPA_MASTER_UPDATED_EVENT, onMasterUpdated);
-
-    return () => {
-      cancelled = true;
-      window.removeEventListener(FPA_MASTER_UPDATED_EVENT, onMasterUpdated);
-    };
-  }, [tenantId]);
+    return () => window.removeEventListener(FPA_MASTER_UPDATED_EVENT, onMasterUpdated);
+  }, [scopeKey, isCurrent]);
 
   const analysis = useMemo(() => (rawItems.length ? computeVarianceAnalysis(rawItems) : null), [rawItems]);
 
   const loadSampleData = () => {
     setRawItems(SAMPLE_VARIANCE_DATA.map((i) => ({ ...i })));
-    setLoadBanner(`Data loaded: ${SAMPLE_VARIANCE_DATA.length} line items across ${new Set(SAMPLE_VARIANCE_DATA.map((i) => i.department)).size} departments`);
+    setLoadBanner(
+      `Demo sample loaded: ${SAMPLE_VARIANCE_DATA.length} line items across ${new Set(SAMPLE_VARIANCE_DATA.map((i) => i.department)).size} departments (not your master upload)`,
+    );
     setTimeout(() => setLoadBanner(null), 5000);
   };
 

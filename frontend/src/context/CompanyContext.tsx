@@ -17,7 +17,7 @@ export interface CompanyContextValue {
 const CompanyContext = createContext<CompanyContextValue | null>(null);
 
 export function CompanyProvider({ children }: { children: React.ReactNode }) {
-  const { accessToken, isAuthenticated } = useAuth();
+  const { accessToken, isAuthenticated, user } = useAuth();
   const { activeWorkspace } = useWorkspace();
   const [companiesList, setCompaniesList] = useState<CompanyProfile[]>([]);
   const [activeCompanyId, setActiveCompanyId] = useState<string | null>(
@@ -33,17 +33,41 @@ export function CompanyProvider({ children }: { children: React.ReactNode }) {
     setLoading(true);
     try {
       const res = await listCompanies(accessToken);
-      setCompaniesList(res.companies);
+      let companies = res.companies || [];
+      // New /register accounts get auth.company_id + workspace, but may have no
+      // company-setup profile yet. Include the authenticated company so FP&A scope
+      // can activate fail-closed against that membership (needed for M02.1 E2E).
+      if (
+        user?.company_id &&
+        !companies.some((c) => c.id === user.company_id)
+      ) {
+        const authCompany: CompanyProfile = {
+          id: user.company_id,
+          workspace_id: activeWorkspace.id,
+          company_name: user.company_name || 'Authenticated company',
+          base_currency: activeWorkspace.currency || 'AED',
+          reporting_standard: 'IFRS',
+          financial_year_start: 1,
+          status: 'active',
+          setup_step: 0,
+        };
+        companies = [authCompany, ...companies];
+      }
+      setCompaniesList(companies);
       const stored = localStorage.getItem(STORAGE_KEY);
-      const valid = res.companies.find(c => c.id === stored);
+      const valid = companies.find(c => c.id === stored);
       if (valid) {
         setActiveCompanyId(valid.id);
         if (valid.company_name) localStorage.setItem('active_company_name', valid.company_name);
-      } else if (res.companies.length === 1) {
-        setActiveCompanyId(res.companies[0].id);
-        localStorage.setItem(STORAGE_KEY, res.companies[0].id);
-        if (res.companies[0].company_name) {
-          localStorage.setItem('active_company_name', res.companies[0].company_name);
+      } else if (user?.company_id && companies.some((c) => c.id === user.company_id)) {
+        setActiveCompanyId(user.company_id);
+        localStorage.setItem(STORAGE_KEY, user.company_id);
+        if (user.company_name) localStorage.setItem('active_company_name', user.company_name);
+      } else if (companies.length === 1) {
+        setActiveCompanyId(companies[0].id);
+        localStorage.setItem(STORAGE_KEY, companies[0].id);
+        if (companies[0].company_name) {
+          localStorage.setItem('active_company_name', companies[0].company_name);
         }
       } else if (stored && !valid) {
         localStorage.removeItem(STORAGE_KEY);
@@ -51,11 +75,30 @@ export function CompanyProvider({ children }: { children: React.ReactNode }) {
         setActiveCompanyId(null);
       }
     } catch {
-      setCompaniesList([]);
+      // Still expose auth company on API failure so scoped FP&A can proceed offline.
+      if (user?.company_id && activeWorkspace?.id) {
+        const fallback: CompanyProfile[] = [
+          {
+            id: user.company_id,
+            workspace_id: activeWorkspace.id,
+            company_name: user.company_name || 'Authenticated company',
+            base_currency: activeWorkspace.currency || 'AED',
+            reporting_standard: 'IFRS',
+            financial_year_start: 1,
+            status: 'active',
+            setup_step: 0,
+          },
+        ];
+        setCompaniesList(fallback);
+        setActiveCompanyId(user.company_id);
+        localStorage.setItem(STORAGE_KEY, user.company_id);
+      } else {
+        setCompaniesList([]);
+      }
     } finally {
       setLoading(false);
     }
-  }, [accessToken, isAuthenticated, activeWorkspace?.id]);
+  }, [accessToken, isAuthenticated, activeWorkspace?.id, user?.company_id, user?.company_name]);
 
   useEffect(() => {
     void loadCompanies();

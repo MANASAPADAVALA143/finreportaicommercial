@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -21,11 +21,12 @@ import BudgetTable from '../../components/fpa/BudgetTable';
 import { budgetVersions, departmentBudgets, budgetSummary } from '../../data/budgetMockData';
 import { BudgetLineItem, BudgetStatus, BudgetApproach, MonthlyBudget } from '../../types/budget';
 import { callAI } from '../../services/aiProvider';
-import { loadFPABudget, loadFPAPriorYear, loadFPAActual, checkDataAvailability, getMissingDataMessage, convertBudgetToLineItems, syncFpaMasterFromApi } from '../../utils/fpaDataLoader';
+import { loadFPABudget, loadFPAPriorYear, loadFPAActual, loadFpaCurrencyPreference, checkDataAvailability, getMissingDataMessage, convertBudgetToLineItems, syncFpaMasterFromApi } from '../../utils/fpaDataLoader';
 import { writeFpaSharedRecord } from '../../utils/fpaReportingIntegrity';
+import { writeFpaScopedCurrency } from '../../utils/fpaScopedStorage';
 import { forwardFillMonthlyBudget, inferBudgetDepartment, isYoYComparable } from '../../utils/budgetUtils';
 import { postCfoAgentRun } from '../../services/cfoAgents';
-import { getActiveCompanyId } from '../../context/CompanyContext';
+import { useFpaScopedDataEpoch } from '../../hooks/useFpaScopedDataEpoch';
 
 const SELECTED_BUDGET_PERIOD = 'FY2025';
 const CURRENCY_SYMBOL: Record<string, string> = {
@@ -83,38 +84,11 @@ function buildBudgetCfoLineItems(rows: BudgetLineItem[]) {
 
 const BudgetManagement: React.FC = () => {
   const navigate = useNavigate();
-  const tenantId = getActiveCompanyId() || '';
   
   // Check data availability
   const dataCheck = checkDataAvailability(['fpa_budget']);
   const [budgetDataFromStorage, setBudgetDataFromStorage] = useState<any>(null);
   const [priorYearData, setPriorYearData] = useState<any>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    const loadBudget = () => {
-      const budget = loadFPABudget() || loadFPAActual();
-      const prior  = loadFPAPriorYear();
-      if (!budget) return;
-      setBudgetDataFromStorage(budget);
-      setPriorYearData(prior);
-      const converted = convertBudgetToLineItems(budget) as BudgetLineItem[];
-      if (converted.length > 0) {
-        setBudgetData(converted);
-      }
-    };
-
-    (async () => {
-      await syncFpaMasterFromApi(tenantId);
-      if (!cancelled) loadBudget();
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [tenantId]);
-  
   const [budgetData, setBudgetData] = useState<BudgetLineItem[]>([]);
   const [currentStatus, setCurrentStatus] = useState<BudgetStatus>('Approved');
   const [budgetApproach, setBudgetApproach] = useState<BudgetApproach>('Bottom-Up');
@@ -123,7 +97,34 @@ const BudgetManagement: React.FC = () => {
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [aiSuggesting, setAiSuggesting] = useState(false);
   const [cfoSyncing, setCfoSyncing] = useState(false);
-  const displayCurrency = (localStorage.getItem('fpa_currency') || '').toUpperCase();
+
+  const { scope } = useFpaScopedDataEpoch({
+    clear: () => {
+      setBudgetDataFromStorage(null);
+      setPriorYearData(null);
+      setBudgetData([]);
+      setUploadedFile(null);
+    },
+    reload: async (key, stillCurrent) => {
+      const companyId = key.split('|')[1] || '';
+      if (companyId) {
+        await syncFpaMasterFromApi(companyId);
+      }
+      if (!stillCurrent(key)) return;
+      const budget = loadFPABudget() || loadFPAActual();
+      const prior = loadFPAPriorYear();
+      if (!stillCurrent(key)) return;
+      if (!budget) return;
+      setBudgetDataFromStorage(budget);
+      setPriorYearData(prior);
+      const converted = convertBudgetToLineItems(budget) as BudgetLineItem[];
+      if (converted.length > 0) {
+        setBudgetData(converted);
+      }
+    },
+  });
+  const tenantId = scope?.companyId || '';
+  const displayCurrency = (loadFpaCurrencyPreference() || '').toUpperCase();
 
   const syncBudgetToCommandCenter = useCallback(async () => {
     const line_items = buildBudgetCfoLineItems(budgetData);
@@ -433,10 +434,10 @@ const BudgetManagement: React.FC = () => {
         function isExpense(cat: string) {
           return /cost|expense|salary|salaries|cloud|infra|marketing|admin|overhead|payroll|depreciation|interest|staff/i.test(cat);
         }
-        const budgetCurrency = (budgetPayload as { currency?: string }).currency || localStorage.getItem('fpa_currency') || null;
+        const budgetCurrency = (budgetPayload as { currency?: string }).currency || loadFpaCurrencyPreference() || null;
         writeFpaSharedRecord('fpa_budget', { ...budgetPayload, currency: budgetCurrency, sourceKind: 'module_upload', sourceLabel: 'Budget Management upload', period: 'Annual total' }, { sourceKind: 'module_upload', sourceLabel: 'Budget Management upload', writer: 'BudgetManagement', mode: 'explicit', period: 'Annual total' });
         writeFpaSharedRecord('fpa_budget_tb', { ...budgetPayload, currency: budgetCurrency, sourceKind: 'module_upload', sourceLabel: 'Budget Management upload', period: 'Annual total' }, { sourceKind: 'module_upload', sourceLabel: 'Budget Management upload', writer: 'BudgetManagement', mode: 'explicit', period: 'Annual total' });
-        if (budgetCurrency) localStorage.setItem('fpa_currency', budgetCurrency);
+        if (budgetCurrency) writeFpaScopedCurrency(budgetCurrency, 'explicit');
 
         setBudgetData(lineItems);
         setShowUploadModal(false);

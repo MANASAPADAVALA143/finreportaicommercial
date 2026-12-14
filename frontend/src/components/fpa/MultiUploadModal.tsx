@@ -8,6 +8,7 @@ import { X, Upload, CheckCircle, AlertCircle, FileText, FileSpreadsheet, Layers 
 import { parseTrialBalance, parseMultiSheetWorkbook, hasMultipleSheets, MultiSheetResult } from '../../services/fpaDataService';
 import toast from 'react-hot-toast';
 import { writeFpaSharedRecord } from '../../utils/fpaReportingIntegrity';
+import { hasFpaScopedRecord, removeFpaScopedRecord, writeFpaScopedRecord } from '../../utils/fpaScopedStorage';
 
 interface UploadSlot {
   key: 'actual' | 'budget' | 'prior_year' | 'forecast' | 'departments' | 'scenarios';
@@ -35,7 +36,7 @@ export const MultiUploadModal: React.FC<MultiUploadModalProps> = ({ isOpen, onCl
       description: 'Current period actual data (Required for most modules)',
       storageKey: 'fpa_actual',
       required: true,
-      uploaded: !!localStorage.getItem('fpa_actual')
+      uploaded: hasFpaScopedRecord('fpa_actual')
     },
     {
       key: 'budget',
@@ -43,7 +44,7 @@ export const MultiUploadModal: React.FC<MultiUploadModalProps> = ({ isOpen, onCl
       description: 'Annual budget data (Required for Variance Analysis)',
       storageKey: 'fpa_budget',
       required: true,
-      uploaded: !!localStorage.getItem('fpa_budget')
+      uploaded: hasFpaScopedRecord('fpa_budget')
     },
     {
       key: 'prior_year',
@@ -51,7 +52,7 @@ export const MultiUploadModal: React.FC<MultiUploadModalProps> = ({ isOpen, onCl
       description: 'Last year data for YoY comparison (Optional)',
       storageKey: 'fpa_prior_year',
       required: false,
-      uploaded: !!localStorage.getItem('fpa_prior_year')
+      uploaded: hasFpaScopedRecord('fpa_prior_year')
     },
     {
       key: 'forecast',
@@ -59,7 +60,7 @@ export const MultiUploadModal: React.FC<MultiUploadModalProps> = ({ isOpen, onCl
       description: 'Forward-looking forecast (Optional)',
       storageKey: 'fpa_forecast',
       required: false,
-      uploaded: !!localStorage.getItem('fpa_forecast')
+      uploaded: hasFpaScopedRecord('fpa_forecast')
     },
     {
       key: 'departments',
@@ -67,7 +68,7 @@ export const MultiUploadModal: React.FC<MultiUploadModalProps> = ({ isOpen, onCl
       description: 'Department-level expense breakdown (Optional)',
       storageKey: 'fpa_departments',
       required: false,
-      uploaded: !!localStorage.getItem('fpa_departments')
+      uploaded: hasFpaScopedRecord('fpa_departments')
     },
     {
       key: 'scenarios',
@@ -75,7 +76,7 @@ export const MultiUploadModal: React.FC<MultiUploadModalProps> = ({ isOpen, onCl
       description: 'Pre-defined scenarios (Optional)',
       storageKey: 'fpa_scenarios',
       required: false,
-      uploaded: !!localStorage.getItem('fpa_scenarios')
+      uploaded: hasFpaScopedRecord('fpa_scenarios')
     }
   ]);
 
@@ -169,7 +170,7 @@ export const MultiUploadModal: React.FC<MultiUploadModalProps> = ({ isOpen, onCl
       }, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
       if (slot.key === 'actual') writeFpaSharedRecord('fpa_actual_tb', parsedData, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
       if (slot.key === 'budget') writeFpaSharedRecord('fpa_budget_tb', parsedData, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
-      if (slot.key === 'forecast') localStorage.setItem('fpa_forecast_data', JSON.stringify(parsedData));
+      if (slot.key === 'forecast') writeFpaScopedRecord('fpa_forecast_data', parsedData, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
 
       setUploadSlots(prev => prev.map(s => 
         s.key === slot.key 
@@ -215,7 +216,7 @@ export const MultiUploadModal: React.FC<MultiUploadModalProps> = ({ isOpen, onCl
       }, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
       if (slot.key === 'actual') writeFpaSharedRecord('fpa_actual_tb', parsedData, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
       if (slot.key === 'budget') writeFpaSharedRecord('fpa_budget_tb', parsedData, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
-      if (slot.key === 'forecast') localStorage.setItem('fpa_forecast_data', JSON.stringify(parsedData));
+      if (slot.key === 'forecast') writeFpaScopedRecord('fpa_forecast_data', parsedData, { sourceKind: 'module_upload', sourceLabel: 'Multi-upload', writer: 'MultiUploadModal', mode: 'explicit', period: 'Annual total' });
 
       setUploadSlots(prev => prev.map(s => 
         s.key === slotKey 
@@ -238,10 +239,10 @@ export const MultiUploadModal: React.FC<MultiUploadModalProps> = ({ isOpen, onCl
   };
 
   const handleClearData = (slot: UploadSlot) => {
-    localStorage.removeItem(slot.storageKey);
-    if (slot.key === 'actual') localStorage.removeItem('fpa_actual_tb');
-    if (slot.key === 'budget') localStorage.removeItem('fpa_budget_tb');
-    if (slot.key === 'forecast') localStorage.removeItem('fpa_forecast_data');
+    removeFpaScopedRecord(slot.storageKey);
+    if (slot.key === 'actual') removeFpaScopedRecord('fpa_actual_tb');
+    if (slot.key === 'budget') removeFpaScopedRecord('fpa_budget_tb');
+    if (slot.key === 'forecast') removeFpaScopedRecord('fpa_forecast_data');
     setUploadSlots(prev => prev.map(s => 
       s.key === slot.key 
         ? { ...s, uploaded: false, fileName: undefined }

@@ -5,21 +5,21 @@ import KPICard from '../../components/fpa/kpi/KPICard';
 import KPISpeedometer from '../../components/fpa/kpi/KPISpeedometer';
 import AIInsights from '../../components/fpa/kpi/AIInsights';
 import KPIAlerts from '../../components/fpa/kpi/KPIAlerts';
-import { loadFPAActual, loadFPABudget, checkDataAvailability, getMissingDataMessage, calculateRealKPIs } from '../../utils/fpaDataLoader';
+import { loadFPAActual, loadFPABudget, loadFpaCurrencyPreference, checkDataAvailability, getMissingDataMessage, calculateRealKPIs } from '../../utils/fpaDataLoader';
 import { withMappedExpenseCategories, resolveOperatingExpenses, unmappedExpenseWarning } from '../../utils/fpaExpenseMapping';
 import { describeFpaPeriod, describeFpaSource, formatFpaAmount, presentAmount } from '../../utils/fpaReportingIntegrity';
-import { useCompany } from '../../context/CompanyContext';
 import PeriodSelector from '../../components/PeriodSelector';
 import { fetchGLSummary, glSummaryToKPIs, getCurrentPeriod } from '../../services/glSummary.service';
 import { getDSOMetrics } from '../../services/arService';
+import { useFpaScopedDataEpoch } from '../../hooks/useFpaScopedDataEpoch';
 
 // ── AI Morning Brief ──────────────────────────────────────────────────────────
 
 function buildRealAlerts() {
   try {
-    const actual  = withMappedExpenseCategories(JSON.parse(localStorage.getItem('fpa_actual')  || '{}'), 'actual') || {};
-    const budget  = withMappedExpenseCategories(JSON.parse(localStorage.getItem('fpa_budget')  || '{}'), 'budget') || {};
-    const cur = actual.currency || localStorage.getItem('fpa_currency') || null;
+    const actual  = withMappedExpenseCategories(loadFPAActual() || {}, 'actual') || {};
+    const budget  = withMappedExpenseCategories(loadFPABudget() || {}, 'budget') || {};
+    const cur = actual.currency || loadFpaCurrencyPreference() || null;
     const fmt = (n: number | null) => formatFpaAmount(n, cur);
 
     if (presentAmount(actual.totalRevenue) === null) return null; // no real data
@@ -108,7 +108,7 @@ function MorningBrief() {
   const displayItems = realAlerts ?? [];
   const critCount = displayItems.filter(i => i.level === 'CRITICAL').length;
   const warnCount = displayItems.filter(i => i.level === 'WARNING').length;
-  const currency = (localStorage.getItem('fpa_currency') || 'Currency unavailable').toUpperCase();
+  const currency = (loadFpaCurrencyPreference() || 'Currency unavailable').toUpperCase();
 
   return (
     <div className="max-w-[1800px] mx-auto mb-6">
@@ -161,9 +161,9 @@ function MorningBrief() {
           <div className="mt-4 pt-4 border-t border-white/10 flex flex-wrap gap-4 text-xs text-slate-400">
             {(() => {
               try {
-                const a = withMappedExpenseCategories(JSON.parse(localStorage.getItem('fpa_actual') || '{}'), 'actual') || {};
-                const b = JSON.parse(localStorage.getItem('fpa_budget') || '{}');
-                const cur = a.currency || localStorage.getItem('fpa_currency') || 'Currency unavailable';
+                const a = withMappedExpenseCategories(loadFPAActual() || {}, 'actual') || {};
+                const b = loadFPABudget() || {};
+                const cur = a.currency || loadFpaCurrencyPreference() || 'Currency unavailable';
                 const rev = presentAmount(a.totalRevenue);
                 const exp = resolveOperatingExpenses(a);
                 const budRev = presentAmount(b.totalRevenue);
@@ -196,8 +196,6 @@ function MorningBrief() {
 
 const KPIDashboard: React.FC = () => {
   const navigate = useNavigate();
-  const { activeCompanyId } = useCompany();
-  const workspaceId = localStorage.getItem('gnanova_workspace_id');
   
   const dataCheck = checkDataAvailability(['fpa_actual', 'fpa_budget']);
   const [actualData, setActualData] = useState<any>(null);
@@ -207,42 +205,55 @@ const KPIDashboard: React.FC = () => {
   const [periodRange, setPeriodRange] = useState(getCurrentPeriod);
   const [dsoKpi, setDsoKpi] = useState<{ value: number; benchmark: number; label: string } | null>(null);
 
-  const loadGlKpis = async (start: string, end: string) => {
-    if (!activeCompanyId) return;
-    try {
-      const [summary, dso] = await Promise.all([
-        fetchGLSummary(activeCompanyId, workspaceId, start, end),
-        getDSOMetrics(activeCompanyId, start, end).catch(() => null),
-      ]);
-      if (summary.has_data) {
-        setRealKPIs(glSummaryToKPIs(summary));
-        setGlSource(true);
-      }
-      if (dso) {
-        setDsoKpi({
-          value: dso.dso_current,
-          benchmark: dso.industry_benchmark,
-          label: dso.dso_vs_benchmark_label,
-        });
-      }
-    } catch { /* ignore */ }
-  };
-
-  useEffect(() => {
-    if (dataCheck.available) {
+  const { scope, scopeKey, isCurrent } = useFpaScopedDataEpoch({
+    clear: () => {
+      setActualData(null);
+      setBudgetData(null);
+      setRealKPIs(null);
+      setGlSource(false);
+      setDsoKpi(null);
+    },
+    reload: (key, stillCurrent) => {
       const actual = loadFPAActual();
       const budget = loadFPABudget();
+      if (!stillCurrent(key)) return;
       setActualData(actual);
       setBudgetData(budget);
       if (actual && budget) {
         setRealKPIs(calculateRealKPIs(actual, budget));
         setGlSource(false);
       }
-    } else {
-      void loadGlKpis(periodRange.start, periodRange.end);
-    }
-  }, [dataCheck.available, activeCompanyId, periodRange]);
-  
+    },
+  });
+
+  useEffect(() => {
+    if (!scope?.companyId || !scopeKey) return;
+    if (dataCheck.available) return;
+    const requestKey = scopeKey;
+    const companyId = scope.companyId;
+    const workspaceId = scope.workspaceId;
+    void (async () => {
+      try {
+        const [summary, dso] = await Promise.all([
+          fetchGLSummary(companyId, workspaceId, periodRange.start, periodRange.end),
+          getDSOMetrics(companyId, periodRange.start, periodRange.end).catch(() => null),
+        ]);
+        if (!isCurrent(requestKey)) return;
+        if (summary.has_data) {
+          setRealKPIs(glSummaryToKPIs(summary));
+          setGlSource(true);
+        }
+        if (dso) {
+          setDsoKpi({
+            value: dso.dso_current,
+            benchmark: dso.industry_benchmark,
+            label: dso.dso_vs_benchmark_label,
+          });
+        }
+      } catch { /* ignore */ }
+    })();
+  }, [dataCheck.available, scope?.companyId, scope?.workspaceId, scopeKey, periodRange, isCurrent]);
+
   const [period, setPeriod] = useState('Oct 2025');
   const [view, setView] = useState('Monthly');
   const [lastUpdated] = useState(new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }));
@@ -390,7 +401,7 @@ const KPIDashboard: React.FC = () => {
 
             <div className="border-l border-gray-300 pl-6 ml-auto">
               <div className="flex items-center gap-4 text-sm text-gray-600">
-                <span><span className="font-semibold text-gray-900">Currency:</span> {(actualData?.currency || localStorage.getItem('fpa_currency') || 'Currency unavailable').toUpperCase()}</span>
+                <span><span className="font-semibold text-gray-900">Currency:</span> {(actualData?.currency || loadFpaCurrencyPreference() || 'Currency unavailable').toUpperCase()}</span>
                 <span><span className="font-semibold text-gray-900">Source:</span> {glSource ? 'GL' : describeFpaSource(actualData)}</span>
                 <span><span className="font-semibold text-gray-900">Period:</span> {describeFpaPeriod(actualData)}. Selected {period} / {view} does not filter annual totals.</span>
               </div>

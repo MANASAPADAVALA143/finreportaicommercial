@@ -2,12 +2,89 @@
 import { useNavigate, Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { useEffect, useState } from 'react';
-import { syncFpaMasterFromApi } from '../../utils/fpaDataLoader';
+import {
+  buildFpaStorageFromPlRows,
+  loadFPAActual,
+  loadFPABudget,
+  loadFPAForecast,
+  loadFPAScenarios,
+  loadFpaCurrencyPreference,
+  persistFpaMasterPayloads,
+} from '../../utils/fpaDataLoader';
 import { useAuth } from '../../context/AuthContext';
+import { useFpaScope } from '../../context/FpaScopeContext';
 import { listApCompanies, type ApCompany } from '../../services/apCompanies.service';
 import { getActiveCompanyId } from '../../context/CompanyContext';
 import { workspaceHeaders } from '../../services/workspaceService';
 import { backendOrigin } from '../../utils/backendOrigin';
+import { clearCurrentFpaScopeRecords, getActiveFpaScope } from '../../utils/fpaScopedStorage';
+import { downloadLegacyFpaRecoveryBackup } from '../../utils/fpaLegacyRecovery';
+
+function formatUploadApiDetail(detail: unknown): string {
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object' && 'msg' in item) return String((item as { msg: unknown }).msg);
+        try {
+          return JSON.stringify(item);
+        } catch {
+          return String(item);
+        }
+      })
+      .join('; ');
+  }
+  if (detail && typeof detail === 'object') {
+    try {
+      return JSON.stringify(detail);
+    } catch {
+      return 'Upload failed';
+    }
+  }
+  return 'Upload failed';
+}
+
+/** Parse the simple master CSV template into PL rows for scoped module feed. */
+async function parseMasterCsvToPlRows(file: File): Promise<any[]> {
+  const text = await file.text();
+  const lines = text
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) return [];
+  const headers = lines[0].split(',').map((h) => h.trim().toLowerCase());
+  const idx = (name: string) => headers.indexOf(name);
+  const iSection = idx('section');
+  const iAccount = idx('account_name') >= 0 ? idx('account_name') : idx('account');
+  const iType = idx('account_type');
+  const iDept = idx('department');
+  const iBudget = idx('budget');
+  const iActual = idx('actual');
+  const iCurrency = idx('currency');
+  if (iAccount < 0 || (iBudget < 0 && iActual < 0)) return [];
+
+  const rows: any[] = [];
+  for (let li = 1; li < lines.length; li += 1) {
+    const cols = lines[li].split(',');
+    const section = iSection >= 0 ? String(cols[iSection] || '').trim().toUpperCase() : 'PL';
+    if (section && section !== 'PL') continue;
+    const account_name = String(cols[iAccount] || '').trim();
+    if (!account_name) continue;
+    rows.push({
+      account_name,
+      account_type: iType >= 0 ? String(cols[iType] || '').trim() : '',
+      department: iDept >= 0 ? String(cols[iDept] || '').trim() : '',
+      annual_budget: iBudget >= 0 ? Number(cols[iBudget]) || 0 : 0,
+      annual_actual: iActual >= 0 ? Number(cols[iActual]) || 0 : 0,
+      currency: iCurrency >= 0 ? String(cols[iCurrency] || '').trim() || 'AED' : 'AED',
+      monthly_budgets: [],
+      monthly_actuals: [],
+    });
+  }
+  return rows;
+}
 import {
   BarChart3,
   TrendingUp,
@@ -28,6 +105,7 @@ import { MultiUploadModal } from '../../components/fpa/MultiUploadModal';
 export const FPASuite = () => {
   const navigate = useNavigate();
   const { accessToken } = useAuth();
+  const { scope: fpaScope, ready: fpaReady, deniedReason: fpaDeniedReason } = useFpaScope();
   const [apCompanies, setApCompanies] = useState<ApCompany[]>([]);
   const [selectedCompanyId, setSelectedCompanyId] = useState('');
   const [companiesLoading, setCompaniesLoading] = useState(true);
@@ -81,59 +159,85 @@ export const FPASuite = () => {
   };
 
   const handleMasterUpload = async () => {
-    if (!masterFile || !selectedCompanyId) return;
+    if (!masterFile) return;
     setMasterUploading(true);
     try {
-      const form = new FormData();
-      form.append('file', masterFile);
-      form.append('company_id', selectedCompanyId);
-      form.append('replace_existing', 'true');
-      const base = backendOrigin();
-      const res = await fetch(`${base}/api/fpa/upload-master`, {
-        method: 'POST',
-        headers: workspaceHeaders(accessToken),
-        body: form,
-        credentials: 'include',
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Upload failed');
-      setMasterStatus(data.message);
-
-      const sync = await syncFpaMasterFromApi(selectedCompanyId, { overwrite: true });
-      setShowMasterUpload(false);
-      setMasterFile(null);
-      if (sync.ok) {
-        alert(
-          `✅ Master data uploaded!\n\n${data.message}\n\n${sync.message}. Open Variance Analysis to see your figures.`
-        );
-      } else {
-        alert(
-          `⚠️ File saved on server but modules could not load data.\n\n${data.message}\n\n${sync.message}\n\nTip: include Account, Budget, Actual columns (or jan_act/dec_act monthly columns).`
+      // 1) Always feed scoped FP&A modules from the file (M02.1 isolation path).
+      //    Does not require AP company sync — uses the validated active FPA scope.
+      if (!fpaReady) {
+        throw new Error('FP&A scope still loading. Wait a moment and retry.');
+      }
+      if (!getActiveFpaScope() || !fpaScope) {
+        throw new Error(
+          fpaDeniedReason ||
+            'FP&A scope not ready. Sign in and select an authorised company, then retry.',
         );
       }
+      const plRows = await parseMasterCsvToPlRows(masterFile);
+      if (!plRows.length) {
+        throw new Error(
+          'No PL rows found. Use columns: section (PL), account_name, budget, actual.',
+        );
+      }
+      const built = buildFpaStorageFromPlRows(plRows, { fileName: masterFile.name });
+      persistFpaMasterPayloads(built, { overwrite: true });
+      setMasterStatus(`Loaded ${plRows.length} PL rows into scoped FP&A storage`);
+
+      // 2) Best-effort server upload (needs AP company id). Never block module feed on this.
+      let serverMsg = '';
+      if (selectedCompanyId) {
+        const form = new FormData();
+        form.append('file', masterFile);
+        form.append('company_id', selectedCompanyId);
+        form.append('replace_existing', 'true');
+        const base = backendOrigin();
+        // Do NOT set Content-Type — browser must add multipart boundary.
+        const headers = workspaceHeaders(accessToken);
+        delete headers['Content-Type'];
+        try {
+          const res = await fetch(`${base}/api/fpa/upload-master`, {
+            method: 'POST',
+            headers,
+            body: form,
+            credentials: 'include',
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            serverMsg = formatUploadApiDetail(data?.detail) || `Server upload failed (${res.status})`;
+          } else {
+            // Server stores under the AP company id. FPA scope uses the auth /
+            // company-setup id (often different for register-created tenants).
+            // Scoped modules were already fed from the file above — do not call
+            // syncFpaMasterFromApi(selectedCompanyId) or it fails the scope guard.
+            serverMsg = data.message || 'Saved on server';
+          }
+        } catch (serverErr: any) {
+          serverMsg = serverErr?.message || 'Server upload skipped';
+        }
+      } else {
+        serverMsg = 'No AP company selected — modules were fed from the file into scoped browser storage only.';
+      }
+
+      setShowMasterUpload(false);
+      setMasterFile(null);
+      alert(
+        `✅ Master data ready for FP&A modules (${plRows.length} PL lines).\n\n` +
+          `Scoped storage updated for the active company/user.\n` +
+          (serverMsg ? `\nServer: ${serverMsg}` : ''),
+      );
     } catch (e: any) {
-      alert('Upload failed: ' + e.message);
+      alert('Upload failed: ' + (e?.message || String(e)));
     } finally {
       setMasterUploading(false);
     }
   };
   const fmt = (v: number | null | undefined) => (v == null || Number.isNaN(Number(v))) ? "Unavailable" : String(v);
 
-  const parseStored = (key: string) => {
-    const raw = localStorage.getItem(key);
-    if (!raw) return null;
-    try {
-      return JSON.parse(raw);
-    } catch {
-      return null;
-    }
-  };
-
   const buildExportPayload = () => {
-    const actual = parseStored('fpa_actual') || parseStored('fpa_actual_tb') || {};
-    const budget = parseStored('fpa_budget') || parseStored('fpa_budget_tb') || {};
-    const forecast = parseStored('fpa_forecast') || parseStored('fpa_forecast_data') || {};
-    const scenarios = parseStored('fpa_scenarios') || {};
+    const actual = loadFPAActual() || {};
+    const budget = loadFPABudget() || {};
+    const forecast = loadFPAForecast() || {};
+    const scenarios = loadFPAScenarios() || {};
 
     const present = (value: unknown) => {
       if (value === null || value === undefined || value === '') return null;
@@ -146,7 +250,7 @@ export const FPASuite = () => {
     const cash = present(actual.cashAndEquivalents);
     const budgetRevenue = present(budget.totalRevenue);
     const budgetOpex = present(budget.totalOperatingExpenses ?? budget.totalExpenses);
-    const currency = actual.currency || budget.currency || localStorage.getItem('fpa_currency') || null;
+    const currency = actual.currency || budget.currency || loadFpaCurrencyPreference() || null;
 
     return {
       company: 'FPA Suite',
@@ -475,7 +579,7 @@ export const FPASuite = () => {
                 className="flex-1 py-2.5 rounded-xl border border-gray-300 text-gray-700 hover:bg-gray-50 text-sm font-medium">
                 Cancel
               </button>
-              <button onClick={handleMasterUpload} disabled={!masterFile || !selectedCompanyId || masterUploading}
+              <button onClick={handleMasterUpload} disabled={!masterFile || masterUploading}
                 className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-semibold">
                 {masterUploading ? '⏳ Uploading…' : '🚀 Upload & Feed All Modules'}
               </button>
@@ -545,13 +649,25 @@ export const FPASuite = () => {
               <Download className="w-4 h-4" />
               <span>{exportingWorkbook ? 'Exporting...' : 'Export Excel Add-in Workbook'}</span>
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                const bundle = downloadLegacyFpaRecoveryBackup();
+                alert(`Legacy FP&A recovery backup downloaded (${bundle.items.length} present keys). Legacy records were not modified.`);
+              }}
+              className="ml-3 flex items-center gap-2 px-4 py-2 rounded-lg transition-colors shadow-sm bg-slate-700 text-white hover:bg-slate-600"
+              title="Export unscoped legacy FP&A browser records for recovery. Does not modify storage."
+            >
+              <Download className="w-4 h-4" />
+              <span>Export Legacy Recovery</span>
+            </button>
           </div>
           
           {/* Master data status banner */}
           {(() => {
             try {
-              const a = JSON.parse(localStorage.getItem('fpa_actual') || '{}');
-              const cur = a.currency || localStorage.getItem('fpa_currency') || 'currency unavailable';
+              const a = loadFPAActual() || {};
+              const cur = a.currency || loadFpaCurrencyPreference() || 'currency unavailable';
               if (a?.totalRevenue > 0) {
                 const fmtAmount = (n: number | null | undefined) => n === null || n === undefined || !Number.isFinite(Number(n)) ? 'Unavailable' : `${cur} ${Number(n).toLocaleString('en-US')}`;
                 return (
@@ -564,7 +680,7 @@ export const FPASuite = () => {
                         Revenue: {fmtAmount(a.totalRevenue)} · Expenses: {fmtAmount(a.totalExpenses)} · Currency: {cur} · {a.rowCount || 0} line items
                       </p>
                     </div>
-                    <button onClick={() => { localStorage.removeItem('fpa_actual'); localStorage.removeItem('fpa_budget'); window.location.reload(); }}
+                    <button onClick={() => { clearCurrentFpaScopeRecords(['fpa_actual', 'fpa_actual_tb', 'fpa_budget', 'fpa_budget_tb']); window.location.reload(); }}
                       className="text-xs text-emerald-600 hover:text-red-600 underline ml-4">Clear data</button>
                   </div>
                 );

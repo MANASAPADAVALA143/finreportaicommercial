@@ -3,6 +3,12 @@
  * Shared across ALL FP&A modules: Variance, Budget, KPI, Forecast, Scenarios, Reports
  */
 
+import {
+  readFpaScopedRecord,
+  removeFpaScopedRecord,
+  writeFpaScopedRecord,
+} from '../utils/fpaScopedStorage';
+
 export interface UploadedFinancialData {
   // Revenue (from TB credit side, revenue accounts)
   totalRevenue: number;
@@ -658,36 +664,42 @@ export const calculateDriverBasedRevenue = (drivers: RevenueDrivers) => {
  * Save to localStorage - shared across ALL FP&A modules
  */
 export const saveFPAData = (data: UploadedFinancialData) => {
-  const previous = localStorage.getItem('finreportai_fpa_data');
-  if (previous) localStorage.setItem('finreportai_fpa_data__previous', previous);
-  localStorage.setItem('finreportai_fpa_data', JSON.stringify({
-    ...data,
-    sourceKind: 'uploaded',
-    sourceLabel: 'Scenario upload',
-    period: 'Annual total',
-    writtenAt: new Date().toISOString(),
-  }));
-  console.log('✅ FPA Data saved to localStorage:', data.fileName);
+  const ok = writeFpaScopedRecord(
+    'finreportai_fpa_data',
+    {
+      ...data,
+      sourceKind: 'uploaded',
+      sourceLabel: 'Scenario upload',
+      period: 'Annual total',
+    },
+    {
+      sourceKind: 'uploaded',
+      sourceLabel: 'Scenario upload',
+      writer: 'saveFPAData',
+      mode: 'explicit',
+      period: 'Annual total',
+    },
+  );
+  if (ok) console.log('✅ FPA Data saved to scoped storage:', data.fileName);
 };
 
 /**
- * Load from localStorage
+ * Load from scoped FP&A storage (never legacy unscoped keys).
  */
 export const loadFPAData = (): UploadedFinancialData | null => {
   try {
-    const stored = localStorage.getItem('finreportai_fpa_data');
-    return stored ? JSON.parse(stored) : null;
+    return readFpaScopedRecord('finreportai_fpa_data') as UploadedFinancialData | null;
   } catch (error) {
-    console.error('❌ Failed to load FPA data from localStorage:', error);
+    console.error('❌ Failed to load FPA data from scoped storage:', error);
     return null;
   }
 };
 
 /**
- * Clear stored data
+ * Clear current-scope scenario payload only.
  */
 export const clearFPAData = () => {
-  localStorage.removeItem('finreportai_fpa_data');
+  removeFpaScopedRecord('finreportai_fpa_data');
 };
 
 /**
@@ -777,16 +789,26 @@ export const parseMultiSheetWorkbook = async (file: File): Promise<MultiSheetRes
                 throw new Error(`Unrecognized sheet format. Expected columns: [Debit/Credit] or [Month] or [Department] or [Scenario]`);
               }
               
-              // Save to localStorage with correct key
-              const previous = localStorage.getItem(mapping.key);
-              if (previous) localStorage.setItem(`${mapping.key}__previous`, previous);
-              localStorage.setItem(mapping.key, JSON.stringify({
-                ...parsedData,
-                sourceKind: 'module_upload',
-                sourceLabel: 'Workbook upload',
-                period: 'Annual total',
-                writtenAt: new Date().toISOString(),
-              }));
+              // Save into validated scoped FP&A storage only
+              const wrote = writeFpaScopedRecord(
+                mapping.key,
+                {
+                  ...parsedData,
+                  sourceKind: 'module_upload',
+                  sourceLabel: 'Workbook upload',
+                  period: 'Annual total',
+                },
+                {
+                  sourceKind: 'module_upload',
+                  sourceLabel: 'Workbook upload',
+                  writer: 'parseMultiSheetWorkbook',
+                  mode: 'explicit',
+                  period: 'Annual total',
+                },
+              );
+              if (!wrote) {
+                throw new Error('FP&A scope unavailable — cannot save workbook sheet');
+              }
               
               results.push({
                 sheetName,
@@ -795,7 +817,7 @@ export const parseMultiSheetWorkbook = async (file: File): Promise<MultiSheetRes
                 success: true
               });
               
-              console.log(`✅ Loaded sheet "${sheetName}" → ${mapping.key}`);
+              console.log(`✅ Loaded sheet "${sheetName}" → scoped ${mapping.key}`);
             } catch (error: any) {
               results.push({
                 sheetName,

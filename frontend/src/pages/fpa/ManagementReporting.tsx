@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -23,7 +23,6 @@ import {
 } from '../../data/reportMockData';
 import { callAI } from '../../services/aiProvider';
 import { loadFPAActual, loadFPABudget, loadFPAForecast, checkDataAvailability, getMissingDataMessage, generateBoardPackSections } from '../../utils/fpaDataLoader';
-import { useCompany } from '../../context/CompanyContext';
 import PeriodSelector from '../../components/PeriodSelector';
 import { fetchGLSummary, getCurrentPeriod, type GLSummary } from '../../services/glSummary.service';
 import {
@@ -34,11 +33,10 @@ import {
 } from './managementReportingSource';
 import { unmappedExpenseWarning } from '../../utils/fpaExpenseMapping';
 import { describeFpaPeriod, describeFpaSource } from '../../utils/fpaReportingIntegrity';
+import { useFpaScopedDataEpoch } from '../../hooks/useFpaScopedDataEpoch';
 
 const ManagementReporting: React.FC = () => {
   const navigate = useNavigate();
-  const { activeCompanyId } = useCompany();
-  const workspaceId = localStorage.getItem('gnanova_workspace_id');
   
   const dataCheck = checkDataAvailability(['fpa_actual', 'fpa_budget']);
   const [actualData, setActualData] = useState<any>(null);
@@ -47,6 +45,44 @@ const ManagementReporting: React.FC = () => {
   const [realSections, setRealSections] = useState<BoardPackSection[]>([]);
   const [glSummary, setGlSummary] = useState<GLSummary | null>(null);
   const [periodRange, setPeriodRange] = useState(getCurrentPeriod);
+  const [selectedReportType, setSelectedReportType] = useState<ReportType>('boardPack');
+  const [period, setPeriod] = useState('October 2025');
+  const [sections, setSections] = useState<BoardPackSection[]>([]);
+  const [showEmailModal, setShowEmailModal] = useState(false);
+  const [aiCommentary, setAiCommentary] = useState<Record<string, AICommentary>>({});
+  const [generatingCommentary, setGeneratingCommentary] = useState<string | null>(null);
+
+  const clearFinancialState = useCallback(() => {
+    setActualData(null);
+    setBudgetData(null);
+    setForecastData(null);
+    setRealSections([]);
+    setSections([]);
+    setGlSummary(null);
+    setAiCommentary({});
+  }, []);
+
+  const { scope, scopeKey, isCurrent } = useFpaScopedDataEpoch({
+    clear: clearFinancialState,
+    reload: (key, stillCurrent) => {
+      const actual = loadFPAActual();
+      const budget = loadFPABudget();
+      const forecast = loadFPAForecast();
+      if (!stillCurrent(key)) return;
+      setActualData(actual);
+      setBudgetData(budget);
+      setForecastData(forecast);
+      if (actual && budget) {
+        const generated = generateBoardPackSections(actual, budget);
+        setRealSections(generated as BoardPackSection[]);
+        setSections(generated as BoardPackSection[]);
+      } else {
+        setRealSections([]);
+        setSections(initialSections);
+      }
+    },
+  });
+
   const reportingSource = classifyManagementReportingSource({
     actual: actualData,
     budget: budgetData,
@@ -56,38 +92,21 @@ const ManagementReporting: React.FC = () => {
   const uploadedFlashMetrics = flashMetricsFromUploads(actualData, budgetData);
 
   useEffect(() => {
-    if (!activeCompanyId) return;
-    void fetchGLSummary(activeCompanyId, workspaceId, periodRange.start, periodRange.end)
-      .then(s => setGlSummary(s.has_data ? s : null))
-      .catch(() => setGlSummary(null));
-  }, [activeCompanyId, workspaceId, periodRange]);
+    if (!scope?.companyId || !scopeKey) return;
+    const requestKey = scopeKey;
+    const companyId = scope.companyId;
+    const workspaceId = scope.workspaceId;
+    void fetchGLSummary(companyId, workspaceId, periodRange.start, periodRange.end)
+      .then((s) => {
+        if (!isCurrent(requestKey)) return;
+        setGlSummary(s.has_data ? s : null);
+      })
+      .catch(() => {
+        if (!isCurrent(requestKey)) return;
+        setGlSummary(null);
+      });
+  }, [scope?.companyId, scope?.workspaceId, scopeKey, periodRange, isCurrent]);
 
-  useEffect(() => {
-    const actual = loadFPAActual();
-    const budget = loadFPABudget();
-    const forecast = loadFPAForecast();
-    setActualData(actual);
-    setBudgetData(budget);
-    setForecastData(forecast);
-    
-    // Generate board pack sections from uploaded actual and budget data.
-    // Sample sections are used only when uploads are incomplete, and must stay labelled as demo data.
-    if (actual && budget) {
-      const generated = generateBoardPackSections(actual, budget);
-      setRealSections(generated as BoardPackSection[]);
-      setSections(generated as BoardPackSection[]);
-    } else {
-      setRealSections([]);
-      setSections(initialSections);
-    }
-  }, []);
-  
-  const [selectedReportType, setSelectedReportType] = useState<ReportType>('boardPack');
-  const [period, setPeriod] = useState('October 2025');
-  const [sections, setSections] = useState<BoardPackSection[]>([]);
-  const [showEmailModal, setShowEmailModal] = useState(false);
-  const [aiCommentary, setAiCommentary] = useState<Record<string, AICommentary>>({});
-  const [generatingCommentary, setGeneratingCommentary] = useState<string | null>(null);
 
   const formatCurrency = (value: number | null | undefined): string => {
     if (value === null || value === undefined || !Number.isFinite(Number(value))) return 'Unavailable';

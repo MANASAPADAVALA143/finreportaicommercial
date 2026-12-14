@@ -1,5 +1,5 @@
 // FP&A Variance Analysis - Main Page
-import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import { useState, useMemo, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowLeft, Download, ChevronDown, Upload, X, FileText, RefreshCw, AlertTriangle, CheckCircle2, ArrowRight, TrendingDown, TrendingUp, Info } from 'lucide-react';
 import * as XLSX from 'xlsx';
@@ -12,17 +12,21 @@ import {
   extractVarianceAlerts,
   getPeriodLabel,
   formatCurrency,
-  LS_FPA_CURRENCY_KEY,
-  LS_APP_CURRENCY_FALLBACK_KEY,
-  LS_CURRENCY_FORMAT_KEY,
 } from '../../utils/varianceUtils';
 import type { PeriodType, CompareType, DepartmentType, CurrencyType, CurrencyFormatLocale } from '../../types/fpa';
 import { postCfoAgentRun } from '../../services/cfoAgents';
-import { getActiveCompanyId, useCompany } from '../../context/CompanyContext';
+import { useCompany } from '../../context/CompanyContext';
 import PeriodSelector from '../../components/PeriodSelector';
 import { fetchGLSummary, glSummaryToVarianceRows, getCurrentPeriod } from '../../services/glSummary.service';
 import { exportVarianceExcelWithAI } from '../../utils/fpa/excelExport';
 import { writeFpaSharedRecord } from '../../utils/fpaReportingIntegrity';
+import {
+  readFpaScopedCurrency,
+  readFpaScopedCurrencyFormat,
+  writeFpaScopedCurrency,
+  writeFpaScopedCurrencyFormat,
+} from '../../utils/fpaScopedStorage';
+import { useFpaScopedDataEpoch } from '../../hooks/useFpaScopedDataEpoch';
 
 const API_BASE = (import.meta.env.VITE_API_URL && String(import.meta.env.VITE_API_URL).trim()) || '';
 const DEFAULT_OWNER_BY_DEPARTMENT: Record<string, string> = {
@@ -132,9 +136,7 @@ function WhyPanel({ data, currency, currencyFormat }: { data: any[]; currency: s
 
 export const VarianceAnalysis = () => {
   const navigate = useNavigate();
-  const { activeCompanyId, activeCompany } = useCompany();
-  const tenantId = activeCompanyId || getActiveCompanyId() || '';
-  const workspaceId = localStorage.getItem('gnanova_workspace_id');
+  const { activeCompany } = useCompany();
 
   const [uploadedDataOnly, setUploadedDataOnly] = useState<any[]>([]);
   const [usingGlData, setUsingGlData] = useState(false);
@@ -150,12 +152,12 @@ export const VarianceAnalysis = () => {
   const [department, setDepartment] = useState<DepartmentType>('all');
   const [ownerFilter, setOwnerFilter] = useState('all');
   const [currency, setCurrency] = useState<CurrencyType>(() => {
-    const stored = (localStorage.getItem(LS_FPA_CURRENCY_KEY) || localStorage.getItem(LS_APP_CURRENCY_FALLBACK_KEY) || 'AED').toUpperCase();
+    const stored = (readFpaScopedCurrency() || 'AED').toUpperCase();
     if (['INR', 'USD', 'EUR', 'GBP', 'AED'].includes(stored)) return stored as CurrencyType;
     return 'AED';
   });
   const [currencyFormat, setCurrencyFormat] = useState<CurrencyFormatLocale>(() => {
-    const stored = String(localStorage.getItem(LS_CURRENCY_FORMAT_KEY) || 'GLOBAL').toUpperCase();
+    const stored = String(readFpaScopedCurrencyFormat() || 'GLOBAL').toUpperCase();
     return stored === 'IN' ? 'IN' : 'GLOBAL';
   });
 
@@ -167,33 +169,44 @@ export const VarianceAnalysis = () => {
   const [uploading, setUploading] = useState(false);
   const lastVarianceSyncKey = useRef<string | null>(null);
 
+  const { scope, scopeKey, isCurrent } = useFpaScopedDataEpoch({
+    clear: () => {
+      setUploadedDataOnly([]);
+      setUsingGlData(false);
+      setGlMeta(null);
+      setUploadedFile(null);
+    },
+    reload: () => {
+      // Period-range effect below loads GL for the current scope after clear.
+    },
+  });
+  const tenantId = scope?.companyId || '';
+
   useEffect(() => {
-    localStorage.setItem(LS_FPA_CURRENCY_KEY, currency);
+    writeFpaScopedCurrency(currency, 'explicit');
   }, [currency]);
 
   useEffect(() => {
-    localStorage.setItem(LS_CURRENCY_FORMAT_KEY, currencyFormat);
+    writeFpaScopedCurrencyFormat(currencyFormat);
   }, [currencyFormat]);
 
-  const loadGlSummary = useCallback(async (start: string, end: string) => {
-    const cid = activeCompanyId;
-    if (!cid) return;
-    try {
-      const summary = await fetchGLSummary(cid, workspaceId, start, end);
-      if (summary.has_data) {
-        setUploadedDataOnly(glSummaryToVarianceRows(summary));
-        setGlMeta({ je_count: summary.je_count, start, end });
-        setUsingGlData(true);
-        setCurrency('AED');
-      }
-    } catch {
-      /* keep upload flow */
-    }
-  }, [activeCompanyId, workspaceId]);
-
   useEffect(() => {
-    void loadGlSummary(periodRange.start, periodRange.end);
-  }, [loadGlSummary, periodRange]);
+    if (!scope?.companyId || !scopeKey) return;
+    const requestKey = scopeKey;
+    const companyId = scope.companyId;
+    const workspaceId = scope.workspaceId;
+    void fetchGLSummary(companyId, workspaceId, periodRange.start, periodRange.end)
+      .then((summary) => {
+        if (!isCurrent(requestKey)) return;
+        if (summary.has_data) {
+          setUploadedDataOnly(glSummaryToVarianceRows(summary));
+          setGlMeta({ je_count: summary.je_count, start: periodRange.start, end: periodRange.end });
+          setUsingGlData(true);
+          setCurrency('AED');
+        }
+      })
+      .catch(() => undefined);
+  }, [periodRange, scope?.companyId, scope?.workspaceId, scopeKey, isCurrent]);
 
   // Only data uploaded on this page — no localStorage, no demo data (clean for video)
   const currentVarianceData = useMemo(() => {
@@ -460,7 +473,7 @@ export const VarianceAnalysis = () => {
       writeFpaSharedRecord('fpa_actual_tb', stamped, { sourceKind: 'module_upload', sourceLabel: 'Variance Analysis upload', writer: 'VarianceAnalysis', mode: 'explicit', period: 'Annual total' });
 
       setShowUploadModal(false);
-      alert(`✅ Successfully uploaded ${mappedData.length} variance items!\n\nRevenue: ${(localStorage.getItem('fpa_currency') || 'currency unavailable')} ${(totalRevenue/1000000).toFixed(1)}M | Expenses: ${(localStorage.getItem('fpa_currency') || 'currency unavailable')} ${(totalExpenses/1000000).toFixed(1)}M\n\nData saved — Forecasting Engine will use these as actuals.`);
+      alert(`✅ Successfully uploaded ${mappedData.length} variance items!\n\nRevenue: ${(readFpaScopedCurrency() || 'currency unavailable')} ${(totalRevenue/1000000).toFixed(1)}M | Expenses: ${(readFpaScopedCurrency() || 'currency unavailable')} ${(totalExpenses/1000000).toFixed(1)}M\n\nData saved — Forecasting Engine will use these as actuals.`);
     } catch (error: any) {
       alert('❌ Failed to upload file: ' + error.message);
     } finally {

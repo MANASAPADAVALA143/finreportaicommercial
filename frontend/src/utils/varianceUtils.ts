@@ -1,6 +1,7 @@
 ﻿// ==================== FP&A VARIANCE ANALYSIS — UTILITY FUNCTIONS ====================
 
 import type { VarianceRow, KPISummary, VarianceAlert, CurrencyFormatLocale } from '../types/fpa';
+import { readFpaScopedCurrencyFormat } from './fpaScopedStorage';
 
 // ==================== CURRENCY FORMATTING ====================
 
@@ -10,9 +11,9 @@ export const LS_FPA_CURRENCY_KEY = 'fpa_currency';
 export const LS_APP_CURRENCY_FALLBACK_KEY = 'app_currency';
 
 export function getCurrencyFormatLocale(): CurrencyFormatLocale {
-  if (typeof localStorage === 'undefined') return 'GLOBAL';
-  const v = String(localStorage.getItem(LS_CURRENCY_FORMAT_KEY) || 'GLOBAL').toUpperCase();
-  return v === 'IN' ? 'IN' : 'GLOBAL';
+  const scoped = readFpaScopedCurrencyFormat();
+  if (scoped) return String(scoped).toUpperCase() === 'IN' ? 'IN' : 'GLOBAL';
+  return 'GLOBAL';
 }
 
 const CURRENCY_SYMBOLS: Record<string, string> = {

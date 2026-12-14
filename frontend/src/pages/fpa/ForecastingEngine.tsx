@@ -25,7 +25,8 @@ import {
   apSchedule,
   scenarioMultipliers
 } from '../../data/forecastMockData';
-import { loadFPAActual, loadFPABudget, loadFPAForecast, loadFPADepartments, checkDataAvailability, generateForecastFromReal, hasFpaLineData, syncFpaMasterFromApi } from '../../utils/fpaDataLoader';
+import { loadFPAActual, loadFPABudget, loadFPAForecast, loadFPADepartments, loadFpaCurrencyPreference, checkDataAvailability, generateForecastFromReal, hasFpaLineData, syncFpaMasterFromApi } from '../../utils/fpaDataLoader';
+import { readFpaScopedRecord } from '../../utils/fpaScopedStorage';
 import {
   DEMO_FORECAST_NOTICE,
   classifyForecastSource,
@@ -54,11 +55,10 @@ import {
 import { callAI } from '../../services/aiProvider';
 import * as XLSX from 'xlsx';
 import { postCfoAgentRun } from '../../services/cfoAgents';
-import { getActiveCompanyId } from '../../context/CompanyContext';
+import { useFpaScopedDataEpoch } from '../../hooks/useFpaScopedDataEpoch';
 
 const ForecastingEngine: React.FC = () => {
   const navigate = useNavigate();
-  const tenantId = getActiveCompanyId() || '';
   
   // Check data availability
   const dataCheck = checkDataAvailability(['fpa_actual', 'fpa_budget']);
@@ -69,27 +69,49 @@ const ForecastingEngine: React.FC = () => {
   const [realForecastData, setRealForecastData] = useState<any>(null);
   const [syncedFromApi, setSyncedFromApi] = useState(false);
   const [scenarioFileName, setScenarioFileName] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'revenue' | 'expense' | 'cashflow'>('revenue');
+  const [scenario, setScenario] = useState<Scenario>('base');
+  const [forecastPeriod, setForecastPeriod] = useState('FY2026');
+  const [method, setMethod] = useState('AI-Assisted');
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiInsights, setAiInsights] = useState<string | null>(null);
+  const lastForecastCfoKey = useRef<string | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-
-    const loadForecastData = (fromApi: boolean) => {
-      const actual  = loadFPAActual();
+  const { scope } = useFpaScopedDataEpoch({
+    clear: () => {
+      setActualData(null);
+      setBudgetData(null);
+      setForecastMonthlyData(null);
+      setDepartmentData(null);
+      setRealForecastData(null);
+      setSyncedFromApi(false);
+      setScenarioFileName(null);
+      setAiInsights(null);
+    },
+    reload: async (key, stillCurrent) => {
+      const companyId = key.split('|')[1] || '';
+      let fromApi = false;
+      if (!hasFpaLineData() && companyId) {
+        const sync = await syncFpaMasterFromApi(companyId);
+        fromApi = Boolean(sync?.ok);
+      }
+      if (!stillCurrent(key)) return;
+      const actual = loadFPAActual();
       const storedBudget = loadFPABudget();
-      const budget  = storedBudget || actual;
+      const budget = storedBudget || actual;
       const monthly = loadFPAForecast();
+      if (!stillCurrent(key)) return;
       setActualData(actual);
       setBudgetData(storedBudget);
       setForecastMonthlyData(monthly);
       setDepartmentData(loadFPADepartments());
       setSyncedFromApi(fromApi);
       try {
-        const scenarioPayload = JSON.parse(localStorage.getItem('finreportai_fpa_data') || 'null');
+        const scenarioPayload = readFpaScopedRecord('finreportai_fpa_data');
         setScenarioFileName(scenarioPayload?.fileName || null);
       } catch {
         setScenarioFileName(null);
       }
-
       if (actual || budget) {
         const generated = generateForecastFromReal(actual || budget, budget || actual, monthly);
         if (generated.revenue?.length > 0 || generated.expenses?.length > 0) {
@@ -100,31 +122,9 @@ const ForecastingEngine: React.FC = () => {
       } else {
         setRealForecastData(null);
       }
-
-      // Currency stays unset until a source currency is present.
-    };
-
-    (async () => {
-      let fromApi = false;
-      if (!hasFpaLineData()) {
-        const sync = await syncFpaMasterFromApi(tenantId);
-        fromApi = Boolean(sync?.ok);
-      }
-      if (!cancelled) loadForecastData(fromApi);
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [tenantId]);
-  
-  const [activeTab, setActiveTab] = useState<'revenue' | 'expense' | 'cashflow'>('revenue');
-  const [scenario, setScenario] = useState<Scenario>('base');
-  const [forecastPeriod, setForecastPeriod] = useState('FY2026');
-  const [method, setMethod] = useState('AI-Assisted');
-  const [aiGenerating, setAiGenerating] = useState(false);
-  const [aiInsights, setAiInsights] = useState<string | null>(null);
-  const lastForecastCfoKey = useRef<string | null>(null);
+    },
+  });
+  const tenantId = scope?.companyId || '';
 
   // Apply scenario multipliers to data
   const multiplier = scenarioMultipliers[scenario];
@@ -173,7 +173,7 @@ const ForecastingEngine: React.FC = () => {
   }, [scenario, multiplier, baseExpenseData]);
 
   // Read currency from localStorage (set by Variance Analysis page or global switcher)
-  const activeCurrency = (localStorage.getItem('fpa_currency') || '').toUpperCase();
+  const activeCurrency = (loadFpaCurrencyPreference() || '').toUpperCase();
   const CURRENCY_SYMBOLS: Record<string, string> = { AED: 'AED ', INR: '₹', USD: '$', EUR: '€', GBP: '£' };
   const curSym = CURRENCY_SYMBOLS[activeCurrency] || activeCurrency + ' ';
 

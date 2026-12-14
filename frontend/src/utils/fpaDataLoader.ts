@@ -10,41 +10,57 @@ import {
 } from './budgetUtils';
 import { withMappedExpenseCategories, resolveOperatingExpenses } from './fpaExpenseMapping';
 import { formatFpaAmount, presentAmount, writeFpaSharedRecord } from './fpaReportingIntegrity';
+import {
+  getActiveFpaScope,
+  readFpaScopedCurrency,
+  readFpaScopedFirst,
+  readFpaScopedRecord,
+  writeFpaScopedCurrency,
+  type FpaScopeIdentity,
+} from './fpaScopedStorage';
+
+function fpaScopesMatch(a: FpaScopeIdentity | null | undefined, b: FpaScopeIdentity | null | undefined): boolean {
+  if (!a || !b) return false;
+  return a.userId === b.userId && a.workspaceId === b.workspaceId && a.companyId === b.companyId;
+}
+
+/** True when the module-level active scope still matches the sync that started the request. */
+function isInitiatingFpaScopeCurrent(initiating: FpaScopeIdentity): boolean {
+  return fpaScopesMatch(getActiveFpaScope(), initiating);
+}
+
+function cancelledMasterSyncResult(reason: string): {
+  ok: false;
+  cancelled: true;
+  rowCount: number;
+  usableRowCount: number;
+  message: string;
+} {
+  return {
+    ok: false,
+    cancelled: true,
+    rowCount: 0,
+    usableRowCount: 0,
+    message: reason,
+  };
+}
 
 const FPA_MONTH_KEYS = BUDGET_MONTH_KEYS;
 
-function getFirstStored(keys: string[]): any | null {
-  for (const k of keys) {
-    const raw = localStorage.getItem(k);
-    if (!raw) continue;
-    try {
-      return JSON.parse(raw);
-    } catch {
-      // ignore malformed entries and continue
-    }
-  }
-  return null;
-}
-
 export const loadFPAActual = () =>
-  getFirstStored(['fpa_actual', 'fpa_actual_tb', 'finreport_fpa_actuals']);
+  readFpaScopedFirst(['fpa_actual', 'fpa_actual_tb', 'finreport_fpa_actuals']);
 
 export const loadFPABudget = () =>
-  getFirstStored(['fpa_budget', 'fpa_budget_tb', 'finreport_fpa_budget']);
+  readFpaScopedFirst(['fpa_budget', 'fpa_budget_tb', 'finreport_fpa_budget']);
 
-export const loadFPAPriorYear = () => {
-  const stored = localStorage.getItem('fpa_prior_year');
-  return stored ? JSON.parse(stored) : null;
-};
+export const loadFPAPriorYear = () => readFpaScopedRecord('fpa_prior_year');
 
 export const loadFPAForecast = () =>
-  getFirstStored(['fpa_forecast', 'fpa_forecast_data']);
+  readFpaScopedFirst(['fpa_forecast', 'fpa_forecast_data']);
 
-export const loadFPADepartments = () =>
-  getFirstStored(['fpa_departments']);
+export const loadFPADepartments = () => readFpaScopedRecord('fpa_departments');
 
-export const loadFPAScenarios = () =>
-  getFirstStored(['fpa_scenarios']);
+export const loadFPAScenarios = () => readFpaScopedRecord('fpa_scenarios');
 
 // Calculate variance from actual and budget data
 export const calculateVariance = (actual: any, budget: any) => {
@@ -1205,9 +1221,9 @@ const DATA_KEY_ALIASES: Record<string, string[]> = {
 function hasDataForKey(key: string): boolean {
   const aliases = DATA_KEY_ALIASES[key];
   if (aliases) {
-    return aliases.some(k => !!localStorage.getItem(k));
+    return aliases.some((k) => readFpaScopedRecord(k) != null);
   }
-  return !!localStorage.getItem(key);
+  return readFpaScopedRecord(key) != null;
 }
 
 export const checkDataAvailability = (required: string[]) => {
@@ -1450,13 +1466,34 @@ export function persistFpaMasterPayloads(
   writeFpaSharedRecord('fpa_budget', budgetPayload || {}, meta);
   writeFpaSharedRecord('fpa_budget_tb', budgetPayload || {}, meta);
   writeFpaSharedRecord('finreportai_fpa_data', scenarioPayload || {}, meta);
-  if (currency && (options?.overwrite || !localStorage.getItem('fpa_currency'))) {
-    localStorage.setItem('fpa_currency', currency);
+  if (currency) {
+    writeFpaScopedCurrency(currency, options?.overwrite ? 'explicit' : 'fill-if-empty');
+  }
+  if (typeof window !== 'undefined') {
+    const scope = getActiveFpaScope();
+    const usableRowCount = Array.isArray(actualPayload?.lineItems)
+      ? actualPayload.lineItems.length
+      : 0;
+    window.dispatchEvent(
+      new CustomEvent(FPA_MASTER_UPDATED_EVENT, {
+        detail: {
+          companyId: scope?.companyId ?? null,
+          workspaceId: scope?.workspaceId ?? null,
+          userId: scope?.userId ?? null,
+          usableRowCount,
+          source: 'persistFpaMasterPayloads',
+        },
+      }),
+    );
   }
   if (currency === 'INR') {
     writeFpaSharedRecord('fpa_india_actual', actualPayload || {}, meta);
     writeFpaSharedRecord('fpa_india_budget', budgetPayload || {}, meta);
   }
+}
+
+export function loadFpaCurrencyPreference(): string | null {
+  return readFpaScopedCurrency();
 }
 
 /** Pull master PL rows from API → localStorage (shared by hub + all FP&A modules). */
@@ -1465,6 +1502,7 @@ export async function syncFpaMasterFromApi(companyId: string, options?: { overwr
   rowCount: number;
   usableRowCount: number;
   message: string;
+  cancelled?: boolean;
 }> {
   const base = backendOrigin();
   if (!base) {
@@ -1473,6 +1511,15 @@ export async function syncFpaMasterFromApi(companyId: string, options?: { overwr
   if (!companyId) {
     return { ok: false, rowCount: 0, usableRowCount: 0, message: 'company_id is required — select an AP company' };
   }
+  // Capture the complete initiating identity before any await.
+  const initiatingScope = getActiveFpaScope();
+  if (!initiatingScope) {
+    return { ok: false, rowCount: 0, usableRowCount: 0, message: 'FP&A scope unavailable — authenticate and select an authorised company' };
+  }
+  // companyId must be the validated FPA scope company (not a different AP id).
+  if (initiatingScope.companyId !== companyId) {
+    return { ok: false, rowCount: 0, usableRowCount: 0, message: 'Master sync company does not match the validated active FP&A scope' };
+  }
   try {
     const token = typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null;
     const { workspaceHeaders } = await import('../services/workspaceService');
@@ -1480,18 +1527,44 @@ export async function syncFpaMasterFromApi(companyId: string, options?: { overwr
       `${base}/api/fpa/master-data?section=PL&company_id=${encodeURIComponent(companyId)}`,
       { headers: workspaceHeaders(token), credentials: 'include' },
     );
+    // Revalidate after the network response — never write into a later active scope.
+    if (!isInitiatingFpaScopeCurrent(initiatingScope)) {
+      return cancelledMasterSyncResult(
+        'Master sync cancelled — user, workspace or company changed while the request was in flight',
+      );
+    }
     if (!res.ok) {
       return { ok: false, rowCount: 0, usableRowCount: 0, message: `Master data fetch failed (${res.status})` };
     }
     const pl = await res.json();
+    if (!isInitiatingFpaScopeCurrent(initiatingScope)) {
+      return cancelledMasterSyncResult(
+        'Master sync cancelled — user, workspace or company changed while the response was being read',
+      );
+    }
     if (!pl.rows?.length) {
       return { ok: false, rowCount: 0, usableRowCount: 0, message: 'No PL rows found — upload master data first' };
     }
     const usable = filterUsablePlRows(pl.rows);
     const built = buildFpaStorageFromPlRows(pl.rows);
+    // Final guard immediately before any scoped storage write.
+    if (!isInitiatingFpaScopeCurrent(initiatingScope)) {
+      return cancelledMasterSyncResult(
+        'Master sync cancelled — active FP&A scope no longer matches the initiating identity; response discarded',
+      );
+    }
     persistFpaMasterPayloads(built, { overwrite: options?.overwrite === true });
     if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent(FPA_MASTER_UPDATED_EVENT, { detail: { companyId, usableRowCount: usable.length } }));
+      window.dispatchEvent(
+        new CustomEvent(FPA_MASTER_UPDATED_EVENT, {
+          detail: {
+            companyId: initiatingScope.companyId,
+            workspaceId: initiatingScope.workspaceId,
+            userId: initiatingScope.userId,
+            usableRowCount: usable.length,
+          },
+        }),
+      );
     }
     if (!usable.length) {
       return {
