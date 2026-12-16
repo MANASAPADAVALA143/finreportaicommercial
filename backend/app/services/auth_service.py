@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import logging
+import os
 import uuid
 
 import bcrypt
@@ -10,7 +12,10 @@ from jose import JWTError, jwt
 
 from app.core.config import settings
 from app.core.database import SessionLocal
+from app.core.startup_guard import demo_seed_decision
 from app.models.users import Company, User, UserRole
+
+logger = logging.getLogger(__name__)
 
 ACCESS_HOURS = 8
 REFRESH_DAYS = 7
@@ -122,6 +127,13 @@ def consume_password_reset_token(token: str) -> str:
 
 
 def ensure_seed_data() -> None:
+    allowed, reason = demo_seed_decision()
+    if not allowed:
+        msg = f"DEMO SEED SKIPPED: {reason}"
+        logger.warning(msg)
+        print(msg)
+        return
+
     db = SessionLocal()
     try:
         company = db.query(Company).filter(Company.name == "Gnanova Demo").first()
@@ -148,6 +160,6 @@ def ensure_seed_data() -> None:
             from app.services.workspace_service import seed_abc_trading_workspace
             seed_abc_trading_workspace(db, user)
         except Exception:
-            pass
+            logger.exception("ABC Trading demo seed failed after development opt-in")
     finally:
         db.close()

@@ -26,6 +26,10 @@ MASTER_STATEMENTS = frozenset(
 
 
 def seed_if_empty(db: Session) -> int:
+    from app.core.startup_guard import reference_seed_decision, skip_unless_allowed
+
+    if not skip_unless_allowed(reference_seed_decision(), "REFERENCE SEED SKIPPED"):
+        return 0
     existing = db.query(IFRSLineItemMaster).count()
     if existing > 0:
         return 0
@@ -64,6 +68,10 @@ def seed_if_empty(db: Session) -> int:
 
 def upsert_missing_master_lines(db: Session) -> int:
     """Add master lines introduced after initial seed (safe for existing DBs)."""
+    from app.core.startup_guard import reference_seed_decision, skip_unless_allowed
+
+    if not skip_unless_allowed(reference_seed_decision(), "REFERENCE SEED SKIPPED"):
+        return 0
     added = 0
     missing = [
         {

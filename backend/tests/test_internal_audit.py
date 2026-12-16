@@ -7,6 +7,8 @@ from datetime import date, timedelta
 from types import SimpleNamespace
 
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+os.environ["ENVIRONMENT"] = "development"
+os.environ["ALLOW_REFERENCE_SEED"] = "true"
 
 import pytest
 from fastapi import FastAPI

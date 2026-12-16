@@ -181,8 +181,12 @@ def register(body: RegisterBody, request: Request, response: Response, db: Sessi
             _ws_db.commit()
         finally:
             _ws_db.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.exception("Workspace membership bootstrap failed after register: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Account created but workspace membership could not be initialised",
+        ) from exc
 
     # Mirror into Supabase Auth so the browser client can get an RLS session
     _sync_supabase_auth_user(body.email.lower().strip(), body.password, body.name.strip())

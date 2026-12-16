@@ -6,8 +6,12 @@ Run: cd backend && python scripts/verify_onboarding_template_prefill.py
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
+
+os.environ.setdefault("ENVIRONMENT", "development")
+os.environ.setdefault("ALLOW_REFERENCE_SEED", "true")
 
 BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND))

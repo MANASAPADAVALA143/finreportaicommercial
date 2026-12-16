@@ -1,0 +1,10 @@
+﻿AP Slice 1 — Final Persisted Journal Concurrency Evidence
+Generated: 2026-12-14T18:30:00+05:30
+PATCH_SHA256=823F507FC67CFB7BFFC710AA263E5CCA146BE64891B3A1C84104C12ECAD6A740
+ZIP_NAME=AP-SLICE1-PERSISTED-JE-EVIDENCE.zip
+PostgreSQL=16.16 (Docker postgres:16-alpine)
+Concurrency (3 tests): ======================= 3 passed, 19 warnings in 2.43s =======================
+Full suite: ======================= 43 passed, 36 warnings in 3.98s =======================
+New test: test_postgres_persisted_settlement_je_exactly_one (real create_journal_entry + _find_settlement_je)
+Changed files: backend/tests/test_ap_slice1_pg_concurrency.py (harness only)
+Governance: no commit/push/deploy/migration

@@ -8,6 +8,7 @@ from datetime import datetime
 from sqlalchemy import Boolean, Column, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
 
 from app.core.database import Base
+from app.models.users import _uuid_col
 
 
 def _uuid() -> str:
@@ -81,7 +82,7 @@ class WorkspaceUserRole(Base):
 
     id = Column(String(36), primary_key=True, default=_uuid)
     workspace_id = Column(String(36), ForeignKey("workspaces.id"), nullable=False, index=True)
-    user_id = Column(String(36), ForeignKey("rbac_users.id"), nullable=False, index=True)
+    user_id = _uuid_col(ForeignKey("rbac_users.id"), nullable=False, index=True)
     module = Column(String(64), nullable=False)  # ap | ar | journals | cfo | viewer
     role = Column(String(64), nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

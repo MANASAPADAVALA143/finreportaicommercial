@@ -16,6 +16,8 @@ _DB = BACKEND / "verify_industry_seed_tmp.db"
 if _DB.exists():
     _DB.unlink()
 os.environ["DATABASE_URL"] = f"sqlite:///{_DB.as_posix()}"
+os.environ["ENVIRONMENT"] = "development"
+os.environ["ALLOW_REFERENCE_SEED"] = "true"
 
 
 def main() -> int:

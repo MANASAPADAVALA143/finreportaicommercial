@@ -51,6 +51,10 @@ def _entries_from_mappings(mappings: dict[str, str]) -> list[dict[str, Any]]:
 
 def seed_industry_templates(db: Session) -> int:
     """Upsert canonical industry templates. Returns count seeded/updated."""
+    from app.core.startup_guard import reference_seed_decision, skip_unless_allowed
+
+    if not skip_unless_allowed(reference_seed_decision(), "REFERENCE SEED SKIPPED"):
+        return 0
     definitions = _load_definitions()
     seeded = 0
     for defn in definitions:

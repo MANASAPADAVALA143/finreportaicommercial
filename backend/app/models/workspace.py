@@ -19,6 +19,7 @@ from sqlalchemy import (
 )
 
 from app.core.database import Base
+from app.models.users import _uuid_col
 
 
 def _uuid() -> str:
@@ -61,7 +62,7 @@ class WorkspaceMember(Base):
 
     id = Column(String(36), primary_key=True, default=_uuid)
     workspace_id = Column(String(36), ForeignKey("workspaces.id"), nullable=False, index=True)
-    user_id = Column(String(36), ForeignKey("rbac_users.id"), nullable=False, index=True)
+    user_id = _uuid_col(ForeignKey("rbac_users.id"), nullable=False, index=True)
     role = Column(SAEnum(WorkspaceRole), nullable=False, default=WorkspaceRole.accountant)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 

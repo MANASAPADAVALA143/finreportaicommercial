@@ -1,0 +1,416 @@
+﻿diff --git a/backend/tests/test_ap_slice1_settlement.py b/backend/tests/test_ap_slice1_settlement.py
+index f07a033..e6b4e9e 100644
+--- a/backend/tests/test_ap_slice1_settlement.py
++++ b/backend/tests/test_ap_slice1_settlement.py
+@@ -365,6 +365,79 @@ def test_settle_posts_dr_3001_cr_bank_leaf_1002(monkeypatch):
+     db.commit.assert_called()
+ 
+ 
++def test_settle_selected_bank_1003_is_credited_not_default_1002(monkeypatch):
++    """Mark Paid / settle with explicit FAB leaf must credit 1003, not silently 1002."""
++    inv = {
++        "id": "inv-fab",
++        "invoice_number": "INV-FAB",
++        "company_id": "co-a",
++        "total_amount": 500.0,
++        "status": "Approved",
++    }
++    pi = _pi("500", "INV-FAB")
++    created = {}
++
++    def fake_create(**kwargs):
++        created["kwargs"] = kwargs
++        return _JE(id="je-fab", entry_number="JE-FAB", reference=kwargs.get("reference"))
++
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++    monkeypatch.setattr(settle, "create_journal_entry", fake_create)
++
++    result = settle.settle_ap_invoice(
++        MagicMock(),
++        tenant_id="ws-a",
++        company_id="co-a",
++        invoice_id="inv-fab",
++        amount=500.0,
++        bank_account_code="1003",
++        idempotency_key="fab-key",
++    )
++    assert result["ok"] is True
++    assert result["bank_account_code"] == "1003"
++    lines = created["kwargs"]["lines"]
++    assert lines[0]["account_code"] == "3001"
++    assert lines[0]["debit"] == 500.0
++    assert lines[1]["account_code"] == "1003"
++    assert lines[1]["account_name"] == "Cash at Bank - FAB"
++    assert lines[1]["credit"] == 500.0
++    assert lines[1]["account_code"] != "1002"
++
++
++def test_settle_selected_bank_1004_is_credited(monkeypatch):
++    inv = {
++        "id": "inv-adcb",
++        "invoice_number": "INV-ADCB",
++        "company_id": "co-a",
++        "total_amount": 200.0,
++        "status": "Approved",
++    }
++    pi = _pi("200", "INV-ADCB")
++    created = {}
++
++    def fake_create(**kwargs):
++        created["kwargs"] = kwargs
++        return _JE(id="je-adcb", entry_number="JE-ADCB", reference=kwargs.get("reference"))
++
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++    monkeypatch.setattr(settle, "create_journal_entry", fake_create)
++
++    result = settle.settle_ap_invoice(
++        MagicMock(),
++        tenant_id="ws-a",
++        company_id="co-a",
++        invoice_id="inv-adcb",
++        bank_account_code="1004",
++    )
++    assert result["bank_account_code"] == "1004"
++    assert created["kwargs"]["lines"][1]["account_code"] == "1004"
++    assert "ADCB" in created["kwargs"]["lines"][1]["account_name"]
++
++
+ def test_default_amount_uses_outstanding_not_invoice_total(monkeypatch):
+     """After partial settlement, amount=None must settle remaining outstanding only."""
+     inv = {
+diff --git a/frontend/src/components/ap-invoice/InvoiceDetailModal.tsx b/frontend/src/components/ap-invoice/InvoiceDetailModal.tsx
+index e9dd57c..9a4c1c4 100644
+--- a/frontend/src/components/ap-invoice/InvoiceDetailModal.tsx
++++ b/frontend/src/components/ap-invoice/InvoiceDetailModal.tsx
+@@ -1235,11 +1235,20 @@ export function InvoiceDetailModal({
+       }
+ 
+       // Slice 1: settlement JE first — never mark Paid if GL settle fails.
+-      const { settleApInvoice } = await import('../../lib/ap-invoice/paymentService');
++      const {
++        settleApInvoice,
++        mapPaymentBankSelectionToGlCode,
++        apSettlementBankLabel,
++      } = await import('../../lib/ap-invoice/paymentService');
+       const companyIdForLog = invoice.company_id ?? company.id;
+       if (!companyIdForLog) {
+         throw new Error('Missing company_id on invoice; cannot settle or append payment_log.');
+       }
++      // Map UI bank → approved GL leaf before settle (unknown selection fails closed).
++      const bankSelection = markPaidForm.payment_bank.trim();
++      const bankAccountCode = mapPaymentBankSelectionToGlCode(bankSelection || null);
++      const paymentBankLabel =
++        (bankAccountCode && apSettlementBankLabel(bankAccountCode)) || bankSelection || null;
+       // Settle current outstanding only — never resubmit original invoice total.
+       const settle = await settleApInvoice({
+         invoiceId: invoice.id,
+@@ -1247,6 +1256,8 @@ export function InvoiceDetailModal({
+         paymentReference: utrTrim || `mark-paid:${invoice.id}`,
+         paymentDate: payDate,
+         idempotencyKey: utrTrim || `mark-paid:${invoice.id}`,
++        bankAccountCode,
++        paymentBank: bankSelection || null,
+       });
+       if (!settle.ok) {
+         throw new Error(settle.message || 'Settlement journal was not posted');
+@@ -1262,7 +1273,7 @@ export function InvoiceDetailModal({
+           utr_number: utrTrim || null,
+           payment_method: markPaidForm.payment_method || null,
+           payment_date: payDate,
+-          payment_bank: markPaidForm.payment_bank.trim() || null,
++          payment_bank: paymentBankLabel,
+           payment_note: markPaidForm.payment_note.trim() || null,
+           payment_reference: utrTrim || settle.je_reference || null,
+           payment_proof_url: proofUrl,
+@@ -1281,7 +1292,7 @@ export function InvoiceDetailModal({
+         payment_method: markPaidForm.payment_method || null,
+         utr_number: utrTrim || null,
+         payment_date: payDate,
+-        payment_bank: markPaidForm.payment_bank.trim() || null,
++        payment_bank: paymentBankLabel,
+         payment_note: markPaidForm.payment_note.trim() || settle.je_reference || null,
+         paid_by: email,
+       });
+@@ -4059,13 +4070,31 @@ export function InvoiceDetailModal({
+           </div>
+           <div className="space-y-2">
+             <Label>
+-              Paying bank <span className="text-muted-foreground font-normal">(optional)</span>
++              Paying bank{' '}
++              <span className="text-muted-foreground font-normal">
++                (optional — blank defaults to ENBD 1002)
++              </span>
+             </Label>
+-            <Input
+-              placeholder="e.g. HDFC Bank"
+-              value={markPaidForm.payment_bank}
+-              onChange={(e) => setMarkPaidForm((s) => ({ ...s, payment_bank: e.target.value }))}
+-            />
++            <Select
++              value={markPaidForm.payment_bank || '__default__'}
++              onValueChange={(v) =>
++                setMarkPaidForm((s) => ({
++                  ...s,
++                  payment_bank: v === '__default__' ? '' : v,
++                }))
++              }
++            >
++              <SelectTrigger>
++                <SelectValue placeholder="Default: Cash at Bank - ENBD (1002)" />
++              </SelectTrigger>
++              <SelectContent>
++                <SelectItem value="__default__">Default: Cash at Bank - ENBD (1002)</SelectItem>
++                <SelectItem value="1001">1001 — Cash in Hand - AED</SelectItem>
++                <SelectItem value="1002">1002 — Cash at Bank - ENBD</SelectItem>
++                <SelectItem value="1003">1003 — Cash at Bank - FAB</SelectItem>
++                <SelectItem value="1004">1004 — Cash at Bank - ADCB</SelectItem>
++              </SelectContent>
++            </Select>
+           </div>
+           <div className="space-y-2">
+             <Label>
+diff --git a/frontend/src/lib/ap-invoice/paymentBankGl.ts b/frontend/src/lib/ap-invoice/paymentBankGl.ts
+new file mode 100644
+index 0000000..b5bde77
+--- /dev/null
++++ b/frontend/src/lib/ap-invoice/paymentBankGl.ts
+@@ -0,0 +1,99 @@
++/** Approved AP settlement cash leaves — must match backend APPROVED_CASH_LEAF_CODES. */
++export const AP_SETTLEMENT_CASH_LEAVES = [
++  { code: '1001', name: 'Cash in Hand - AED' },
++  { code: '1002', name: 'Cash at Bank - ENBD' },
++  { code: '1003', name: 'Cash at Bank - FAB' },
++  { code: '1004', name: 'Cash at Bank - ADCB' },
++] as const;
++
++export const DEFAULT_AP_SETTLEMENT_BANK_CODE = '1002';
++
++const _LEAF_BY_CODE = Object.fromEntries(
++  AP_SETTLEMENT_CASH_LEAVES.map((l) => [l.code, l.name]),
++) as Record<string, string>;
++
++/** Explicit UI / label aliases → GL leaf. Unknown values are never remapped to 1002. */
++const _BANK_SELECTION_ALIASES: Record<string, string> = {
++  '1001': '1001',
++  '1002': '1002',
++  '1003': '1003',
++  '1004': '1004',
++  'cash in hand - aed': '1001',
++  'cash in hand': '1001',
++  cash: '1001',
++  'cash at bank - enbd': '1002',
++  enbd: '1002',
++  'emirates nbd': '1002',
++  'cash at bank - fab': '1003',
++  fab: '1003',
++  'first abu dhabi': '1003',
++  'cash at bank - adcb': '1004',
++  adcb: '1004',
++};
++
++/**
++ * Map Mark Paid bank selection to an approved GL cash-leaf code.
++ * - Blank / unset → null (backend may default to 1002).
++ * - Known code or alias → that leaf code.
++ * - Anything else → throws (never silent fallback to 1002).
++ */
++export function mapPaymentBankSelectionToGlCode(
++  selection: string | null | undefined,
++): string | null {
++  const raw = (selection ?? '').trim();
++  if (!raw) return null;
++  const code = _BANK_SELECTION_ALIASES[raw.toLowerCase()] ?? _BANK_SELECTION_ALIASES[raw];
++  if (!code || !_LEAF_BY_CODE[code]) {
++    throw new Error(
++      `Paying bank "${raw}" is not mapped to an approved cash account ` +
++        `(use 1001–1004: Cash in Hand, ENBD, FAB, or ADCB).`,
++    );
++  }
++  return code;
++}
++
++export function apSettlementBankLabel(code: string | null | undefined): string | null {
++  const c = (code ?? '').trim();
++  return c ? _LEAF_BY_CODE[c] ?? null : null;
++}
++
++/** Resolve optional bank fields for the settle-invoice JSON body. */
++export function resolveSettleBankAccountCode(params: {
++  bankAccountCode?: string | null;
++  paymentBank?: string | null;
++}): string | undefined {
++  if (params.bankAccountCode != null && String(params.bankAccountCode).trim() !== '') {
++    return mapPaymentBankSelectionToGlCode(params.bankAccountCode) ?? undefined;
++  }
++  if (params.paymentBank != null && String(params.paymentBank).trim() !== '') {
++    return mapPaymentBankSelectionToGlCode(params.paymentBank) ?? undefined;
++  }
++  return undefined;
++}
++
++export function buildSettleInvoicePayload(params: {
++  invoiceId: string;
++  companyId: string;
++  workspaceId: string;
++  amount?: number;
++  paymentReference?: string;
++  paymentDate?: string;
++  idempotencyKey?: string;
++  bankAccountCode?: string | null;
++  paymentBank?: string | null;
++}): Record<string, unknown> {
++  const bank_account_code = resolveSettleBankAccountCode({
++    bankAccountCode: params.bankAccountCode,
++    paymentBank: params.paymentBank,
++  });
++  return {
++    invoice_id: params.invoiceId,
++    company_id: params.companyId,
++    workspace_id: params.workspaceId,
++    amount: params.amount,
++    payment_reference: params.paymentReference || undefined,
++    payment_date: params.paymentDate || undefined,
++    idempotency_key: params.idempotencyKey || params.paymentReference || undefined,
++    ...(bank_account_code ? { bank_account_code } : {}),
++  };
++}
+diff --git a/frontend/src/lib/ap-invoice/paymentBankMapping.test.ts b/frontend/src/lib/ap-invoice/paymentBankMapping.test.ts
+new file mode 100644
+index 0000000..692afe3
+--- /dev/null
++++ b/frontend/src/lib/ap-invoice/paymentBankMapping.test.ts
+@@ -0,0 +1,63 @@
++import { describe, expect, it } from 'vitest';
++import {
++  DEFAULT_AP_SETTLEMENT_BANK_CODE,
++  buildSettleInvoicePayload,
++  mapPaymentBankSelectionToGlCode,
++} from './paymentBankGl';
++
++describe('mapPaymentBankSelectionToGlCode', () => {
++  it('returns null for blank so backend may default to 1002', () => {
++    expect(mapPaymentBankSelectionToGlCode(null)).toBeNull();
++    expect(mapPaymentBankSelectionToGlCode('')).toBeNull();
++    expect(mapPaymentBankSelectionToGlCode('   ')).toBeNull();
++    expect(DEFAULT_AP_SETTLEMENT_BANK_CODE).toBe('1002');
++  });
++
++  it('maps approved leaf codes and known aliases', () => {
++    expect(mapPaymentBankSelectionToGlCode('1003')).toBe('1003');
++    expect(mapPaymentBankSelectionToGlCode('FAB')).toBe('1003');
++    expect(mapPaymentBankSelectionToGlCode('Cash at Bank - ADCB')).toBe('1004');
++    expect(mapPaymentBankSelectionToGlCode('ENBD')).toBe('1002');
++    expect(mapPaymentBankSelectionToGlCode('1001')).toBe('1001');
++  });
++
++  it('rejects unknown selections without silent 1002 fallback', () => {
++    expect(() => mapPaymentBankSelectionToGlCode('HDFC Bank')).toThrow(/not mapped/i);
++    expect(() => mapPaymentBankSelectionToGlCode('9999')).toThrow(/not mapped/i);
++    expect(() => mapPaymentBankSelectionToGlCode('1000')).toThrow(/not mapped/i);
++  });
++});
++
++describe('buildSettleInvoicePayload bank_account_code', () => {
++  it('includes selected bank_account_code 1003 for Mark Paid settle body', () => {
++    const body = buildSettleInvoicePayload({
++      invoiceId: 'inv-1',
++      companyId: 'co-1',
++      workspaceId: 'ws-1',
++      paymentBank: '1003',
++      idempotencyKey: 'k1',
++    });
++    expect(body.bank_account_code).toBe('1003');
++    expect(body.invoice_id).toBe('inv-1');
++  });
++
++  it('omits bank_account_code when no bank selected (backend default 1002)', () => {
++    const body = buildSettleInvoicePayload({
++      invoiceId: 'inv-2',
++      companyId: 'co-1',
++      workspaceId: 'ws-1',
++    });
++    expect(body.bank_account_code).toBeUndefined();
++  });
++
++  it('throws before building payload when payment bank is unmapped', () => {
++    expect(() =>
++      buildSettleInvoicePayload({
++        invoiceId: 'inv-3',
++        companyId: 'co-1',
++        workspaceId: 'ws-1',
++        paymentBank: 'HDFC Bank',
++      }),
++    ).toThrow(/not mapped/i);
++  });
++});
+diff --git a/frontend/src/lib/ap-invoice/paymentService.ts b/frontend/src/lib/ap-invoice/paymentService.ts
+index ef2ab3d..8a7447a 100644
+--- a/frontend/src/lib/ap-invoice/paymentService.ts
++++ b/frontend/src/lib/ap-invoice/paymentService.ts
+@@ -22,6 +22,17 @@ export {
+ 
+ const API_BASE = (import.meta.env.VITE_API_URL && String(import.meta.env.VITE_API_URL).trim()) || '';
+ 
++export {
++  AP_SETTLEMENT_CASH_LEAVES,
++  DEFAULT_AP_SETTLEMENT_BANK_CODE,
++  apSettlementBankLabel,
++  buildSettleInvoicePayload,
++  mapPaymentBankSelectionToGlCode,
++  resolveSettleBankAccountCode,
++} from './paymentBankGl';
++
++import { buildSettleInvoicePayload } from './paymentBankGl';
++
+ /** Mark selected invoices as scheduled for a given payment date */
+ export async function schedulePayments(invoiceIds: string[], paymentDate: string) {
+   if (!invoiceIds.length) return;
+@@ -61,6 +72,10 @@ export async function settleApInvoice(params: {
+   paymentReference?: string;
+   paymentDate?: string;
+   idempotencyKey?: string;
++  /** Approved GL cash leaf (1001–1004). Omit/blank → backend defaults to 1002. */
++  bankAccountCode?: string | null;
++  /** UI selection (code or known label); mapped before send. Unknown → throw. */
++  paymentBank?: string | null;
+ }): Promise<SettleApResult> {
+   const token = getStoredAccessToken();
+   const workspace_id =
+@@ -68,21 +83,24 @@ export async function settleApInvoice(params: {
+     getStoredWorkspaceId() ||
+     localStorage.getItem('gnanova_workspace_id') ||
+     '';
++  const body = buildSettleInvoicePayload({
++    invoiceId: params.invoiceId,
++    companyId: params.companyId,
++    workspaceId: workspace_id,
++    amount: params.amount,
++    paymentReference: params.paymentReference,
++    paymentDate: params.paymentDate,
++    idempotencyKey: params.idempotencyKey,
++    bankAccountCode: params.bankAccountCode,
++    paymentBank: params.paymentBank,
++  });
+   const res = await fetch(`${API_BASE}/api/uae/ap/settle-invoice`, {
+     method: 'POST',
+     headers: {
+       ...workspaceHeaders(token, { 'Content-Type': 'application/json' }),
+     },
+     credentials: 'include',
+-    body: JSON.stringify({
+-      invoice_id: params.invoiceId,
+-      company_id: params.companyId,
+-      workspace_id,
+-      amount: params.amount,
+-      payment_reference: params.paymentReference || undefined,
+-      payment_date: params.paymentDate || undefined,
+-      idempotency_key: params.idempotencyKey || params.paymentReference || undefined,
+-    }),
++    body: JSON.stringify(body),
+   });
+   const data = await res.json().catch(() => ({}));
+   if (!res.ok) {

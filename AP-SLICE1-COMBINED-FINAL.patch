@@ -1,0 +1,4436 @@
+﻿diff --git a/backend/app/api/routes/ap_payment_run_routes.py b/backend/app/api/routes/ap_payment_run_routes.py
+index 7be1179..772cafa 100644
+--- a/backend/app/api/routes/ap_payment_run_routes.py
++++ b/backend/app/api/routes/ap_payment_run_routes.py
+@@ -305,7 +305,40 @@ def execute_payment_run(
+         logger.exception("Payment run execute failed")
+         raise HTTPException(status_code=500, detail=f"Execute failed: {exc}") from exc
+     payload = svc.run_to_dict(run, svc.invoices_for_run(db, run))
+-    payload["message"] = "Payment run executed — invoices marked paid and GL journal posted"
++    if run.status == "executed_sync_pending":
++        payload["message"] = (
++            "Settlement posted; Supabase payment status sync pending — retry sync required"
++        )
++    else:
++        payload["message"] = "Payment run executed — invoices marked paid and GL journal posted"
++    return payload
++
++
++@router.post("/{run_id}/retry-sync")
++def retry_payment_run_sync(
++    run_id: str,
++    request: Request,
++    workspace_id: Optional[str] = Query(None),
++    company_id: Optional[str] = Query(None),
++    x_company_id: Optional[str] = Header(None, alias="X-Company-Id"),
++    db: Session = Depends(get_db),
++) -> dict[str, Any]:
++    """Retry failed Supabase status updates only — never posts another settlement JE."""
++    ws = request_workspace(request, workspace_id)
++    cid = _company(request, company_id, x_company_id) or None
++    run = svc.get_run(db, run_id=run_id, workspace_id=ws, company_id=cid)
++    if not run:
++        raise HTTPException(status_code=404, detail="Payment run not found")
++    try:
++        run = svc.retry_supabase_sync(db, run)
++    except ValueError as exc:
++        raise HTTPException(status_code=400, detail=str(exc)) from exc
++    payload = svc.run_to_dict(run, svc.invoices_for_run(db, run))
++    payload["message"] = (
++        "Supabase sync completed"
++        if run.status == "executed"
++        else "Supabase sync still pending — see supabase_sync_failures"
++    )
+     return payload
+ 
+ 
+@@ -323,9 +356,17 @@ def download_bank_file(
+     run = svc.get_run(db, run_id=run_id, workspace_id=ws, company_id=cid)
+     if not run:
+         raise HTTPException(status_code=404, detail="Payment run not found")
+-    if run.status not in {"approved", "executed"}:
++    if run.status == "execute_aborted":
++        raise HTTPException(
++            status_code=400,
++            detail="Bank file blocked for execute_aborted runs — reconcile partial settlements first",
++        )
++    if run.status not in {"approved", "executed", "executed_sync_pending"}:
+         raise HTTPException(status_code=400, detail="Bank file available after approval")
+-    csv_text = svc.build_bank_file_csv(db, run)
++    try:
++        csv_text = svc.build_bank_file_csv(db, run)
++    except ValueError as exc:
++        raise HTTPException(status_code=400, detail=str(exc)) from exc
+     fname = f"{run.run_number}_bank_file.csv"
+     return Response(
+         content=csv_text,
+@@ -348,9 +389,17 @@ def download_remittance(
+     run = svc.get_run(db, run_id=run_id, workspace_id=ws, company_id=cid)
+     if not run:
+         raise HTTPException(status_code=404, detail="Payment run not found")
+-    if run.status != "executed":
++    if run.status == "execute_aborted":
++        raise HTTPException(
++            status_code=400,
++            detail="Remittance blocked for execute_aborted runs — reconcile partial settlements first",
++        )
++    if run.status not in {"executed", "executed_sync_pending"}:
+         raise HTTPException(status_code=400, detail="Remittance available after execution")
+-    csv_text = svc.build_remittance_csv(db, run)
++    try:
++        csv_text = svc.build_remittance_csv(db, run)
++    except ValueError as exc:
++        raise HTTPException(status_code=400, detail=str(exc)) from exc
+     fname = f"{run.run_number}_remittance.csv"
+     return Response(
+         content=csv_text,
+diff --git a/backend/app/api/routes/ap_payment_runs_alias.py b/backend/app/api/routes/ap_payment_runs_alias.py
+index b986183..c68e951 100644
+--- a/backend/app/api/routes/ap_payment_runs_alias.py
++++ b/backend/app/api/routes/ap_payment_runs_alias.py
+@@ -19,5 +19,6 @@ router.add_api_route("/{run_id}/approve", pr.approve_payment_run, methods=["POST
+ router.add_api_route("/{run_id}/reject", pr.reject_payment_run, methods=["POST"])
+ router.add_api_route("/{run_id}/cancel", pr.cancel_payment_run, methods=["POST"])
+ router.add_api_route("/{run_id}/execute", pr.execute_payment_run, methods=["POST"])
++router.add_api_route("/{run_id}/retry-sync", pr.retry_payment_run_sync, methods=["POST"])
+ router.add_api_route("/{run_id}/bank-file", pr.download_bank_file, methods=["GET"])
+ router.add_api_route("/{run_id}/remittance", pr.download_remittance, methods=["GET"])
+diff --git a/backend/app/api/routes/uae_accounting.py b/backend/app/api/routes/uae_accounting.py
+index 2aab220..19d0cb1 100644
+--- a/backend/app/api/routes/uae_accounting.py
++++ b/backend/app/api/routes/uae_accounting.py
+@@ -971,6 +971,81 @@ async def list_ap_goods_receipts(
+     )
+ 
+ 
++class ApSettleIn(BaseModel):
++    invoice_id: str = Field(..., description="Supabase AP invoice UUID")
++    company_id: str
++    workspace_id: str = ""
++    amount: float | None = Field(None, description="Settlement amount; default = outstanding")
++    payment_reference: str | None = None
++    payment_date: str | None = Field(None, description="ISO date YYYY-MM-DD")
++    idempotency_key: str | None = None
++    bank_account_code: str | None = None
++
++
++@router.post("/ap/settle-invoice", summary="Settle AP invoice (Dr 3001 / Cr bank) — Mark Paid gate")
++async def settle_ap_invoice_route(
++    body: ApSettleIn,
++    ctx: WorkspaceContext = Depends(validate_workspace),
++    db: Session = Depends(get_db),
++) -> dict[str, Any]:
++    """Fail-closed settlement JE. Caller may update Supabase Paid only after ok=true."""
++    from datetime import date as _date
++
++    from app.exceptions.period_control import PeriodControlError
++    from app.services.ap_settlement_service import ApSettlementError, settle_ap_invoice
++
++    tenant_id = ctx.workspace_id
++    body.workspace_id = _authorize_invoice_write(
++        db, ctx, [body.invoice_id], body.company_id, body.workspace_id
++    )
++    pay_date = None
++    if body.payment_date:
++        try:
++            pay_date = _date.fromisoformat(body.payment_date[:10])
++        except ValueError as exc:
++            raise HTTPException(status_code=422, detail="Invalid payment_date") from exc
++    try:
++        return settle_ap_invoice(
++            db,
++            tenant_id=body.workspace_id or tenant_id,
++            company_id=body.company_id,
++            invoice_id=body.invoice_id,
++            amount=body.amount,
++            payment_reference=body.payment_reference,
++            payment_date=pay_date,
++            idempotency_key=body.idempotency_key,
++            bank_account_code=body.bank_account_code,
++            actor=getattr(ctx, "user_email", None) or getattr(ctx, "email", None),
++        )
++    except PeriodControlError as exc:
++        raise HTTPException(
++            status_code=409,
++            detail={"code": exc.payload.get("error", "PERIOD"), "message": str(exc)},
++        ) from exc
++    except ApSettlementError as exc:
++        raise HTTPException(status_code=422, detail={"code": exc.code, "message": exc.message}) from exc
++
++
++@router.get("/ap/control-reconciliation", summary="AP control recon v0: GL 3001 vs open supporting AP")
++async def ap_control_reconciliation(
++    company_id: str = Query(...),
++    workspace_id: str = Query(""),
++    tolerance: float = Query(1.0),
++    ctx: WorkspaceContext = Depends(validate_workspace),
++    db: Session = Depends(get_db),
++) -> dict[str, Any]:
++    from app.services.ap_settlement_service import reconcile_ap_control
++
++    require_company_access(db, ctx, company_id, "read")
++    ws = resolve_workspace(db, ctx, workspace_id) or ctx.workspace_id
++    return reconcile_ap_control(
++        db,
++        tenant_id=ws,
++        company_id=company_id,
++        tolerance=tolerance,
++    )
++
++
+ @router.get("/ap/gulftax-status", summary="GulfTax AI health check")
+ async def gulftax_status() -> dict[str, Any]:
+     """
+diff --git a/backend/app/models/ap_payment_run.py b/backend/app/models/ap_payment_run.py
+index 78c7773..a4c59c1 100644
+--- a/backend/app/models/ap_payment_run.py
++++ b/backend/app/models/ap_payment_run.py
+@@ -29,7 +29,7 @@ class ApPaymentRun(Base):
+     approved_at = Column(DateTime, nullable=True)
+     executed_at = Column(DateTime, nullable=True)
+     status = Column(String(32), nullable=False, default="draft", index=True)
+-    # draft | pending_approval | approved | executed | rejected | cancelled
++    # draft | pending_approval | approved | executed | executed_sync_pending | execute_aborted | rejected | cancelled
+     rejection_reason = Column(Text, nullable=True)
+     payment_date = Column(Date, nullable=True)
+     notes = Column(Text, nullable=True)
+diff --git a/backend/app/services/ai_close/ap_agent.py b/backend/app/services/ai_close/ap_agent.py
+index 09b9bae..69d6b09 100644
+--- a/backend/app/services/ai_close/ap_agent.py
++++ b/backend/app/services/ai_close/ap_agent.py
+@@ -323,8 +323,8 @@ def _finish(ctx: CloseContext, data: dict[str, list[dict[str, Any]]], invoices:
+             "due_schedule": {k: round(v, 2) for k, v in due_schedule.items()},
+             "grni": grni, "grni_total": round(sum(r["amount"] for r in grni), 2), "goods_receipts_evaluated": grns_evaluated,
+             "limitations": [
+-                "Supplier invoices are read from AP InvoiceFlow; they reach the ledger (3001) only once approved and posted, "
+-                "so a payables control reconciliation is not performed.",
++                "Supplier invoices are read from AP InvoiceFlow; they reach the ledger (3001) only once approved and posted. "
++                "Use GET /api/uae/ap/control-reconciliation for GL 3001 vs open supporting AP (Slice 1 v0).",
+                 "Payment proposals are for review only; no payment has been made.",
+             ] + [f"Only the first {MAX_ROWS:,} {t.replace('_', ' ')} were read." for t in data.get("truncated", [])],
+         },
+diff --git a/backend/app/services/ap_payment_run_service.py b/backend/app/services/ap_payment_run_service.py
+index 1b1ad73..194e237 100644
+--- a/backend/app/services/ap_payment_run_service.py
++++ b/backend/app/services/ap_payment_run_service.py
+@@ -14,26 +14,37 @@ from sqlalchemy.orm import Session
+ from app.core.database import engine
+ from app.models.ap_payment_run import ApPaymentRun, ApPaymentRunItem
+ from app.models.client_data import ApInvoice, ApVendor
+-from app.services.uae_journal_service import create_journal_entry
+-
+ logger = logging.getLogger(__name__)
+ 
+-AP_PAYABLE_CODE = "2100"
+-AP_PAYABLE_NAME = "Accounts Payable"
+-CASH_BANK_CODE = "1000"
+-CASH_BANK_NAME = "Cash/Bank"
+-PAYMENT_JE_SOURCE = "ap_payment_run"
++# Slice 1: settle Trade Payables control (same account credited at invoice recognition).
++AP_PAYABLE_CODE = "3001"
++AP_PAYABLE_NAME = "Trade Payables"
++# 1000 is a CoA header — post to approved cash leaf (default ENBD).
++CASH_BANK_CODE = "1002"
++CASH_BANK_NAME = "Cash at Bank - ENBD"
++PAYMENT_JE_SOURCE = "AP_SETTLEMENT"
+ 
+ VALID_STATUSES = {
+     "draft",
+     "pending_approval",
+     "approved",
+     "executed",
++    "executed_sync_pending",
++    "execute_aborted",
+     "rejected",
+     "cancelled",
+ }
+ 
+ 
++class SupabaseSyncUpdateError(RuntimeError):
++    """Supabase payment-status update did not affect exactly one invoice row."""
++
++    def __init__(self, code: str, message: str):
++        super().__init__(message)
++        self.code = code
++        self.message = message
++
++
+ def ensure_payment_runs_table() -> None:
+     ApPaymentRun.__table__.create(bind=engine, checkfirst=True)
+     ApPaymentRunItem.__table__.create(bind=engine, checkfirst=True)
+@@ -165,6 +176,194 @@ def vendor_iban_map(
+     return out
+ 
+ 
++def _supabase_open_for_payment(row: dict[str, Any]) -> bool:
++    """Mirror InvoiceFlow open-for-payment; require Approved/Posted-like status."""
++    status = str(row.get("status") or "").strip().lower()
++    payment_status = str(row.get("payment_status") or "").strip().lower()
++    if status in {"paid", "rejected"}:
++        return False
++    if payment_status in {"paid", "cancelled", "canceled"}:
++        return False
++    if status in {"approved", "posted"}:
++        return True
++    if "approv" in status:
++        return True
++    # Explicit GL-posted flag from InvoiceFlow
++    if row.get("je_posted") is True:
++        return True
++    return False
++
++
++def _assert_company_in_workspace(company_id: str, workspace_id: str) -> None:
++    """Fail-closed: company must belong to the payment-run workspace."""
++    from app.services.ap_settlement_service import fetch_company_workspace_id
++
++    company_ws = fetch_company_workspace_id(company_id)
++    if not company_ws:
++        raise ValueError(
++            "WORKSPACE_UNVERIFIED: cannot verify company workspace ownership for eligibility"
++        )
++    if company_ws != workspace_id:
++        raise ValueError(
++            "WORKSPACE_MISMATCH: company does not belong to the requested workspace"
++        )
++
++
++def _invoice_in_workspace(row: dict[str, Any], workspace_id: str, company_id: str) -> bool:
++    """Row-level tenancy: require company_id; honour invoice.workspace_id when set."""
++    row_company = str(row.get("company_id") or "").strip()
++    if not row_company or row_company != company_id:
++        return False
++    row_ws = str(row.get("workspace_id") or "").strip()
++    if row_ws and row_ws != workspace_id:
++        return False
++    return True
++
++
++def _assert_single_updated_row(res: Any, *, invoice_id: str, scope: str) -> None:
++    rows = list(getattr(res, "data", None) or [])
++    if len(rows) == 0:
++        raise SupabaseSyncUpdateError(
++            "SYNC_ZERO_ROWS",
++            f"Supabase payment-status update matched zero invoices for {invoice_id} ({scope})",
++        )
++    if len(rows) > 1:
++        raise SupabaseSyncUpdateError(
++            "SYNC_MULTIPLE_ROWS",
++            f"Supabase payment-status update matched {len(rows)} invoices for {invoice_id} ({scope})",
++        )
++
++
++def _fetch_invoice_ownership(invoice_id: str) -> dict[str, Any] | None:
++    """Load company_id / workspace_id for a Supabase invoice (ownership check)."""
++    from app.core.supabase import get_supabase
++
++    sb = get_supabase()
++    try:
++        res = (
++            sb.table("invoices")
++            .select("id,company_id,workspace_id")
++            .eq("id", invoice_id)
++            .limit(1)
++            .execute()
++        )
++    except Exception as exc:
++        msg = str(exc).lower()
++        if "workspace_id" in msg and (
++            "column" in msg or "schema" in msg or "could not find" in msg
++        ):
++            res = (
++                sb.table("invoices")
++                .select("id,company_id")
++                .eq("id", invoice_id)
++                .limit(1)
++                .execute()
++            )
++        else:
++            raise
++    rows = list(getattr(res, "data", None) or [])
++    return rows[0] if rows else None
++
++
++def _assert_invoice_owned_for_sync(
++    inv: dict[str, Any] | None,
++    *,
++    invoice_id: str,
++    company_id: str,
++    workspace_id: str,
++) -> None:
++    """Fail-closed ownership before any company-only sync update."""
++    if not inv:
++        raise SupabaseSyncUpdateError(
++            "SYNC_INVOICE_NOT_FOUND",
++            f"Cannot verify ownership for invoice {invoice_id} before sync update",
++        )
++    inv_company = str(inv.get("company_id") or "").strip()
++    if not inv_company or inv_company != company_id:
++        raise SupabaseSyncUpdateError(
++            "SYNC_COMPANY_MISMATCH",
++            f"Invoice {invoice_id} company_id does not match payment-run company",
++        )
++    inv_ws = str(inv.get("workspace_id") or "").strip()
++    if inv_ws and inv_ws != workspace_id:
++        raise SupabaseSyncUpdateError(
++            "SYNC_WORKSPACE_MISMATCH",
++            f"Invoice {invoice_id} workspace_id={inv_ws} does not match "
++            f"requested workspace {workspace_id}; refusing company-only sync",
++        )
++
++
++def _mark_invoice_payment_status(
++    *,
++    invoice_id: str,
++    company_id: str,
++    workspace_id: str,
++    payload: dict[str, Any],
++) -> dict[str, Any]:
++    """Update Supabase payment status; require exactly one matching row.
++
++    Uses ``select('id')`` so PostgREST returns the updated representation.
++
++    - company + workspace filter is preferred.
++    - Zero rows with that filter → sync failure (no company-only fallback).
++    - Multiple rows → integrity failure.
++    - Company-only fallback is allowed only when ``invoices.workspace_id`` is a
++      missing schema column, and only after confirming invoice ownership.
++    """
++    from app.core.supabase import get_supabase
++
++    sb = get_supabase()
++
++    def _update_with_filters(**filters: str):
++        q = sb.table("invoices").update(payload)
++        for col, val in filters.items():
++            q = q.eq(col, val)
++        return q.select("id").execute()
++
++    def _company_only_after_ownership() -> dict[str, Any]:
++        inv = _fetch_invoice_ownership(invoice_id)
++        _assert_invoice_owned_for_sync(
++            inv,
++            invoice_id=invoice_id,
++            company_id=company_id,
++            workspace_id=workspace_id,
++        )
++        res = _update_with_filters(id=invoice_id, company_id=company_id)
++        _assert_single_updated_row(res, invoice_id=invoice_id, scope="company-only")
++        return {"ok": True, "invoice_id": invoice_id, "rows": 1, "scope": "company-only"}
++
++    try:
++        res = _update_with_filters(
++            id=invoice_id, company_id=company_id, workspace_id=workspace_id
++        )
++    except Exception as ws_exc:
++        msg = str(ws_exc).lower()
++        if (
++            "workspace_id" in msg
++            and ("column" in msg or "schema" in msg or "could not find" in msg)
++        ):
++            # Schema lacks invoices.workspace_id — ownership-checked company-only only.
++            return _company_only_after_ownership()
++        raise
++
++    rows = list(getattr(res, "data", None) or [])
++    if len(rows) == 1:
++        return {"ok": True, "invoice_id": invoice_id, "rows": 1, "scope": "company+workspace"}
++    if len(rows) > 1:
++        raise SupabaseSyncUpdateError(
++            "SYNC_MULTIPLE_ROWS",
++            f"Supabase payment-status update matched {len(rows)} invoices for {invoice_id} "
++            "(company+workspace)",
++        )
++    # Zero rows with workspace filter: fail closed. Do NOT retry company-only —
++    # that could update a cross-workspace invoice that shares the company_id.
++    raise SupabaseSyncUpdateError(
++        "SYNC_ZERO_ROWS",
++        f"Supabase payment-status update matched zero invoices for {invoice_id} "
++        "(company+workspace); refusing company-only fallback",
++    )
++
++
+ def list_eligible_invoices(
+     db: Session,
+     *,
+@@ -178,60 +377,120 @@ def list_eligible_invoices(
+     category: str | None = None,
+     property_id: str | None = None,
+ ) -> list[dict[str, Any]]:
+-    q = db.query(ApInvoice).filter(
+-        ApInvoice.tenant_id == workspace_id,
+-        ApInvoice.company_id == company_id,
++    """Slice 1: authoritative eligibility from Supabase `invoices` (not RDS-only).
++
++    Tenancy: company must belong to ``workspace_id`` via ``companies.workspace_id``.
++    Invoices are then filtered by ``company_id``; optional ``invoices.workspace_id``
++    must match when present. Rows missing ``company_id`` are excluded.
++    """
++    _ = db
++    from app.core.supabase import get_supabase
++
++    workspace_id = (workspace_id or "").strip()
++    company_id = (company_id or "").strip()
++    if not workspace_id or not company_id:
++        raise ValueError("workspace_id and company_id are required for eligibility")
++    _assert_company_in_workspace(company_id, workspace_id)
++
++    sb = get_supabase()
++    select_cols = (
++        "id,invoice_number,vendor_name,total_amount,vat_amount,net_amount,"
++        "invoice_date,due_date,payment_status,status,company_id,currency,"
++        "category,property_id,property_name,je_posted,workspace_id"
+     )
+-    if due_from:
+-        q = q.filter(ApInvoice.due_date >= due_from)
+-    if due_to:
+-        q = q.filter(ApInvoice.due_date <= due_to)
+-    if vendor_search:
+-        q = q.filter(ApInvoice.vendor_name.ilike(f"%{vendor_search.strip()}%"))
+-    if amount_min is not None:
+-        q = q.filter(ApInvoice.total_amount >= amount_min)
+-    if amount_max is not None:
+-        q = q.filter(ApInvoice.total_amount <= amount_max)
+-
+-    rows = q.order_by(ApInvoice.due_date.asc()).all()
++    try:
++        res = (
++            sb.table("invoices")
++            .select(select_cols)
++            .eq("company_id", company_id)
++            .execute()
++        )
++    except Exception:
++        # Older schemas without invoices.workspace_id
++        res = (
++            sb.table("invoices")
++            .select(select_cols.replace(",workspace_id", ""))
++            .eq("company_id", company_id)
++            .execute()
++        )
++    rows = list(res.data or [])
+     out: list[dict[str, Any]] = []
+     today = date.today()
+     cat_filter = (category or "").strip().lower()
+     prop_filter = (property_id or "").strip().lower()
+-    for inv in rows:
+-        if not _is_approved(inv) or not _is_unpaid(inv):
++    vendor_q = (vendor_search or "").strip().lower()
++
++    for row in rows:
++        if not _invoice_in_workspace(row, workspace_id, company_id):
++            continue
++        if not _supabase_open_for_payment(row):
++            continue
++        due = None
++        raw_due = row.get("due_date")
++        if raw_due:
++            try:
++                due = date.fromisoformat(str(raw_due)[:10])
++            except ValueError:
++                due = None
++        if due_from and due and due < due_from:
++            continue
++        if due_to and due and due > due_to:
++            continue
++        vendor_name = str(row.get("vendor_name") or "")
++        if vendor_q and vendor_q not in vendor_name.lower():
+             continue
+-        cat = _category(inv)
++        gross = _f(row.get("total_amount"))
++        if amount_min is not None and gross < amount_min:
++            continue
++        if amount_max is not None and gross > amount_max:
++            continue
++        cat = str(row.get("category") or "Uncategorized")
+         if cat_filter and cat_filter not in {"all", ""} and cat.lower() != cat_filter:
+             continue
+-        prop_id = _property_id(inv)
+-        prop_label = _property_label(inv) or ""
++        prop_id = str(row.get("property_id") or "").strip() or None
++        prop_label = str(row.get("property_name") or "")
+         if prop_filter and prop_filter not in {"all", ""}:
+             hay = f"{prop_id or ''} {prop_label}".lower()
+             if prop_filter not in hay:
+                 continue
+-        gross = _f(inv.total_amount)
+-        vat = _vat_amount(inv)
++        inv_date = None
++        raw_inv = row.get("invoice_date")
++        if raw_inv:
++            try:
++                inv_date = date.fromisoformat(str(raw_inv)[:10])
++            except ValueError:
++                inv_date = None
++        vat = _f(row.get("vat_amount"))
++        net = _f(row.get("net_amount"))
++        if net <= 0:
++            net = max(0.0, gross - vat)
++        # Exclude fully settled / paid; keep partial (payment_status=partial) eligible.
++        if str(row.get("payment_status") or "").strip().lower() == "paid":
++            continue
+         out.append(
+             {
+-                "id": inv.id,
+-                "invoice_number": inv.invoice_number,
+-                "vendor_name": inv.vendor_name,
+-                "due_date": inv.due_date.isoformat() if inv.due_date else None,
+-                "invoice_date": inv.invoice_date.isoformat() if inv.invoice_date else None,
++                "id": row.get("id"),
++                "invoice_number": row.get("invoice_number"),
++                "vendor_name": vendor_name,
++                "due_date": due.isoformat() if due else None,
++                "invoice_date": inv_date.isoformat() if inv_date else None,
+                 "amount": gross,
+-                "net_amount": _net_amount(inv),
++                "net_amount": net,
+                 "vat_amount": vat,
+-                "days_overdue": _days_overdue(inv.due_date, today),
+-                "discount_available": _discount_available(inv),
++                "days_overdue": _days_overdue(due, today),
++                "discount_available": None,
+                 "category": cat,
+                 "property_id": prop_id,
+                 "property_name": prop_label or None,
+-                "currency": inv.currency or "AED",
+-                "status": inv.status,
+-                "payment_status": _payment_status(inv),
++                "currency": row.get("currency") or "AED",
++                "status": row.get("status"),
++                "payment_status": row.get("payment_status") or "unpaid",
++                "source": "supabase",
++                "workspace_id": workspace_id,
++                "company_id": company_id,
+             }
+         )
++    out.sort(key=lambda r: r.get("due_date") or "9999-99-99")
+     return out
+ 
+ 
+@@ -261,37 +520,29 @@ def create_payment_run(
+     bank_account: str | None = None,
+     notes: str | None = None,
+ ) -> ApPaymentRun:
++    """Create draft run from Supabase invoice ids (authoritative InvoiceFlow store)."""
+     ensure_payment_runs_table()
+     ids = [str(i).strip() for i in invoice_ids if str(i).strip()]
+     if not ids:
+         raise ValueError("invoice_ids required")
+ 
+-    invoices = (
+-        db.query(ApInvoice)
+-        .filter(
+-            ApInvoice.tenant_id == workspace_id,
+-            ApInvoice.company_id == company_id,
+-            ApInvoice.id.in_(ids),
+-        )
+-        .all()
+-    )
+-    by_id = {i.id: i for i in invoices}
+-    missing = [i for i in ids if i not in by_id]
+-    if missing:
+-        raise ValueError(f"Invoices not found: {', '.join(missing[:5])}")
+-
+-    selected: list[ApInvoice] = []
++    eligible = {
++        str(r["id"]): r
++        for r in list_eligible_invoices(db, workspace_id=workspace_id, company_id=company_id)
++        if r.get("id")
++    }
++    selected: list[dict[str, Any]] = []
+     for iid in ids:
+-        inv = by_id[iid]
+-        if not _is_approved(inv) or not _is_unpaid(inv):
++        row = eligible.get(iid)
++        if not row:
+             raise ValueError(
+-                f"Invoice {inv.invoice_number} is not eligible (must be approved and unpaid)"
++                f"Invoice {iid} is not eligible (must be approved/posted and unpaid in Supabase)"
+             )
+-        selected.append(inv)
++        selected.append(row)
+ 
+-    total_gross = sum(_f(i.total_amount) for i in selected)
+-    total_vat = sum(_vat_amount(i) for i in selected)
+-    total_net = sum(_net_amount(i) for i in selected)
++    total_gross = sum(_f(i.get("amount")) for i in selected)
++    total_vat = sum(_f(i.get("vat_amount")) for i in selected)
++    total_net = sum(_f(i.get("net_amount")) for i in selected)
+ 
+     run = ApPaymentRun(
+         id=str(uuid.uuid4()),
+@@ -302,14 +553,26 @@ def create_payment_run(
+         created_at=datetime.utcnow(),
+         status="draft",
+         payment_date=payment_date or date.today(),
+-        bank_account=(bank_account or "").strip() or None,
++        bank_account=(bank_account or "").strip() or CASH_BANK_CODE,
+         notes=(notes or "").strip() or None,
+         total_invoices=len(selected),
+         total_net_aed=round(total_net, 2),
+         total_vat_aed=round(total_vat, 2),
+         total_gross_aed=round(total_gross, 2),
+-        invoice_ids=[i.id for i in selected],
+-        extra={},
++        invoice_ids=[str(i["id"]) for i in selected],
++        extra={
++            "invoice_source": "supabase",
++            "line_details": {
++                str(i["id"]): {
++                    "invoice_number": i.get("invoice_number"),
++                    "net_amount": _f(i.get("net_amount")),
++                    "vat_amount": _f(i.get("vat_amount")),
++                    "gross_amount": _f(i.get("amount")),
++                    "vendor_name": i.get("vendor_name"),
++                }
++                for i in selected
++            },
++        },
+     )
+     db.add(run)
+     db.flush()
+@@ -318,10 +581,10 @@ def create_payment_run(
+             ApPaymentRunItem(
+                 id=str(uuid.uuid4()),
+                 payment_run_id=run.id,
+-                invoice_id=inv.id,
+-                vendor_name=inv.vendor_name,
+-                amount_aed=round(_f(inv.total_amount), 2),
+-                property_id=_property_id(inv),
++                invoice_id=str(inv["id"]),
++                vendor_name=inv.get("vendor_name"),
++                amount_aed=round(_f(inv.get("amount")), 2),
++                property_id=inv.get("property_id"),
+                 created_at=datetime.utcnow(),
+             )
+         )
+@@ -468,7 +731,7 @@ def approve_run(db: Session, run: ApPaymentRun, *, approved_by: str | None) -> A
+ 
+ 
+ def cancel_run(db: Session, run: ApPaymentRun, *, cancelled_by: str | None = None) -> ApPaymentRun:
+-    if run.status in {"executed", "cancelled"}:
++    if run.status in {"executed", "executed_sync_pending", "execute_aborted", "cancelled"}:
+         raise ValueError("Executed or already cancelled runs cannot be cancelled")
+     run.status = "cancelled"
+     ex = run.extra if isinstance(run.extra, dict) else {}
+@@ -548,76 +811,345 @@ def reject_run(
+ 
+ 
+ def execute_run(db: Session, run: ApPaymentRun) -> ApPaymentRun:
++    """Settle each run item via shared AP settlement (Dr 3001 / Cr bank)."""
+     if run.status != "approved":
+         raise ValueError("Only APPROVED runs can be executed")
+ 
+-    invoices = invoices_for_run(db, run)
+-    if not invoices:
++    ensure_payment_runs_table()
++    items = (
++        db.query(ApPaymentRunItem)
++        .filter(ApPaymentRunItem.payment_run_id == run.id)
++        .all()
++    )
++    if not items and run.invoice_ids:
++        # Reconstruct lightweight items from stored ids if orphaned.
++        for iid in list(run.invoice_ids or []):
++            items.append(
++                ApPaymentRunItem(
++                    id=str(uuid.uuid4()),
++                    payment_run_id=run.id,
++                    invoice_id=str(iid),
++                    vendor_name=None,
++                    amount_aed=None,
++                    created_at=datetime.utcnow(),
++                )
++            )
++
++    if not items:
+         raise ValueError("No invoices found on this payment run")
+ 
+-    for inv in invoices:
+-        mark_invoice_paid(inv, run_id=run.id, run_number=run.run_number)
+-        db.add(inv)
+-
+-    gross = _f(run.total_gross_aed) or sum(_f(i.total_amount) for i in invoices)
+-    payment_date = date.today()
+-    je = create_journal_entry(
+-        tenant_id=run.workspace_id,
+-        entry_date=payment_date,
+-        description=f"AP Payment Run {run.run_number}",
+-        lines=[
+-            {
+-                "account_code": AP_PAYABLE_CODE,
+-                "account_name": AP_PAYABLE_NAME,
+-                "debit": round(gross, 2),
+-                "credit": 0,
+-                "description": f"Settle AP — {run.run_number}",
+-            },
+-            {
+-                "account_code": CASH_BANK_CODE,
+-                "account_name": CASH_BANK_NAME,
+-                "debit": 0,
+-                "credit": round(gross, 2),
+-                "description": f"Bank payment — {run.run_number}",
+-            },
+-        ],
+-        reference=run.run_number,
+-        source=PAYMENT_JE_SOURCE,
+-        company_id=run.company_id,
+-        db=db,
+-        auto_post=True,
+-        initial_status="posted",
+-    )
++    from app.services.ap_settlement_service import ApSettlementError, settle_ap_invoice
++
++    # Fail-closed bank selection: blank → default 1002 inside settle; invalid explicit → reject.
++    selected_bank = (run.bank_account or "").strip() or None
++
++    payment_date = run.payment_date or date.today()
++    je_ids: list[str] = []
++    settled_amount = 0.0
++    sync_failures: list[dict[str, Any]] = []
++    settlements: dict[str, Any] = {}
++
++    for item in items:
++        iid = str(item.invoice_id or "").strip()
++        if not iid:
++            continue
++        # Do NOT pass original invoice total — settle uses current outstanding.
++        try:
++            result = settle_ap_invoice(
++                db,
++                tenant_id=run.workspace_id,
++                company_id=run.company_id,
++                invoice_id=iid,
++                amount=None,
++                payment_reference=run.run_number,
++                payment_date=payment_date,
++                idempotency_key=f"{run.run_number}:{iid}",
++                bank_account_code=selected_bank,
++                actor=run.approved_by or run.created_by,
++            )
++        except ApSettlementError as exc:
++            # Partial progress recorded before fail-closed abort.
++            ex = run.extra if isinstance(run.extra, dict) else {}
++            ex = dict(ex or {})
++            ex["settlement_journal_entry_ids"] = je_ids
++            ex["settled_amount_aed"] = round(settled_amount, 2)
++            ex["settlements"] = settlements
++            ex["execute_aborted"] = {
++                "invoice_id": iid,
++                "code": exc.code,
++                "message": exc.message,
++                "at": datetime.utcnow().isoformat() + "Z",
++            }
++            # Any prior successful settlement → distinct aborted state (not approved).
++            if settlements or je_ids:
++                run.status = "execute_aborted"
++                run.executed_at = run.executed_at or datetime.utcnow()
++                ex["sync_status"] = "aborted_partial"
++            run.extra = ex
++            db.add(run)
++            db.commit()
++            raise ValueError(f"{exc.code}: {exc.message}") from exc
++
++        if result.get("journal_entry_id"):
++            je_ids.append(str(result["journal_entry_id"]))
++        paid_amt = _f(result.get("amount"))
++        settled_amount += paid_amt
++        settlements[iid] = {
++            "amount_settled": paid_amt,
++            "journal_entry_id": result.get("journal_entry_id"),
++            "fully_settled": result.get("fully_settled") is True,
++            "outstanding_before": result.get("outstanding_before"),
++            "outstanding_after": result.get("outstanding_after"),
++            "bank_account_code": result.get("bank_account_code") or selected_bank or CASH_BANK_CODE,
++            "duplicate": bool(result.get("duplicate")),
++        }
++
++        if result.get("fully_settled") is True:
++            try:
++                _mark_invoice_payment_status(
++                    invoice_id=iid,
++                    company_id=run.company_id,
++                    workspace_id=run.workspace_id,
++                    payload={
++                        "payment_status": "paid",
++                        "status": "Paid",
++                        "paid_at": datetime.utcnow().isoformat(),
++                        "payment_reference": run.run_number,
++                    },
++                )
++            except Exception as sync_exc:
++                logger.exception("Supabase mark paid failed for %s after settlement", iid)
++                sync_failures.append(
++                    {
++                        "invoice_id": iid,
++                        "error": str(sync_exc),
++                        "retryable": True,
++                        "journal_entry_id": result.get("journal_entry_id"),
++                        "target_payment_status": "paid",
++                        "fully_settled": True,
++                    }
++                )
++            else:
++                rds = (
++                    db.query(ApInvoice)
++                    .filter(
++                        ApInvoice.id == iid,
++                        ApInvoice.tenant_id == run.workspace_id,
++                        ApInvoice.company_id == run.company_id,
++                    )
++                    .first()
++                )
++                if rds is not None:
++                    mark_invoice_paid(rds, run_id=run.id, run_number=run.run_number)
++                    db.add(rds)
++        elif result.get("fully_settled") is False:
++            try:
++                _mark_invoice_payment_status(
++                    invoice_id=iid,
++                    company_id=run.company_id,
++                    workspace_id=run.workspace_id,
++                    payload={
++                        "payment_status": "partial",
++                        "payment_reference": run.run_number,
++                    },
++                )
++            except Exception as sync_exc:
++                sync_failures.append(
++                    {
++                        "invoice_id": iid,
++                        "error": str(sync_exc),
++                        "retryable": True,
++                        "journal_entry_id": result.get("journal_entry_id"),
++                        "target_payment_status": "partial",
++                        "fully_settled": False,
++                    }
++                )
+ 
+-    run.status = "executed"
+     run.executed_at = datetime.utcnow()
+-    run.journal_entry_id = je.id
++    run.journal_entry_id = je_ids[-1] if je_ids else None
++    ex = run.extra if isinstance(run.extra, dict) else {}
++    ex = dict(ex or {})
++    ex["settlement_journal_entry_ids"] = je_ids
++    ex["settled_amount_aed"] = round(settled_amount, 2)
++    ex["settlements"] = settlements
++    if sync_failures:
++        run.status = "executed_sync_pending"
++        ex["supabase_sync_failures"] = sync_failures
++        ex["sync_status"] = "failed_retryable"
++    else:
++        run.status = "executed"
++        ex["sync_status"] = "ok"
++        ex.pop("supabase_sync_failures", None)
++    run.extra = ex
+     db.add(run)
+     db.commit()
+     db.refresh(run)
+     return run
+ 
+ 
++def retry_supabase_sync(db: Session, run: ApPaymentRun) -> ApPaymentRun:
++    """Retry failed Supabase payment-status updates only — never create another JE."""
++    if run.status != "executed_sync_pending":
++        raise ValueError("Only executed_sync_pending runs can retry Supabase sync")
++
++    ensure_payment_runs_table()
++    ex = dict(run.extra or {}) if isinstance(run.extra, dict) else {}
++    failures = list(ex.get("supabase_sync_failures") or [])
++    if not failures:
++        run.status = "executed"
++        ex["sync_status"] = "ok"
++        run.extra = ex
++        db.add(run)
++        db.commit()
++        db.refresh(run)
++        return run
++
++    settlements = ex.get("settlements") if isinstance(ex.get("settlements"), dict) else {}
++    remaining: list[dict[str, Any]] = []
++    succeeded: list[str] = []
++
++    for fail in failures:
++        iid = str(fail.get("invoice_id") or "").strip()
++        if not iid:
++            continue
++        meta = settlements.get(iid) or {}
++        fully = fail.get("fully_settled")
++        if fully is None:
++            fully = meta.get("fully_settled")
++        target = str(fail.get("target_payment_status") or ("paid" if fully else "partial"))
++        if target == "paid":
++            payload = {
++                "payment_status": "paid",
++                "status": "Paid",
++                "paid_at": datetime.utcnow().isoformat(),
++                "payment_reference": run.run_number,
++            }
++        else:
++            payload = {
++                "payment_status": "partial",
++                "payment_reference": run.run_number,
++            }
++        try:
++            _mark_invoice_payment_status(
++                invoice_id=iid,
++                company_id=run.company_id,
++                workspace_id=run.workspace_id,
++                payload=payload,
++            )
++            succeeded.append(iid)
++            if target == "paid":
++                rds = (
++                    db.query(ApInvoice)
++                    .filter(
++                        ApInvoice.id == iid,
++                        ApInvoice.tenant_id == run.workspace_id,
++                        ApInvoice.company_id == run.company_id,
++                    )
++                    .first()
++                )
++                if rds is not None:
++                    mark_invoice_paid(rds, run_id=run.id, run_number=run.run_number)
++                    db.add(rds)
++        except Exception as sync_exc:
++            logger.exception("Supabase sync retry failed for %s", iid)
++            remaining.append(
++                {
++                    **fail,
++                    "error": str(sync_exc),
++                    "retryable": True,
++                    "last_retry_at": datetime.utcnow().isoformat() + "Z",
++                }
++            )
++
++    attempts = list(ex.get("sync_retry_attempts") or [])
++    attempts.append(
++        {
++            "at": datetime.utcnow().isoformat() + "Z",
++            "retried": [str(f.get("invoice_id")) for f in failures],
++            "succeeded": succeeded,
++            "still_failed": [str(r.get("invoice_id")) for r in remaining],
++        }
++    )
++    ex["sync_retry_attempts"] = attempts
++
++    if remaining:
++        run.status = "executed_sync_pending"
++        ex["supabase_sync_failures"] = remaining
++        ex["sync_status"] = "failed_retryable"
++    else:
++        run.status = "executed"
++        ex["sync_status"] = "ok"
++        ex.pop("supabase_sync_failures", None)
++
++    run.extra = ex
++    db.add(run)
++    db.commit()
++    db.refresh(run)
++    return run
++
++
++def _settled_amount_for_item(run: ApPaymentRun, invoice_id: str) -> float | None:
++    ex = run.extra if isinstance(run.extra, dict) else {}
++    settlements = ex.get("settlements") if isinstance(ex, dict) else None
++    if isinstance(settlements, dict):
++        meta = settlements.get(str(invoice_id)) or {}
++        if meta.get("amount_settled") is not None:
++            return _f(meta.get("amount_settled"))
++    return None
++
++
++def _run_items(db: Session, run: ApPaymentRun) -> list[ApPaymentRunItem]:
++    return (
++        db.query(ApPaymentRunItem)
++        .filter(ApPaymentRunItem.payment_run_id == run.id)
++        .all()
++    )
++
++
+ def build_bank_file_csv(db: Session, run: ApPaymentRun) -> str:
+-    invoices = invoices_for_run(db, run)
++    if run.status == "execute_aborted":
++        raise ValueError(
++            "Bank file blocked: payment run is execute_aborted after partial settlement. "
++            "Reconcile remaining invoices before exporting."
++        )
++    ex = run.extra if isinstance(run.extra, dict) else {}
++    has_settlements = bool(ex.get("settlements"))
++    if run.status == "approved" and has_settlements:
++        raise ValueError(
++            "Bank file blocked: settlements already recorded on an approved run; "
++            "refuse original item amounts"
++        )
++
++    items = _run_items(db, run)
+     ibans = vendor_iban_map(
+         db,
+         workspace_id=run.workspace_id,
+         company_id=run.company_id,
+-        vendor_names=[i.vendor_name for i in invoices],
++        vendor_names=[i.vendor_name for i in items if i.vendor_name],
+     )
+     payment_date = (run.executed_at.date() if run.executed_at else date.today()).isoformat()
++    executed = run.status in {"executed", "executed_sync_pending"}
+     buf = io.StringIO()
+     writer = csv.writer(buf)
+     writer.writerow(["vendor_name", "vendor_iban", "amount", "reference", "payment_date"])
+-    for inv in invoices:
+-        key = (inv.vendor_name or "").strip().lower()
++    for item in items:
++        key = (item.vendor_name or "").strip().lower()
++        settled = _settled_amount_for_item(run, str(item.invoice_id))
++        if executed or has_settlements:
++            if settled is None:
++                raise ValueError(
++                    f"Missing recorded settlement amount for invoice {item.invoice_id}; "
++                    "bank file refuses original run-item amount after any settlement"
++                )
++            amount = settled
++        else:
++            amount = _f(item.amount_aed)
+         writer.writerow(
+             [
+-                inv.vendor_name or "",
++                item.vendor_name or "",
+                 ibans.get(key) or "",
+-                f"{_f(inv.total_amount):.2f}",
+-                inv.invoice_number or run.run_number,
++                f"{amount:.2f}",
++                item.invoice_id or run.run_number,
+                 payment_date,
+             ]
+         )
+@@ -625,8 +1157,12 @@ def build_bank_file_csv(db: Session, run: ApPaymentRun) -> str:
+ 
+ 
+ def build_remittance_csv(db: Session, run: ApPaymentRun) -> str:
+-    invoices = invoices_for_run(db, run)
++    items = _run_items(db, run)
++    details = {}
++    if isinstance(run.extra, dict):
++        details = run.extra.get("line_details") or {}
+     payment_date = (run.executed_at.date() if run.executed_at else date.today()).isoformat()
++    executed = run.status in {"executed", "executed_sync_pending"}
+     buf = io.StringIO()
+     writer = csv.writer(buf)
+     writer.writerow(
+@@ -634,24 +1170,41 @@ def build_remittance_csv(db: Session, run: ApPaymentRun) -> str:
+             "run_number",
+             "payment_date",
+             "invoice_number",
++            "invoice_id",
+             "vendor_name",
+-            "net_amount",
+-            "vat_amount",
+-            "gross_amount",
++            "invoice_net_amount",
++            "invoice_vat_amount",
++            "invoice_gross_amount",
++            "amount_paid",
+             "currency",
+         ]
+     )
+-    for inv in invoices:
++    for item in items:
++        meta = details.get(str(item.invoice_id), {}) if isinstance(details, dict) else {}
++        net = _f(meta.get("net_amount"))
++        vat = _f(meta.get("vat_amount"))
++        gross = _f(meta.get("gross_amount") if meta.get("gross_amount") is not None else item.amount_aed)
++        if net <= 0 and gross > 0:
++            net = max(0.0, gross - vat)
++        settled = _settled_amount_for_item(run, str(item.invoice_id))
++        if executed and settled is None:
++            raise ValueError(
++                f"Missing recorded settlement amount for invoice {item.invoice_id}; "
++                "remittance refuses to treat invoice gross as amount paid"
++            )
++        amount_paid = settled if settled is not None else 0.0
+         writer.writerow(
+             [
+                 run.run_number,
+                 payment_date,
+-                inv.invoice_number,
+-                inv.vendor_name,
+-                f"{_net_amount(inv):.2f}",
+-                f"{_vat_amount(inv):.2f}",
+-                f"{_f(inv.total_amount):.2f}",
+-                inv.currency or "AED",
++                meta.get("invoice_number") or "",
++                item.invoice_id,
++                item.vendor_name or meta.get("vendor_name") or "",
++                f"{net:.2f}",
++                f"{vat:.2f}",
++                f"{gross:.2f}",
++                f"{amount_paid:.2f}",
++                "AED",
+             ]
+         )
+     return buf.getvalue()
+diff --git a/backend/app/services/ap_settlement_service.py b/backend/app/services/ap_settlement_service.py
+new file mode 100644
+index 0000000..af0baee
+--- /dev/null
++++ b/backend/app/services/ap_settlement_service.py
+@@ -0,0 +1,769 @@
++"""AP settlement — Dr Trade Payables 3001 / Cr approved cash leaf (idempotent).
++
++Slice 1 remediation:
++- Row lock on supporting UAEPurchaseInvoice (fail-closed if missing)
++- JE + outstanding in one transaction (create_journal_entry commit=False)
++- Duplicate responses return outstanding / fully_settled
++- Default bank leaf 1002 (not header 1000)
++"""
++
++from __future__ import annotations
++
++import logging
++from collections import defaultdict
++from datetime import date, datetime
++from decimal import Decimal
++from typing import Any
++
++from sqlalchemy.orm import Session
++
++from app.exceptions.period_control import PeriodControlError
++from app.models.uae_accounting_full import UAEJournalEntry, UAEJournalLine
++from app.models.uae_ap import UAEPurchaseInvoice
++from app.services.uae_journal_service import create_journal_entry, reverse_journal_entry
++
++logger = logging.getLogger(__name__)
++
++AP_PAYABLE_CODE = "3001"
++AP_PAYABLE_NAME = "Trade Payables"
++# 1000 is a CoA header (CURRENT ASSETS) — not a valid posting leaf.
++DEFAULT_CASH_BANK_CODE = "1002"
++DEFAULT_CASH_BANK_NAME = "Cash at Bank - ENBD"
++APPROVED_CASH_LEAF_CODES = frozenset({"1001", "1002", "1003", "1004"})
++CASH_LEAF_NAMES = {
++    "1001": "Cash in Hand - AED",
++    "1002": "Cash at Bank - ENBD",
++    "1003": "Cash at Bank - FAB",
++    "1004": "Cash at Bank - ADCB",
++}
++# Back-compat aliases used by payment-run constants
++CASH_BANK_CODE = DEFAULT_CASH_BANK_CODE
++CASH_BANK_NAME = DEFAULT_CASH_BANK_NAME
++
++SETTLEMENT_JE_SOURCE = "AP_SETTLEMENT"
++LEGACY_PAYMENT_RUN_SOURCE = "ap_payment_run"
++
++
++class ApSettlementError(ValueError):
++    """Domain error with stable code for API mapping."""
++
++    def __init__(self, code: str, message: str):
++        super().__init__(message)
++        self.code = code
++        self.message = message
++
++
++def _money(v: Any) -> float:
++    try:
++        return round(float(v or 0), 2)
++    except (TypeError, ValueError):
++        return 0.0
++
++
++def _settlement_reference(invoice_id: str, idempotency_key: str) -> str:
++    raw = f"{invoice_id}|{(idempotency_key or 'settle').strip() or 'settle'}"
++    return raw[:100]
++
++
++def resolve_bank_account_code(bank_account_code: str | None) -> tuple[str, str]:
++    """Return (code, name) for an approved cash leaf.
++
++    Default 1002 only when no account was selected (None/blank).
++    Explicit invalid codes (including header 1000) are rejected — never remapped.
++    """
++    raw = (bank_account_code or "").strip()
++    code = raw or DEFAULT_CASH_BANK_CODE
++    if code == "1000":
++        raise ApSettlementError(
++            "INVALID_BANK_ACCOUNT",
++            "Account 1000 is a CURRENT ASSETS header, not a posting account. "
++            "Use an approved cash leaf (1001–1004); default is 1002 Cash at Bank – ENBD.",
++        )
++    if code not in APPROVED_CASH_LEAF_CODES:
++        raise ApSettlementError(
++            "INVALID_BANK_ACCOUNT",
++            f"Bank account {code} is not an approved AP settlement cash leaf "
++            f"(allowed: {', '.join(sorted(APPROVED_CASH_LEAF_CODES))})",
++        )
++    return code, CASH_LEAF_NAMES.get(code, DEFAULT_CASH_BANK_NAME)
++
++
++def fetch_company_workspace_id(company_id: str) -> str | None:
++    """Resolve Supabase companies.workspace_id for a company (None if unknown)."""
++    cid = (company_id or "").strip()
++    if not cid:
++        return None
++    try:
++        from app.core.supabase import get_supabase
++
++        res = (
++            get_supabase()
++            .table("companies")
++            .select("id,workspace_id")
++            .eq("id", cid)
++            .limit(1)
++            .execute()
++        )
++        rows = list(res.data or [])
++        if not rows:
++            return None
++        return str(rows[0].get("workspace_id") or "").strip() or None
++    except Exception as exc:
++        logger.warning("Company workspace lookup failed for %s: %s", cid, exc)
++        return None
++
++
++def assert_invoice_tenancy(
++    inv: dict[str, Any],
++    *,
++    company_id: str,
++    workspace_id: str,
++) -> None:
++    """Fail-closed ownership: invoice company required; workspace must match company.
++
++    Tenancy model (InvoiceFlow):
++    - ``invoices.company_id`` is the invoice ownership key (required).
++    - ``companies.workspace_id`` binds the company to a workspace.
++    - Optional ``invoices.workspace_id``, when present, must match the request workspace.
++    """
++    inv_company = str(inv.get("company_id") or "").strip()
++    if not inv_company:
++        raise ApSettlementError(
++            "COMPANY_REQUIRED",
++            "Invoice is missing company_id; settlement refuses unsigned ownership",
++        )
++    if inv_company != company_id:
++        raise ApSettlementError(
++            "COMPANY_MISMATCH",
++            "Invoice does not belong to the requested company",
++        )
++
++    company_ws = fetch_company_workspace_id(company_id)
++    if not company_ws:
++        raise ApSettlementError(
++            "WORKSPACE_UNVERIFIED",
++            "Cannot verify company workspace ownership; settlement refused",
++        )
++    if company_ws != workspace_id:
++        raise ApSettlementError(
++            "WORKSPACE_MISMATCH",
++            "Company does not belong to the requested workspace",
++        )
++
++    inv_ws = str(inv.get("workspace_id") or "").strip()
++    if inv_ws and inv_ws != workspace_id:
++        raise ApSettlementError(
++            "WORKSPACE_MISMATCH",
++            "Invoice workspace_id does not match the requested workspace",
++        )
++
++
++def _find_settlement_je(
++    db: Session,
++    *,
++    tenant_id: str,
++    company_id: str | None,
++    reference: str,
++) -> UAEJournalEntry | None:
++    q = db.query(UAEJournalEntry).filter(
++        UAEJournalEntry.tenant_id == tenant_id,
++        UAEJournalEntry.source.in_([SETTLEMENT_JE_SOURCE, LEGACY_PAYMENT_RUN_SOURCE]),
++        UAEJournalEntry.reference == reference,
++        UAEJournalEntry.status == "posted",
++    )
++    if company_id:
++        q = q.filter(UAEJournalEntry.company_id == company_id)
++    return q.first()
++
++
++def _lock_purchase_invoice(
++    db: Session,
++    *,
++    tenant_id: str,
++    company_id: str | None,
++    invoice_number: str,
++) -> UAEPurchaseInvoice:
++    """Fail-closed + concurrency: supporting AP row must exist; lock it for update."""
++    q = db.query(UAEPurchaseInvoice).filter(
++        UAEPurchaseInvoice.tenant_id == tenant_id,
++        UAEPurchaseInvoice.invoice_number == invoice_number,
++    )
++    if company_id:
++        q = q.filter(UAEPurchaseInvoice.company_id == company_id)
++    pi = q.order_by(UAEPurchaseInvoice.created_at.desc()).with_for_update().first()
++    if pi is None and company_id:
++        # Retry without company filter only to detect orphan mismatch — still fail closed.
++        any_pi = (
++            db.query(UAEPurchaseInvoice)
++            .filter(
++                UAEPurchaseInvoice.tenant_id == tenant_id,
++                UAEPurchaseInvoice.invoice_number == invoice_number,
++            )
++            .first()
++        )
++        if any_pi is not None:
++            raise ApSettlementError(
++                "COMPANY_MISMATCH",
++                "Supporting purchase invoice belongs to a different company",
++            )
++    if pi is None:
++        raise ApSettlementError(
++            "SUPPORTING_AP_MISSING",
++            f"No UAE purchase invoice for {invoice_number}. "
++            "Post the AP invoice to GL before settlement.",
++        )
++    return pi
++
++
++def _settlement_state_from_pi(pi: UAEPurchaseInvoice) -> dict[str, Any]:
++    outstanding = _money(pi.outstanding)
++    return {
++        "outstanding_after": outstanding,
++        "fully_settled": outstanding <= 0.009,
++    }
++
++
++def fetch_supabase_invoice(invoice_id: str) -> dict[str, Any] | None:
++    from app.services.ap_invoice_post_service import _fetch_supabase_invoice
++
++    return _fetch_supabase_invoice(invoice_id)
++
++
++def assert_invoice_ready_to_settle(
++    db: Session,
++    inv: dict[str, Any],
++    *,
++    tenant_id: str,
++    invoice_id: str,
++) -> str:
++    """Fail-closed: invoice must be approved/posted and have a posted recognition JE.
++
++    Returns the recognition journal entry id. Never settle draft/rejected/cancelled/
++    unposted invoices merely because a supporting purchase-invoice row exists.
++    """
++    status = str(inv.get("status") or "").strip().lower()
++    payment_status = str(inv.get("payment_status") or "").strip().lower()
++    approval_status = str(inv.get("approval_status") or "").strip().lower()
++
++    blocked = {"draft", "rejected", "cancelled", "canceled", "void", "voided"}
++    if status in blocked:
++        raise ApSettlementError(
++            "INVOICE_NOT_APPROVED",
++            f"Invoice status '{inv.get('status')}' cannot be settled",
++        )
++    if payment_status in {"cancelled", "canceled"}:
++        raise ApSettlementError(
++            "INVOICE_NOT_APPROVED",
++            "Invoice payment_status is cancelled; cannot settle",
++        )
++
++    approved_like = (
++        status in {"approved", "posted"}
++        or "approv" in status
++        or approval_status in {"approved", "posted"}
++        or inv.get("je_posted") is True
++    )
++    if not approved_like:
++        raise ApSettlementError(
++            "INVOICE_NOT_APPROVED",
++            "Invoice must be Approved/Posted (or have GL recognition posted) before settlement",
++        )
++
++    from app.services.ap_invoice_post_service import _find_ap_journal
++
++    recognition = _find_ap_journal(invoice_id, tenant_id, db)
++    if recognition is None:
++        raise ApSettlementError(
++            "RECOGNITION_JE_MISSING",
++            "No posted AP invoice-recognition journal (source=AP_INVOICE) found; "
++            "post the invoice to GL before settlement",
++        )
++    if str(getattr(recognition, "status", "") or "").strip().lower() != "posted":
++        raise ApSettlementError(
++            "RECOGNITION_JE_NOT_POSTED",
++            "Invoice-recognition journal exists but is not posted; cannot settle",
++        )
++    return str(recognition.id)
++
++
++def settle_ap_invoice(
++    db: Session,
++    *,
++    tenant_id: str,
++    company_id: str,
++    invoice_id: str,
++    amount: float | None = None,
++    payment_reference: str | None = None,
++    payment_date: date | None = None,
++    idempotency_key: str | None = None,
++    bank_account_code: str | None = None,
++    actor: str | None = None,
++) -> dict[str, Any]:
++    """Post settlement JE and reduce UAEPurchaseInvoice.outstanding atomically.
++
++    Concurrency: SELECT … FOR UPDATE on supporting purchase invoice, then re-check
++    idempotency key before insert. Fail-closed if supporting AP row is missing.
++    Requires approved/posted ops status and a posted AP_INVOICE recognition JE.
++    """
++    company_id = (company_id or "").strip()
++    invoice_id = (invoice_id or "").strip()
++    tenant_id = (tenant_id or "").strip()
++    if not company_id:
++        raise ApSettlementError("COMPANY_REQUIRED", "company_id is required")
++    if not invoice_id:
++        raise ApSettlementError("INVOICE_REQUIRED", "invoice_id is required")
++    if not tenant_id:
++        raise ApSettlementError("TENANT_REQUIRED", "tenant_id / workspace_id is required")
++
++    inv = fetch_supabase_invoice(invoice_id)
++    if not inv:
++        raise ApSettlementError("INVOICE_NOT_FOUND", f"Invoice {invoice_id} not found")
++
++    assert_invoice_tenancy(inv, company_id=company_id, workspace_id=tenant_id)
++    recognition_je_id = assert_invoice_ready_to_settle(
++        db, inv, tenant_id=tenant_id, invoice_id=invoice_id
++    )
++
++    invoice_number = str(inv.get("invoice_number") or "").strip() or invoice_id
++    key = (idempotency_key or payment_reference or "full").strip() or "full"
++    reference = _settlement_reference(invoice_id, key)
++    bank_code, bank_name = resolve_bank_account_code(bank_account_code)
++
++    # Serialise settlements for this supporting AP row.
++    pi = _lock_purchase_invoice(
++        db,
++        tenant_id=tenant_id,
++        company_id=company_id,
++        invoice_number=invoice_number,
++    )
++
++    # Re-check after lock (second concurrent request sees first insert).
++    existing = _find_settlement_je(
++        db, tenant_id=tenant_id, company_id=company_id, reference=reference
++    )
++    if existing:
++        state = _settlement_state_from_pi(pi)
++        settle_amt = 0.0
++        for line in existing.lines or []:
++            if (line.account_code or "") == AP_PAYABLE_CODE:
++                settle_amt += _money(line.debit)
++        # Release FOR UPDATE — no writes on idempotent hit.
++        db.rollback()
++        return {
++            "ok": True,
++            "duplicate": True,
++            "journal_entry_id": existing.id,
++            "je_reference": existing.entry_number or existing.id,
++            "invoice_id": invoice_id,
++            "invoice_number": invoice_number,
++            "amount": settle_amt,
++            "outstanding_before": state["outstanding_after"],
++            "outstanding_after": state["outstanding_after"],
++            "fully_settled": state["fully_settled"],
++            "message": "Settlement already posted (idempotent)",
++        }
++
++    outstanding = _money(pi.outstanding)
++    if outstanding <= 0:
++        raise ApSettlementError(
++            "ALREADY_SETTLED",
++            f"Invoice {invoice_number} has no outstanding AP balance",
++        )
++
++    # Never default to original invoice total — use current outstanding.
++    pay_amt = _money(amount) if amount is not None else outstanding
++    if pay_amt <= 0:
++        raise ApSettlementError("INVALID_AMOUNT", "Settlement amount must be positive")
++    if pay_amt - outstanding > 0.009:
++        raise ApSettlementError(
++            "OVERPAYMENT",
++            f"Amount {pay_amt} exceeds outstanding {outstanding}",
++        )
++
++    entry_date = payment_date or date.today()
++    desc = (
++        f"AP settle {invoice_number}"
++        + (f" ({payment_reference})" if payment_reference else "")
++        + (f" by {actor}" if actor else "")
++    )
++
++    outstanding_after = round(outstanding - pay_amt, 2)
++    if outstanding_after <= 0.009:
++        outstanding_after = 0.0
++
++    try:
++        je = create_journal_entry(
++            tenant_id=tenant_id,
++            entry_date=entry_date,
++            description=desc[:500],
++            lines=[
++                {
++                    "account_code": AP_PAYABLE_CODE,
++                    "account_name": AP_PAYABLE_NAME,
++                    "debit": pay_amt,
++                    "credit": 0.0,
++                    "description": f"Settle AP — {invoice_number}",
++                },
++                {
++                    "account_code": bank_code,
++                    "account_name": bank_name,
++                    "debit": 0.0,
++                    "credit": pay_amt,
++                    "description": f"Bank payment — {invoice_number}",
++                },
++            ],
++            reference=reference,
++            source=SETTLEMENT_JE_SOURCE,
++            company_id=company_id,
++            db=db,
++            auto_post=True,
++            initial_status="posted",
++            commit=False,  # same transaction as outstanding update
++        )
++        pi.outstanding = Decimal(str(outstanding_after))
++        if outstanding_after <= 0.009:
++            pi.status = "paid"
++        db.add(pi)
++        db.commit()
++    except PeriodControlError:
++        db.rollback()
++        raise
++    except ApSettlementError:
++        db.rollback()
++        raise
++    except Exception as exc:
++        db.rollback()
++        logger.exception("AP settlement failed atomically for %s", invoice_id)
++        raise ApSettlementError(
++            "JE_FAILED",
++            str(exc) or "Settlement journal + outstanding update failed; rolled back",
++        ) from exc
++
++    return {
++        "ok": True,
++        "duplicate": False,
++        "journal_entry_id": je.id,
++        "je_reference": je.entry_number or je.id,
++        "recognition_journal_entry_id": recognition_je_id,
++        "invoice_id": invoice_id,
++        "invoice_number": invoice_number,
++        "amount": pay_amt,
++        "outstanding_before": outstanding,
++        "outstanding_after": outstanding_after,
++        "fully_settled": outstanding_after <= 0.009,
++        "bank_account_code": bank_code,
++        "message": "Settlement posted",
++    }
++
++
++def reverse_ap_settlement(
++    db: Session,
++    *,
++    tenant_id: str,
++    company_id: str,
++    journal_entry_id: str,
++    reversal_date: date | None = None,
++) -> dict[str, Any]:
++    """Reverse a posted AP_SETTLEMENT JE and restore outstanding when possible.
++
++    Out of Slice 1 acceptance scope for API exposure — helper retained for tests.
++    """
++    je = (
++        db.query(UAEJournalEntry)
++        .filter(
++            UAEJournalEntry.id == journal_entry_id,
++            UAEJournalEntry.tenant_id == tenant_id,
++        )
++        .first()
++    )
++    if not je:
++        raise ApSettlementError("JE_NOT_FOUND", "Settlement journal not found")
++    if company_id and je.company_id and je.company_id != company_id:
++        raise ApSettlementError("COMPANY_MISMATCH", "Journal company mismatch")
++    if (je.source or "") not in (SETTLEMENT_JE_SOURCE, LEGACY_PAYMENT_RUN_SOURCE):
++        raise ApSettlementError("NOT_SETTLEMENT", "Journal is not an AP settlement")
++
++    settle_amt = 0.0
++    for line in je.lines or []:
++        if (line.account_code or "") == AP_PAYABLE_CODE:
++            settle_amt += _money(line.debit)
++
++    rev = reverse_journal_entry(
++        je_id=je.id,
++        tenant_id=tenant_id,
++        reversal_date=reversal_date or date.today(),
++        db=db,
++    )
++
++    ref = je.reference or ""
++    invoice_id = ref.split("|", 1)[0].strip()
++    if invoice_id and settle_amt > 0:
++        inv = fetch_supabase_invoice(invoice_id)
++        if inv:
++            invoice_number = str(inv.get("invoice_number") or "").strip()
++            try:
++                pi = _lock_purchase_invoice(
++                    db,
++                    tenant_id=tenant_id,
++                    company_id=company_id,
++                    invoice_number=invoice_number,
++                )
++                restored = round(_money(pi.outstanding) + settle_amt, 2)
++                pi.outstanding = Decimal(str(restored))
++                if pi.status == "paid":
++                    pi.status = "posted"
++                db.add(pi)
++                db.commit()
++            except ApSettlementError:
++                db.rollback()
++
++    return {
++        "ok": True,
++        "reversal_journal_entry_id": rev.id,
++        "original_journal_entry_id": je.id,
++        "amount_restored": settle_amt,
++    }
++
++
++def gl_balance_3001(
++    db: Session,
++    *,
++    tenant_id: str,
++    company_id: str,
++) -> float:
++    rows = (
++        db.query(UAEJournalLine)
++        .join(UAEJournalEntry, UAEJournalLine.journal_entry_id == UAEJournalEntry.id)
++        .filter(
++            UAEJournalEntry.tenant_id == tenant_id,
++            UAEJournalEntry.company_id == company_id,
++            UAEJournalEntry.status == "posted",
++            UAEJournalLine.account_code == AP_PAYABLE_CODE,
++        )
++        .all()
++    )
++    debit = sum(_money(r.debit) for r in rows)
++    credit = sum(_money(r.credit) for r in rows)
++    return round(credit - debit, 2)
++
++
++def supporting_open_ap(
++    db: Session,
++    *,
++    tenant_id: str,
++    company_id: str,
++) -> dict[str, Any]:
++    rows = (
++        db.query(UAEPurchaseInvoice)
++        .filter(
++            UAEPurchaseInvoice.tenant_id == tenant_id,
++            UAEPurchaseInvoice.company_id == company_id,
++            UAEPurchaseInvoice.outstanding > 0,
++        )
++        .all()
++    )
++    items = [
++        {
++            "purchase_invoice_id": r.id,
++            "invoice_number": r.invoice_number,
++            "outstanding": _money(r.outstanding),
++            "status": r.status,
++        }
++        for r in rows
++    ]
++    total = round(sum(i["outstanding"] for i in items), 2)
++    return {"total_outstanding": total, "items": items}
++
++
++def reconcile_ap_control(
++    db: Session,
++    *,
++    tenant_id: str,
++    company_id: str,
++    tolerance: float = 1.0,
++) -> dict[str, Any]:
++    """GL 3001 vs open supporting AP + duplicate / missing-support / ops exceptions."""
++    gl = gl_balance_3001(db, tenant_id=tenant_id, company_id=company_id)
++    support = supporting_open_ap(db, tenant_id=tenant_id, company_id=company_id)
++    supporting = support["total_outstanding"]
++    difference = round(gl - supporting, 2)
++
++    exceptions: list[dict[str, Any]] = []
++    if abs(difference) >= tolerance:
++        exceptions.append(
++            {
++                "code": "CONTROL_DIFF",
++                "severity": "high" if abs(difference) >= 100 else "medium",
++                "message": f"GL 3001 ({gl}) vs supporting open AP ({supporting}) diff={difference}",
++                "gl_3001": gl,
++                "supporting_open_ap": supporting,
++                "difference": difference,
++            }
++        )
++
++    # Duplicate settlement JEs: same invoice_id prefix with >1 posted settlement.
++    settle_jes = (
++        db.query(UAEJournalEntry)
++        .filter(
++            UAEJournalEntry.tenant_id == tenant_id,
++            UAEJournalEntry.company_id == company_id,
++            UAEJournalEntry.status == "posted",
++            UAEJournalEntry.source.in_([SETTLEMENT_JE_SOURCE, LEGACY_PAYMENT_RUN_SOURCE]),
++        )
++        .all()
++    )
++    by_invoice: dict[str, list[UAEJournalEntry]] = defaultdict(list)
++    for je in settle_jes:
++        ref = je.reference or ""
++        iid = ref.split("|", 1)[0].strip()
++        if iid:
++            by_invoice[iid].append(je)
++    for iid, jes in by_invoice.items():
++        # Multiple JEs with the *same* full reference = true duplicate race residue.
++        by_ref: dict[str, list[UAEJournalEntry]] = defaultdict(list)
++        for je in jes:
++            by_ref[je.reference or ""].append(je)
++        for ref, group in by_ref.items():
++            if len(group) > 1:
++                exceptions.append(
++                    {
++                        "code": "DUPLICATE_SETTLEMENT_JE",
++                        "severity": "critical",
++                        "message": f"Duplicate settlement journals for reference {ref}",
++                        "invoice_id": iid,
++                        "journal_entry_ids": [g.id for g in group],
++                        "count": len(group),
++                    }
++                )
++
++    # Settlement JE whose invoice_number has no supporting PI (or PI missing entirely).
++    support_numbers = {
++        r.invoice_number
++        for r in db.query(UAEPurchaseInvoice)
++        .filter(
++            UAEPurchaseInvoice.tenant_id == tenant_id,
++            UAEPurchaseInvoice.company_id == company_id,
++        )
++        .all()
++    }
++    for je in settle_jes:
++        # Prefer matching via supabase id → number when possible; else description.
++        ref = je.reference or ""
++        iid = ref.split("|", 1)[0].strip()
++        inv = fetch_supabase_invoice(iid) if iid else None
++        inv_no = str((inv or {}).get("invoice_number") or "").strip()
++        if inv_no and inv_no not in support_numbers:
++            exceptions.append(
++                {
++                    "code": "MISSING_SUPPORTING_AP",
++                    "severity": "critical",
++                    "message": (
++                        f"Settlement JE {je.entry_number or je.id} has no supporting "
++                        f"UAE purchase invoice for {inv_no}"
++                    ),
++                    "invoice_id": iid,
++                    "invoice_number": inv_no,
++                    "journal_entry_id": je.id,
++                }
++            )
++
++    try:
++        from app.core.supabase import get_supabase
++
++        sb = get_supabase()
++        res = (
++            sb.table("invoices")
++            .select("id,invoice_number,total_amount,payment_status,status,company_id")
++            .eq("company_id", company_id)
++            .execute()
++        )
++        for row in list(res.data or []):
++            ps = str(row.get("payment_status") or "").strip().lower()
++            st = str(row.get("status") or "").strip().lower()
++            if ps != "paid" and st != "paid":
++                continue
++            iid = str(row.get("id") or "")
++            if not iid:
++                continue
++            found = (
++                db.query(UAEJournalEntry)
++                .filter(
++                    UAEJournalEntry.tenant_id == tenant_id,
++                    UAEJournalEntry.company_id == company_id,
++                    UAEJournalEntry.source.in_(
++                        [SETTLEMENT_JE_SOURCE, LEGACY_PAYMENT_RUN_SOURCE]
++                    ),
++                    UAEJournalEntry.status == "posted",
++                    UAEJournalEntry.reference.like(f"{iid}|%"),
++                )
++                .first()
++            )
++            if not found:
++                exceptions.append(
++                    {
++                        "code": "OPS_PAID_NO_SETTLE_JE",
++                        "severity": "critical",
++                        "message": (
++                            f"Invoice {row.get('invoice_number')} marked Paid in ops "
++                            "without AP_SETTLEMENT journal"
++                        ),
++                        "invoice_id": iid,
++                        "invoice_number": row.get("invoice_number"),
++                        "amount": _money(row.get("total_amount")),
++                    }
++                )
++    except Exception as exc:
++        logger.warning("Supabase ops-paid scan failed: %s", exc)
++        exceptions.append(
++            {
++                "code": "OPS_SCAN_UNAVAILABLE",
++                "severity": "medium",
++                "message": f"Could not scan Supabase paid invoices: {exc}",
++            }
++        )
++
++    wrong = (
++        db.query(UAEJournalLine)
++        .join(UAEJournalEntry, UAEJournalLine.journal_entry_id == UAEJournalEntry.id)
++        .filter(
++            UAEJournalEntry.tenant_id == tenant_id,
++            UAEJournalEntry.company_id == company_id,
++            UAEJournalEntry.status == "posted",
++            UAEJournalEntry.source == LEGACY_PAYMENT_RUN_SOURCE,
++            UAEJournalLine.account_code == "2100",
++            UAEJournalLine.debit > 0,
++        )
++        .all()
++    )
++    for line in wrong:
++        exceptions.append(
++            {
++                "code": "SETTLE_WRONG_ACCOUNT",
++                "severity": "critical",
++                "message": "Legacy settlement debited 2100 instead of 3001",
++                "journal_entry_id": line.journal_entry_id,
++                "amount": _money(line.debit),
++            }
++        )
++
++    blocking = {
++        "OPS_PAID_NO_SETTLE_JE",
++        "DUPLICATE_SETTLEMENT_JE",
++        "MISSING_SUPPORTING_AP",
++        "SETTLE_WRONG_ACCOUNT",
++    }
++    return {
++        "ok": abs(difference) < tolerance
++        and not any(e["code"] in blocking for e in exceptions),
++        "as_of": datetime.utcnow().isoformat() + "Z",
++        "company_id": company_id,
++        "workspace_id": tenant_id,
++        "control_account": AP_PAYABLE_CODE,
++        "gl_balance_3001": gl,
++        "supporting_open_ap": supporting,
++        "difference": difference,
++        "tolerance": tolerance,
++        "supporting_items": support["items"],
++        "exceptions": exceptions,
++        "default_bank_account_code": DEFAULT_CASH_BANK_CODE,
++    }
+diff --git a/backend/app/services/uae_controls_service.py b/backend/app/services/uae_controls_service.py
+index 66e5178..7fbe594 100644
+--- a/backend/app/services/uae_controls_service.py
++++ b/backend/app/services/uae_controls_service.py
+@@ -12,7 +12,7 @@ from app.models.company_setup import AccountingControls, AccountingPeriod
+ 
+ SYSTEM_SOURCES = frozenset({
+     "AR_INVOICE", "AR_RECEIPT", "ar_invoice", "ap_invoice", "AP_INVOICE",
+-    "AP_INVOICE_VAT", "AP_PAYMENT", "AP_RECEIPT",
++    "AP_INVOICE_VAT", "AP_PAYMENT", "AP_RECEIPT", "AP_SETTLEMENT", "ap_payment_run",
+     "opening_balance", "depreciation", "accrual", "accrual_reversal",
+     "bank_recon", "reversal",
+ })
+diff --git a/backend/tests/test_ap_slice1_pg_concurrency.py b/backend/tests/test_ap_slice1_pg_concurrency.py
+new file mode 100644
+index 0000000..1b6f056
+--- /dev/null
++++ b/backend/tests/test_ap_slice1_pg_concurrency.py
+@@ -0,0 +1,493 @@
++"""AP Slice 1 — PostgreSQL FOR UPDATE concurrency evidence.
++
++Requires PostgreSQL (AP_SLICE1_PG_URL / DATABASE_URL) or a working PGlite runtime.
++Local default SQLite is skipped — it is not equivalent FOR UPDATE evidence.
++
++The simulated threading unit test in test_ap_slice1_settlement.py remains useful for
++service sequencing but is not database-level proof.
++"""
++
++from __future__ import annotations
++
++import os
++import threading
++import time
++import uuid
++from datetime import date
++from decimal import Decimal
++from types import SimpleNamespace
++
++import pytest
++from sqlalchemy import create_engine, text
++from sqlalchemy.orm import sessionmaker
++
++from sqlalchemy import insert
++from sqlalchemy.orm import joinedload
++
++# Import FK targets so ORM metadata can resolve company_id / journal_entry_id.
++from app.models.client_data import ApCompany  # noqa: F401
++from app.models.company_setup import AccountingPeriod
++from app.models.uae_accounting_full import UAEAccount, UAEJournalEntry, UAEJournalLine
++from app.models.uae_ap import UAEPurchaseInvoice, UAEVendor
++from app.services import ap_settlement_service as settle
++from app.services.uae_journal_service import create_journal_entry as real_create_journal_entry
++
++
++def _postgres_url() -> str | None:
++    for key in ("AP_SLICE1_PG_URL", "DATABASE_URL", "SQLALCHEMY_DATABASE_URI"):
++        raw = (os.environ.get(key) or "").strip()
++        if raw.startswith("postgres"):
++            if raw.startswith("postgres://"):
++                return "postgresql+psycopg2://" + raw[len("postgres://") :]
++            if raw.startswith("postgresql://") and "+psycopg" not in raw:
++                return "postgresql+psycopg2://" + raw[len("postgresql://") :]
++            return raw
++    return None
++
++
++def _try_pglite_url() -> str | None:
++    try:
++        from py_pglite import PGliteManager
++    except Exception:
++        return None
++    try:
++        mgr = PGliteManager()
++        mgr.start()
++        mgr.wait_for_ready_basic(timeout=45)
++        _try_pglite_url._mgr = mgr  # type: ignore[attr-defined]
++        uri = mgr.get_psycopg_uri() or mgr.get_connection_string()
++        return uri
++    except Exception as exc:
++        pytest.skip(f"PGlite unavailable for FOR UPDATE concurrency test: {exc}")
++        return None
++
++
++@pytest.fixture(scope="module")
++def pg_engine():
++    url = _postgres_url()
++    if not url:
++        url = _try_pglite_url()
++    if not url:
++        pytest.skip(
++            "No PostgreSQL available (set AP_SLICE1_PG_URL). "
++            "Default local SQLite cannot verify SELECT FOR UPDATE; "
++            "documented in AP-SLICE1-IMPLEMENTATION-EVIDENCE.md."
++        )
++    from sqlalchemy.schema import CreateTable
++
++    engine = create_engine(url, future=True, isolation_level="READ COMMITTED")
++    # Ephemeral schema: recreate tables without enforcing FK DDL (clean columns).
++    with engine.begin() as conn:
++        conn.execute(text("DROP TABLE IF EXISTS uae_journal_lines CASCADE"))
++        conn.execute(text("DROP TABLE IF EXISTS uae_purchase_invoices CASCADE"))
++        conn.execute(text("DROP TABLE IF EXISTS uae_journal_entries CASCADE"))
++        conn.execute(text("DROP TABLE IF EXISTS uae_vendors CASCADE"))
++        conn.execute(text("DROP TABLE IF EXISTS uae_accounts CASCADE"))
++        conn.execute(text("DROP TABLE IF EXISTS ap_companies CASCADE"))
++        conn.execute(text("DROP TABLE IF EXISTS accounting_periods CASCADE"))
++        for table in (
++            ApCompany.__table__,
++            UAEAccount.__table__,
++            UAEJournalEntry.__table__,
++            UAEJournalLine.__table__,
++            UAEVendor.__table__,
++            UAEPurchaseInvoice.__table__,
++            AccountingPeriod.__table__,
++        ):
++            conn.execute(
++                CreateTable(
++                    table,
++                    if_not_exists=True,
++                    include_foreign_key_constraints=[],
++                )
++            )
++    yield engine
++    engine.dispose()
++
++
++@pytest.fixture
++def pg_pi(pg_engine):
++    Session = sessionmaker(bind=pg_engine, autoflush=False, autocommit=False)
++    tenant_id = "ws-pg"
++    company_id = str(uuid.uuid4())
++    invoice_number = f"PG-{uuid.uuid4().hex[:8]}"
++    vendor_id = str(uuid.uuid4())
++    pi_id = str(uuid.uuid4())
++    # Core inserts avoid ORM flush FK-sort against incomplete metadata.
++    with pg_engine.begin() as conn:
++        conn.execute(
++            insert(ApCompany.__table__).values(
++                id=company_id,
++                tenant_id=tenant_id,
++                name="PG Co",
++                slug=f"pg-{company_id[:8]}",
++            )
++        )
++        conn.execute(
++            insert(UAEVendor.__table__).values(
++                id=vendor_id,
++                tenant_id=tenant_id,
++                workspace_id=tenant_id,
++                name="PG Vendor",
++            )
++        )
++        conn.execute(
++            insert(UAEPurchaseInvoice.__table__).values(
++                id=pi_id,
++                tenant_id=tenant_id,
++                workspace_id=tenant_id,
++                company_id=company_id,
++                invoice_number=invoice_number,
++                vendor_id=vendor_id,
++                invoice_date=date.today(),
++                due_date=date.today(),
++                subtotal=Decimal("1000"),
++                vat_amount=Decimal("0"),
++                total_amount=Decimal("1000"),
++                outstanding=Decimal("1000"),
++                status="posted",
++            )
++        )
++    return {
++        "Session": Session,
++        "tenant_id": tenant_id,
++        "company_id": company_id,
++        "invoice_number": invoice_number,
++        "pi_id": pi_id,
++    }
++
++
++def test_postgres_for_update_blocks_until_first_commits(pg_pi):
++    """Independent sessions: second FOR UPDATE waits; sees first session's outstanding update."""
++    Session = pg_pi["Session"]
++    tenant_id = pg_pi["tenant_id"]
++    company_id = pg_pi["company_id"]
++    invoice_number = pg_pi["invoice_number"]
++
++    order: list[str] = []
++    second_saw: dict[str, float] = {}
++    errors: list[BaseException] = []
++    gate = threading.Event()
++
++    def first():
++        db = Session()
++        try:
++            pi = settle._lock_purchase_invoice(
++                db,
++                tenant_id=tenant_id,
++                company_id=company_id,
++                invoice_number=invoice_number,
++            )
++            order.append("first_locked")
++            gate.set()
++            time.sleep(0.2)
++            pi.outstanding = Decimal("400")
++            db.add(pi)
++            db.commit()
++            order.append("first_committed")
++        except BaseException as exc:  # noqa: BLE001
++            errors.append(exc)
++            db.rollback()
++        finally:
++            db.close()
++
++    def second():
++        try:
++            assert gate.wait(timeout=5)
++            db = Session()
++            try:
++                # Statement timeout so a hang fails the test instead of blocking forever.
++                try:
++                    db.execute(text("SET LOCAL lock_timeout = '5000ms'"))
++                except Exception:
++                    pass
++                pi = settle._lock_purchase_invoice(
++                    db,
++                    tenant_id=tenant_id,
++                    company_id=company_id,
++                    invoice_number=invoice_number,
++                )
++                order.append("second_locked")
++                second_saw["outstanding"] = float(pi.outstanding)
++                db.rollback()
++            finally:
++                db.close()
++        except BaseException as exc:  # noqa: BLE001
++            errors.append(exc)
++
++    t1 = threading.Thread(target=first)
++    t2 = threading.Thread(target=second)
++    t1.start()
++    t2.start()
++    t1.join(timeout=20)
++    t2.join(timeout=20)
++
++    assert not errors, f"session errors: {errors}"
++    assert order.index("first_locked") < order.index("second_locked")
++    assert order.index("first_committed") < order.index("second_locked")
++    assert second_saw["outstanding"] == 400.0
++
++
++def test_postgres_settle_same_key_one_outstanding_reduction(pg_pi, monkeypatch):
++    """Real FOR UPDATE + settle path: one create, outstanding reduced once."""
++    Session = pg_pi["Session"]
++    tenant_id = pg_pi["tenant_id"]
++    company_id = pg_pi["company_id"]
++    invoice_number = pg_pi["invoice_number"]
++    pi_id = pg_pi["pi_id"]
++    invoice_id = f"inv-{uuid.uuid4()}"
++
++    inv = {
++        "id": invoice_id,
++        "invoice_number": invoice_number,
++        "company_id": company_id,
++        "total_amount": 1000.0,
++        "workspace_id": tenant_id,
++        "status": "Approved",
++        "je_posted": True,
++    }
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "fetch_company_workspace_id", lambda _cid: tenant_id)
++    # Recognition JE gate — isolate FOR UPDATE / outstanding concurrency under test.
++    monkeypatch.setattr(settle, "assert_invoice_ready_to_settle", lambda *_a, **_k: "rec-je-pg")
++
++    state: dict = {"je": None, "creates": 0}
++    create_lock = threading.Lock()
++
++    def find_je(db, **_k):
++        return state["je"]
++
++    def fake_create(**kwargs):
++        with create_lock:
++            state["creates"] += 1
++            time.sleep(0.05)
++            je = SimpleNamespace(
++                id=f"je-{state['creates']}",
++                entry_number=f"JE-{state['creates']}",
++                reference=kwargs.get("reference"),
++                source=settle.SETTLEMENT_JE_SOURCE,
++                status="posted",
++                lines=[SimpleNamespace(account_code="3001", debit=1000.0, credit=0)],
++            )
++            state["je"] = je
++            return je
++
++    monkeypatch.setattr(settle, "_find_settlement_je", find_je)
++    monkeypatch.setattr(settle, "create_journal_entry", fake_create)
++
++    results: list[dict] = []
++    errors: list[BaseException] = []
++    barrier = threading.Barrier(2)
++
++    def worker():
++        db = Session()
++        try:
++            barrier.wait(timeout=10)
++            out = settle.settle_ap_invoice(
++                db,
++                tenant_id=tenant_id,
++                company_id=company_id,
++                invoice_id=invoice_id,
++                amount=None,
++                idempotency_key="pg-same-key",
++            )
++            results.append(out)
++        except BaseException as exc:  # noqa: BLE001
++            errors.append(exc)
++            db.rollback()
++        finally:
++            db.close()
++
++    t1 = threading.Thread(target=worker)
++    t2 = threading.Thread(target=worker)
++    t1.start()
++    t2.start()
++    t1.join(timeout=30)
++    t2.join(timeout=30)
++
++    assert not errors, f"workers failed: {errors}"
++    assert len(results) == 2
++    assert state["creates"] == 1
++    assert sum(1 for r in results if r.get("duplicate")) == 1
++    assert sum(1 for r in results if not r.get("duplicate")) == 1
++
++    verify = Session()
++    try:
++        pi = verify.query(UAEPurchaseInvoice).filter(UAEPurchaseInvoice.id == pi_id).one()
++        assert float(pi.outstanding) == 0.0
++    finally:
++        verify.close()
++
++
++def test_postgres_persisted_settlement_je_exactly_one(pg_pi, monkeypatch):
++    """Concurrent settle with REAL journal persistence + lookup — one JE row in Postgres.
++
++    Does not mock ``_find_settlement_je`` or ``create_journal_entry``. Only external
++    Supabase/company lookups are stubbed; recognition JE is a real posted AP_INVOICE row.
++    """
++    Session = pg_pi["Session"]
++    tenant_id = pg_pi["tenant_id"]
++    company_id = pg_pi["company_id"]
++    invoice_number = pg_pi["invoice_number"]
++    pi_id = pg_pi["pi_id"]
++    invoice_id = f"inv-{uuid.uuid4()}"
++    idem_key = "pg-persisted-same-key"
++    expected_ref = f"{invoice_id}|{idem_key}"
++
++    # Prove production symbols are wired (not replaced by this test).
++    assert settle.create_journal_entry is real_create_journal_entry
++    assert settle._find_settlement_je.__module__ == "app.services.ap_settlement_service"
++
++    inv = {
++        "id": invoice_id,
++        "invoice_number": invoice_number,
++        "company_id": company_id,
++        "total_amount": 1000.0,
++        "workspace_id": tenant_id,
++        "status": "Approved",
++        "approval_status": "approved",
++        "je_posted": True,
++    }
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "fetch_company_workspace_id", lambda _cid: tenant_id)
++
++    # Real recognition JE required by assert_invoice_ready_to_settle (not mocked).
++    setup = Session()
++    recognition_id = None
++    try:
++        recognition = real_create_journal_entry(
++            tenant_id=tenant_id,
++            entry_date=date.today(),
++            description=f"AP recognition {invoice_number}",
++            lines=[
++                {
++                    "account_code": "5000",
++                    "account_name": "Expense",
++                    "debit": 1000.0,
++                    "credit": 0.0,
++                },
++                {
++                    "account_code": "3001",
++                    "account_name": "Trade Payables",
++                    "debit": 0.0,
++                    "credit": 1000.0,
++                },
++            ],
++            reference=invoice_id,
++            source="AP_INVOICE",
++            company_id=company_id,
++            db=setup,
++            auto_post=True,
++            initial_status="posted",
++            commit=True,
++        )
++        recognition_id = recognition.id
++    finally:
++        setup.close()
++
++    results: list[dict] = []
++    errors: list[BaseException] = []
++    barrier = threading.Barrier(2)
++
++    def worker():
++        db = Session()
++        try:
++            barrier.wait(timeout=10)
++            out = settle.settle_ap_invoice(
++                db,
++                tenant_id=tenant_id,
++                company_id=company_id,
++                invoice_id=invoice_id,
++                amount=None,
++                idempotency_key=idem_key,
++            )
++            results.append(out)
++        except BaseException as exc:  # noqa: BLE001
++            errors.append(exc)
++            db.rollback()
++        finally:
++            db.close()
++
++    t1 = threading.Thread(target=worker)
++    t2 = threading.Thread(target=worker)
++    t1.start()
++    t2.start()
++    t1.join(timeout=45)
++    t2.join(timeout=45)
++
++    assert not errors, f"workers failed: {errors}"
++    assert len(results) == 2
++    assert sum(1 for r in results if r.get("duplicate")) == 1
++    assert sum(1 for r in results if not r.get("duplicate")) == 1
++    je_ids = {r.get("journal_entry_id") for r in results}
++    assert len(je_ids) == 1
++
++    verify = Session()
++    try:
++        settle_jes = (
++            verify.query(UAEJournalEntry)
++            .options(joinedload(UAEJournalEntry.lines))
++            .filter(
++                UAEJournalEntry.tenant_id == tenant_id,
++                UAEJournalEntry.company_id == company_id,
++                UAEJournalEntry.source == settle.SETTLEMENT_JE_SOURCE,
++                UAEJournalEntry.reference == expected_ref,
++                UAEJournalEntry.status == "posted",
++            )
++            .all()
++        )
++        assert len(settle_jes) == 1, f"expected 1 persisted settlement JE, got {len(settle_jes)}"
++        je = settle_jes[0]
++        assert je.id == next(iter(je_ids))
++        assert (je.source or "") == settle.SETTLEMENT_JE_SOURCE
++        assert (je.reference or "") == expected_ref
++        assert invoice_id in (je.reference or "")
++
++        # Exactly one Dr 3001 settlement line amount.
++        payable_debits = [
++            float(ln.debit or 0)
++            for ln in (je.lines or [])
++            if (ln.account_code or "") == "3001"
++        ]
++        assert len(payable_debits) == 1
++        assert payable_debits[0] == 1000.0
++
++        pi = verify.query(UAEPurchaseInvoice).filter(UAEPurchaseInvoice.id == pi_id).one()
++        assert float(pi.outstanding) == 0.0
++
++        # No extra settlement rows for this invoice under any key.
++        all_settle = (
++            verify.query(UAEJournalEntry)
++            .filter(
++                UAEJournalEntry.tenant_id == tenant_id,
++                UAEJournalEntry.source == settle.SETTLEMENT_JE_SOURCE,
++                UAEJournalEntry.reference.like(f"{invoice_id}|%"),
++                UAEJournalEntry.status == "posted",
++            )
++            .count()
++        )
++        assert all_settle == 1
++    finally:
++        # Cleanup temporary test records.
++        try:
++            verify.execute(
++                text(
++                    "DELETE FROM uae_journal_lines WHERE journal_entry_id IN "
++                    "(SELECT id FROM uae_journal_entries WHERE reference LIKE :pref OR id = :rid)"
++                ),
++                {"pref": f"{invoice_id}|%", "rid": recognition_id},
++            )
++            verify.execute(
++                text(
++                    "DELETE FROM uae_journal_entries WHERE reference LIKE :pref OR id = :rid"
++                ),
++                {"pref": f"{invoice_id}|%", "rid": recognition_id},
++            )
++            verify.execute(
++                text("DELETE FROM uae_purchase_invoices WHERE id = :pid"),
++                {"pid": pi_id},
++            )
++            verify.commit()
++        except Exception:
++            verify.rollback()
++        verify.close()
+diff --git a/backend/tests/test_ap_slice1_settlement.py b/backend/tests/test_ap_slice1_settlement.py
+new file mode 100644
+index 0000000..e6b4e9e
+--- /dev/null
++++ b/backend/tests/test_ap_slice1_settlement.py
+@@ -0,0 +1,1487 @@
++"""AP Slice 1 remediation — concurrency, outstanding, atomicity, sync, recon."""
++
++from __future__ import annotations
++
++import threading
++import time
++from datetime import date
++from decimal import Decimal
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import pytest
++
++from app.exceptions.period_control import PeriodControlError
++from app.services import ap_payment_run_service as payrun
++from app.services import ap_settlement_service as settle
++
++# Capture before autouse fixture replaces the gate with a pass-through.
++_REAL_ASSERT_READY = settle.assert_invoice_ready_to_settle
++
++
++class _Line:
++    def __init__(self, account_code, debit=0, credit=0, journal_entry_id="je1"):
++        self.account_code = account_code
++        self.debit = debit
++        self.credit = credit
++        self.journal_entry_id = journal_entry_id
++        self.description = ""
++
++
++class _JE:
++    def __init__(self, **kw):
++        self.id = kw.get("id", "je-1")
++        self.entry_number = kw.get("entry_number", "JE-1")
++        self.reference = kw.get("reference", "")
++        self.source = kw.get("source", settle.SETTLEMENT_JE_SOURCE)
++        self.status = kw.get("status", "posted")
++        self.tenant_id = kw.get("tenant_id", "ws-a")
++        self.company_id = kw.get("company_id", "co-a")
++        self.lines = kw.get("lines", [])
++
++
++def _pi(outstanding="1050", invoice_number="INV-1", status="posted"):
++    return SimpleNamespace(
++        id="pi-1",
++        outstanding=Decimal(str(outstanding)),
++        status=status,
++        invoice_number=invoice_number,
++    )
++
++
++@pytest.fixture(autouse=True)
++def _default_company_workspace(monkeypatch):
++    """Default tenancy + recognition gate: company co-a → ws-a; recognition JE present."""
++
++    def _ws(company_id: str):
++        mapping = {
++            "co-a": "ws-a",
++            "co-b": "ws-b",
++        }
++        return mapping.get(company_id)
++
++    monkeypatch.setattr(settle, "fetch_company_workspace_id", _ws)
++    monkeypatch.setattr(
++        settle,
++        "assert_invoice_ready_to_settle",
++        lambda *_a, **_k: "rec-je-default",
++    )
++
++
++def test_payment_run_payable_is_3001_not_2100():
++    assert payrun.AP_PAYABLE_CODE == "3001"
++    assert settle.AP_PAYABLE_CODE == "3001"
++    assert payrun.CASH_BANK_CODE == "1002"
++    assert settle.DEFAULT_CASH_BANK_CODE == "1002"
++
++
++def test_header_bank_1000_rejected():
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.resolve_bank_account_code("1000")
++    assert ei.value.code == "INVALID_BANK_ACCOUNT"
++
++
++def test_draft_invoice_cannot_settle(monkeypatch):
++    monkeypatch.setattr(settle, "assert_invoice_ready_to_settle", _REAL_ASSERT_READY)
++    inv = {
++        "id": "inv-draft",
++        "invoice_number": "D-1",
++        "company_id": "co-a",
++        "status": "Draft",
++        "total_amount": 100,
++    }
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(
++        "app.services.ap_invoice_post_service._find_ap_journal",
++        lambda *_a, **_k: SimpleNamespace(id="je-r", status="posted"),
++    )
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.settle_ap_invoice(
++            MagicMock(),
++            tenant_id="ws-a",
++            company_id="co-a",
++            invoice_id="inv-draft",
++        )
++    assert ei.value.code == "INVOICE_NOT_APPROVED"
++
++
++def test_rejected_invoice_cannot_settle(monkeypatch):
++    monkeypatch.setattr(settle, "assert_invoice_ready_to_settle", _REAL_ASSERT_READY)
++    inv = {
++        "id": "inv-rej",
++        "invoice_number": "R-1",
++        "company_id": "co-a",
++        "status": "Rejected",
++        "total_amount": 100,
++    }
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.settle_ap_invoice(
++            MagicMock(),
++            tenant_id="ws-a",
++            company_id="co-a",
++            invoice_id="inv-rej",
++        )
++    assert ei.value.code == "INVOICE_NOT_APPROVED"
++
++
++def test_missing_recognition_je_cannot_settle(monkeypatch):
++    monkeypatch.setattr(settle, "assert_invoice_ready_to_settle", _REAL_ASSERT_READY)
++    inv = {
++        "id": "inv-norec",
++        "invoice_number": "NR-1",
++        "company_id": "co-a",
++        "status": "Approved",
++        "total_amount": 100,
++    }
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(
++        "app.services.ap_invoice_post_service._find_ap_journal",
++        lambda *_a, **_k: None,
++    )
++    called = {"n": 0}
++    monkeypatch.setattr(
++        settle,
++        "create_journal_entry",
++        lambda **_k: called.__setitem__("n", called["n"] + 1),
++    )
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.settle_ap_invoice(
++            MagicMock(),
++            tenant_id="ws-a",
++            company_id="co-a",
++            invoice_id="inv-norec",
++        )
++    assert ei.value.code == "RECOGNITION_JE_MISSING"
++    assert called["n"] == 0
++
++
++def test_unposted_recognition_je_cannot_settle(monkeypatch):
++    monkeypatch.setattr(settle, "assert_invoice_ready_to_settle", _REAL_ASSERT_READY)
++    inv = {
++        "id": "inv-draftje",
++        "invoice_number": "DJ-1",
++        "company_id": "co-a",
++        "status": "Approved",
++        "total_amount": 100,
++    }
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(
++        "app.services.ap_invoice_post_service._find_ap_journal",
++        lambda *_a, **_k: SimpleNamespace(id="je-draft", status="draft"),
++    )
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.settle_ap_invoice(
++            MagicMock(),
++            tenant_id="ws-a",
++            company_id="co-a",
++            invoice_id="inv-draftje",
++        )
++    assert ei.value.code == "RECOGNITION_JE_NOT_POSTED"
++
++
++def test_blank_bank_defaults_to_1002():
++    code, name = settle.resolve_bank_account_code(None)
++    assert code == "1002"
++    assert "ENBD" in name
++    code2, _ = settle.resolve_bank_account_code("")
++    assert code2 == "1002"
++
++
++def test_invalid_explicit_bank_rejected_not_remapped():
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.resolve_bank_account_code("9999")
++    assert ei.value.code == "INVALID_BANK_ACCOUNT"
++
++
++def test_settle_rejects_invalid_selected_bank_without_je(monkeypatch):
++    inv = {
++        "id": "inv-bank",
++        "invoice_number": "INV-BANK",
++        "company_id": "co-a",
++        "total_amount": 100.0,
++    }
++    pi = _pi("100", "INV-BANK")
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++    called = {"n": 0}
++
++    def boom(**_kw):
++        called["n"] += 1
++        raise AssertionError("must not post JE for invalid bank")
++
++    monkeypatch.setattr(settle, "create_journal_entry", boom)
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.settle_ap_invoice(
++            MagicMock(),
++            tenant_id="ws-a",
++            company_id="co-a",
++            invoice_id="inv-bank",
++            bank_account_code="1000",
++        )
++    assert ei.value.code == "INVALID_BANK_ACCOUNT"
++    assert called["n"] == 0
++
++
++def test_payment_run_passes_invalid_bank_unchanged(monkeypatch):
++    run = SimpleNamespace(
++        id="run-bank",
++        run_number="PR-2026-BANK",
++        workspace_id="ws-a",
++        company_id="co-a",
++        status="approved",
++        payment_date=date.today(),
++        bank_account="1000",
++        approved_by="a",
++        created_by="m",
++        invoice_ids=["inv-b"],
++        journal_entry_id=None,
++        executed_at=None,
++        extra={},
++    )
++    item = SimpleNamespace(invoice_id="inv-b", amount_aed=100.0, vendor_name="V")
++    db = MagicMock()
++    q = MagicMock()
++    q.filter.return_value = q
++    q.all.return_value = [item]
++    q.first.return_value = None
++    db.query.return_value = q
++    monkeypatch.setattr(payrun, "ensure_payment_runs_table", lambda: None)
++    seen = {}
++
++    def capture(*_a, **kwargs):
++        seen.update(kwargs)
++        raise settle.ApSettlementError("INVALID_BANK_ACCOUNT", "bad bank")
++
++    monkeypatch.setattr("app.services.ap_settlement_service.settle_ap_invoice", capture)
++    monkeypatch.setattr(
++        "app.services.ap_settlement_service.ApSettlementError",
++        settle.ApSettlementError,
++    )
++    with pytest.raises(ValueError) as ei:
++        payrun.execute_run(db, run)
++    assert "INVALID_BANK_ACCOUNT" in str(ei.value)
++    assert seen.get("bank_account_code") == "1000"
++
++
++def test_missing_invoice_company_id_fail_closed(monkeypatch):
++    inv = {"id": "inv-nc", "invoice_number": "INV-NC", "total_amount": 100}
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.settle_ap_invoice(
++            MagicMock(),
++            tenant_id="ws-a",
++            company_id="co-a",
++            invoice_id="inv-nc",
++        )
++    assert ei.value.code == "COMPANY_REQUIRED"
++
++
++def test_workspace_mismatch_fail_closed(monkeypatch):
++    inv = {
++        "id": "inv-ws",
++        "invoice_number": "INV-WS",
++        "company_id": "co-b",
++        "total_amount": 100,
++    }
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.settle_ap_invoice(
++            MagicMock(),
++            tenant_id="ws-a",
++            company_id="co-b",
++            invoice_id="inv-ws",
++        )
++    assert ei.value.code == "WORKSPACE_MISMATCH"
++
++
++def test_cross_workspace_same_company_id_rejected(monkeypatch):
++    """If a company maps to ws-b, settling under ws-a must fail."""
++    inv = {
++        "id": "inv-xws",
++        "invoice_number": "INV-XWS",
++        "company_id": "co-shared",
++        "total_amount": 100,
++        "workspace_id": "ws-b",
++    }
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "fetch_company_workspace_id", lambda _cid: "ws-b")
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.settle_ap_invoice(
++            MagicMock(),
++            tenant_id="ws-a",
++            company_id="co-shared",
++            invoice_id="inv-xws",
++        )
++    assert ei.value.code == "WORKSPACE_MISMATCH"
++
++
++def test_settle_posts_dr_3001_cr_bank_leaf_1002(monkeypatch):
++    inv = {
++        "id": "inv-1",
++        "invoice_number": "INV-1",
++        "company_id": "co-a",
++        "total_amount": 1050.0,
++        "status": "Approved",
++        "payment_status": "unpaid",
++    }
++    pi = _pi("1050", "INV-1")
++    created = {}
++
++    def fake_create(**kwargs):
++        created["kwargs"] = kwargs
++        return _JE(id="je-new", entry_number="JE-NEW", reference=kwargs.get("reference"))
++
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++    monkeypatch.setattr(settle, "create_journal_entry", fake_create)
++
++    db = MagicMock()
++    result = settle.settle_ap_invoice(
++        db,
++        tenant_id="ws-a",
++        company_id="co-a",
++        invoice_id="inv-1",
++        amount=1050.0,
++        payment_reference="UTR-1",
++        idempotency_key="UTR-1",
++    )
++
++    assert result["ok"] is True
++    assert result["duplicate"] is False
++    assert result["fully_settled"] is True
++    assert result["outstanding_after"] == 0.0
++    lines = created["kwargs"]["lines"]
++    assert lines[0]["account_code"] == "3001"
++    assert lines[0]["debit"] == 1050.0
++    assert lines[1]["account_code"] == "1002"
++    assert lines[1]["credit"] == 1050.0
++    assert created["kwargs"]["source"] == "AP_SETTLEMENT"
++    assert created["kwargs"]["commit"] is False
++    assert float(pi.outstanding) == 0.0
++    assert pi.status == "paid"
++    db.commit.assert_called()
++
++
++def test_settle_selected_bank_1003_is_credited_not_default_1002(monkeypatch):
++    """Mark Paid / settle with explicit FAB leaf must credit 1003, not silently 1002."""
++    inv = {
++        "id": "inv-fab",
++        "invoice_number": "INV-FAB",
++        "company_id": "co-a",
++        "total_amount": 500.0,
++        "status": "Approved",
++    }
++    pi = _pi("500", "INV-FAB")
++    created = {}
++
++    def fake_create(**kwargs):
++        created["kwargs"] = kwargs
++        return _JE(id="je-fab", entry_number="JE-FAB", reference=kwargs.get("reference"))
++
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++    monkeypatch.setattr(settle, "create_journal_entry", fake_create)
++
++    result = settle.settle_ap_invoice(
++        MagicMock(),
++        tenant_id="ws-a",
++        company_id="co-a",
++        invoice_id="inv-fab",
++        amount=500.0,
++        bank_account_code="1003",
++        idempotency_key="fab-key",
++    )
++    assert result["ok"] is True
++    assert result["bank_account_code"] == "1003"
++    lines = created["kwargs"]["lines"]
++    assert lines[0]["account_code"] == "3001"
++    assert lines[0]["debit"] == 500.0
++    assert lines[1]["account_code"] == "1003"
++    assert lines[1]["account_name"] == "Cash at Bank - FAB"
++    assert lines[1]["credit"] == 500.0
++    assert lines[1]["account_code"] != "1002"
++
++
++def test_settle_selected_bank_1004_is_credited(monkeypatch):
++    inv = {
++        "id": "inv-adcb",
++        "invoice_number": "INV-ADCB",
++        "company_id": "co-a",
++        "total_amount": 200.0,
++        "status": "Approved",
++    }
++    pi = _pi("200", "INV-ADCB")
++    created = {}
++
++    def fake_create(**kwargs):
++        created["kwargs"] = kwargs
++        return _JE(id="je-adcb", entry_number="JE-ADCB", reference=kwargs.get("reference"))
++
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++    monkeypatch.setattr(settle, "create_journal_entry", fake_create)
++
++    result = settle.settle_ap_invoice(
++        MagicMock(),
++        tenant_id="ws-a",
++        company_id="co-a",
++        invoice_id="inv-adcb",
++        bank_account_code="1004",
++    )
++    assert result["bank_account_code"] == "1004"
++    assert created["kwargs"]["lines"][1]["account_code"] == "1004"
++    assert "ADCB" in created["kwargs"]["lines"][1]["account_name"]
++
++
++def test_default_amount_uses_outstanding_not_invoice_total(monkeypatch):
++    """After partial settlement, amount=None must settle remaining outstanding only."""
++    inv = {
++        "id": "inv-partial",
++        "invoice_number": "INV-P",
++        "company_id": "co-a",
++        "total_amount": 1000.0,
++    }
++    pi = _pi("600", "INV-P")
++    created = {}
++
++    def fake_create(**kwargs):
++        created["kwargs"] = kwargs
++        return _JE(id="je-rem", reference=kwargs.get("reference"))
++
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++    monkeypatch.setattr(settle, "create_journal_entry", fake_create)
++
++    result = settle.settle_ap_invoice(
++        MagicMock(),
++        tenant_id="ws-a",
++        company_id="co-a",
++        invoice_id="inv-partial",
++        amount=None,
++        idempotency_key="retry-full",
++    )
++    assert result["amount"] == 600.0
++    assert result["fully_settled"] is True
++    assert created["kwargs"]["lines"][0]["debit"] == 600.0
++
++
++def test_partial_settlement_reduces_outstanding(monkeypatch):
++    inv = {
++        "id": "inv-2",
++        "invoice_number": "INV-2",
++        "company_id": "co-a",
++        "total_amount": 1000.0,
++    }
++    pi = _pi("1000", "INV-2")
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++    monkeypatch.setattr(
++        settle,
++        "create_journal_entry",
++        lambda **kw: _JE(id="je-p", reference=kw.get("reference")),
++    )
++    result = settle.settle_ap_invoice(
++        MagicMock(),
++        tenant_id="ws-a",
++        company_id="co-a",
++        invoice_id="inv-2",
++        amount=400.0,
++        idempotency_key="partial-1",
++    )
++    assert result["fully_settled"] is False
++    assert result["outstanding_after"] == 600.0
++    assert float(pi.outstanding) == 600.0
++    assert pi.status == "posted"
++
++
++def test_duplicate_response_includes_settlement_state(monkeypatch):
++    inv = {"id": "inv-3", "invoice_number": "INV-3", "company_id": "co-a", "total_amount": 500}
++    existing = _JE(
++        id="je-dup",
++        entry_number="JE-DUP",
++        reference="inv-3|k1",
++        lines=[_Line("3001", debit=400.0)],
++    )
++    pi = _pi("100", "INV-3")  # remaining after prior partial
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: existing)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++
++    called = {"n": 0}
++
++    def boom(*_a, **_k):
++        called["n"] += 1
++        raise AssertionError("should not create JE")
++
++    monkeypatch.setattr(settle, "create_journal_entry", boom)
++    result = settle.settle_ap_invoice(
++        MagicMock(),
++        tenant_id="ws-a",
++        company_id="co-a",
++        invoice_id="inv-3",
++        idempotency_key="k1",
++    )
++    assert result["duplicate"] is True
++    assert result["journal_entry_id"] == "je-dup"
++    assert "fully_settled" in result
++    assert result["fully_settled"] is False
++    assert result["outstanding_after"] == 100.0
++    assert result["amount"] == 400.0
++    assert called["n"] == 0
++
++
++def test_same_key_after_partial_is_idempotent_not_overpay(monkeypatch):
++    """Retrying the same settlement key after a partial must return duplicate, not re-apply total."""
++    inv = {"id": "inv-r", "invoice_number": "INV-R", "company_id": "co-a", "total_amount": 1000}
++    existing = _JE(
++        id="je-part",
++        reference="inv-r|partial-1",
++        lines=[_Line("3001", debit=400.0)],
++    )
++    pi = _pi("600", "INV-R")
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: existing)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++    monkeypatch.setattr(
++        settle,
++        "create_journal_entry",
++        lambda **_kw: (_ for _ in ()).throw(AssertionError("no create")),
++    )
++    result = settle.settle_ap_invoice(
++        MagicMock(),
++        tenant_id="ws-a",
++        company_id="co-a",
++        invoice_id="inv-r",
++        amount=1000.0,  # client mistakenly sends original total
++        idempotency_key="partial-1",
++    )
++    assert result["duplicate"] is True
++    assert result["fully_settled"] is False
++    assert result["outstanding_after"] == 600.0
++
++
++def test_different_keys_allow_second_partial(monkeypatch):
++    inv = {"id": "inv-d", "invoice_number": "INV-D", "company_id": "co-a", "total_amount": 1000}
++    pi = _pi("600", "INV-D")
++    created = {}
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++
++    def fake_create(**kwargs):
++        created["kwargs"] = kwargs
++        return _JE(id="je-2", reference=kwargs.get("reference"))
++
++    monkeypatch.setattr(settle, "create_journal_entry", fake_create)
++    result = settle.settle_ap_invoice(
++        MagicMock(),
++        tenant_id="ws-a",
++        company_id="co-a",
++        invoice_id="inv-d",
++        amount=600.0,
++        idempotency_key="partial-2",
++    )
++    assert result["duplicate"] is False
++    assert result["fully_settled"] is True
++    assert created["kwargs"]["reference"] == "inv-d|partial-2"
++
++
++def test_missing_supporting_ap_fail_closed(monkeypatch):
++    inv = {"id": "inv-m", "invoice_number": "INV-M", "company_id": "co-a", "total_amount": 100}
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++
++    def missing(*_a, **_k):
++        raise settle.ApSettlementError(
++            "SUPPORTING_AP_MISSING",
++            "No UAE purchase invoice for INV-M",
++        )
++
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", missing)
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.settle_ap_invoice(
++            MagicMock(),
++            tenant_id="ws-a",
++            company_id="co-a",
++            invoice_id="inv-m",
++        )
++    assert ei.value.code == "SUPPORTING_AP_MISSING"
++
++
++def test_company_isolation_rejects_foreign_invoice(monkeypatch):
++    inv = {"id": "inv-x", "invoice_number": "INV-X", "company_id": "co-b", "total_amount": 100}
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.settle_ap_invoice(
++            MagicMock(),
++            tenant_id="ws-a",
++            company_id="co-a",
++            invoice_id="inv-x",
++        )
++    assert ei.value.code == "COMPANY_MISMATCH"
++
++
++def test_overpayment_rejected(monkeypatch):
++    inv = {"id": "inv-4", "invoice_number": "INV-4", "company_id": "co-a", "total_amount": 100}
++    pi = _pi("100", "INV-4")
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.settle_ap_invoice(
++            MagicMock(),
++            tenant_id="ws-a",
++            company_id="co-a",
++            invoice_id="inv-4",
++            amount=150,
++        )
++    assert ei.value.code == "OVERPAYMENT"
++
++
++def test_period_lock_propagates_and_rolls_back(monkeypatch):
++    inv = {"id": "inv-5", "invoice_number": "INV-5", "company_id": "co-a", "total_amount": 100}
++    pi = _pi("100", "INV-5")
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++
++    def locked(*_a, **_k):
++        raise PeriodControlError("PERIOD_LOCKED", "Period locked")
++
++    monkeypatch.setattr(settle, "create_journal_entry", locked)
++    db = MagicMock()
++    with pytest.raises(PeriodControlError):
++        settle.settle_ap_invoice(
++            db,
++            tenant_id="ws-a",
++            company_id="co-a",
++            invoice_id="inv-5",
++        )
++    db.rollback.assert_called()
++
++
++def test_je_ok_outstanding_update_failure_rolls_back(monkeypatch):
++    inv = {"id": "inv-6", "invoice_number": "INV-6", "company_id": "co-a", "total_amount": 100}
++    pi = _pi("100", "INV-6")
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_find_settlement_je", lambda *a, **k: None)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lambda *a, **k: pi)
++    monkeypatch.setattr(
++        settle,
++        "create_journal_entry",
++        lambda **kw: _JE(id="je-atom", reference=kw.get("reference")),
++    )
++    db = MagicMock()
++    db.commit.side_effect = RuntimeError("outstanding persist failed")
++    with pytest.raises(settle.ApSettlementError) as ei:
++        settle.settle_ap_invoice(
++            db,
++            tenant_id="ws-a",
++            company_id="co-a",
++            invoice_id="inv-6",
++            amount=100,
++        )
++    assert ei.value.code == "JE_FAILED"
++    db.rollback.assert_called()
++
++
++def test_concurrent_settlement_same_key_single_je(monkeypatch):
++    """Two concurrent requests with the same key produce one JE (lock + re-check)."""
++    inv = {
++        "id": "inv-c",
++        "invoice_number": "INV-C",
++        "company_id": "co-a",
++        "total_amount": 1000.0,
++    }
++    pi = _pi("1000", "INV-C")
++    row_lock = threading.Lock()
++    state = {"je": None, "creates": 0}
++    barrier = threading.Barrier(2)
++    results: list[dict] = []
++    errors: list[BaseException] = []
++
++    def lock_pi(*_a, **_k):
++        row_lock.acquire()
++        return pi
++
++    def find_je(*_a, **_k):
++        return state["je"]
++
++    def fake_create(**kwargs):
++        state["creates"] += 1
++        time.sleep(0.05)
++        je = _JE(
++            id=f"je-c-{state['creates']}",
++            reference=kwargs.get("reference"),
++            lines=[_Line("3001", debit=1000.0)],
++        )
++        state["je"] = je
++        return je
++
++    monkeypatch.setattr(settle, "fetch_supabase_invoice", lambda _id: inv)
++    monkeypatch.setattr(settle, "_lock_purchase_invoice", lock_pi)
++    monkeypatch.setattr(settle, "_find_settlement_je", find_je)
++    monkeypatch.setattr(settle, "create_journal_entry", fake_create)
++
++    def make_db():
++        db = MagicMock()
++
++        def commit():
++            if row_lock.locked():
++                try:
++                    row_lock.release()
++                except RuntimeError:
++                    pass
++
++        def rollback():
++            if row_lock.locked():
++                try:
++                    row_lock.release()
++                except RuntimeError:
++                    pass
++
++        db.commit.side_effect = commit
++        db.rollback.side_effect = rollback
++        return db
++
++    def worker():
++        try:
++            barrier.wait(timeout=5)
++            out = settle.settle_ap_invoice(
++                make_db(),
++                tenant_id="ws-a",
++                company_id="co-a",
++                invoice_id="inv-c",
++                amount=None,
++                idempotency_key="same-key",
++            )
++            results.append(out)
++        except BaseException as exc:  # noqa: BLE001 — collect for assertion
++            errors.append(exc)
++        finally:
++            # Duplicate path returns without commit; release simulated FOR UPDATE.
++            if row_lock.locked():
++                try:
++                    row_lock.release()
++                except RuntimeError:
++                    pass
++
++    t1 = threading.Thread(target=worker)
++    t2 = threading.Thread(target=worker)
++    t1.start()
++    t2.start()
++    t1.join(timeout=10)
++    t2.join(timeout=10)
++
++    assert not errors, f"workers failed: {errors}"
++    assert len(results) == 2
++    assert state["creates"] == 1
++    assert sum(1 for r in results if r.get("duplicate")) == 1
++    assert sum(1 for r in results if not r.get("duplicate")) == 1
++    for r in results:
++        assert "fully_settled" in r
++        assert r["journal_entry_id"] == state["je"].id
++
++
++def test_reconcile_flags_control_diff(monkeypatch):
++    db = MagicMock()
++    monkeypatch.setattr(settle, "gl_balance_3001", lambda *a, **k: 5000.0)
++    monkeypatch.setattr(
++        settle,
++        "supporting_open_ap",
++        lambda *a, **k: {"total_outstanding": 4800.0, "items": []},
++    )
++
++    class _SB:
++        def table(self, *_a, **_k):
++            return self
++
++        def select(self, *_a, **_k):
++            return self
++
++        def eq(self, *_a, **_k):
++            return self
++
++        def execute(self):
++            return SimpleNamespace(data=[])
++
++    monkeypatch.setattr("app.core.supabase.get_supabase", lambda: _SB())
++
++    q = MagicMock()
++    q.join.return_value = q
++    q.filter.return_value = q
++    q.all.return_value = []
++    db.query.return_value = q
++
++    report = settle.reconcile_ap_control(db, tenant_id="ws-a", company_id="co-a", tolerance=1.0)
++    assert report["difference"] == 200.0
++    assert any(e["code"] == "CONTROL_DIFF" for e in report["exceptions"])
++    assert report["default_bank_account_code"] == "1002"
++
++
++def test_reconcile_flags_ops_paid_without_settle(monkeypatch):
++    db = MagicMock()
++    monkeypatch.setattr(settle, "gl_balance_3001", lambda *a, **k: 0.0)
++    monkeypatch.setattr(
++        settle,
++        "supporting_open_ap",
++        lambda *a, **k: {"total_outstanding": 0.0, "items": []},
++    )
++
++    class _SB:
++        def table(self, *_a, **_k):
++            return self
++
++        def select(self, *_a, **_k):
++            return self
++
++        def eq(self, *_a, **_k):
++            return self
++
++        def execute(self):
++            return SimpleNamespace(
++                data=[
++                    {
++                        "id": "inv-paid",
++                        "invoice_number": "PAID-1",
++                        "payment_status": "paid",
++                        "status": "Paid",
++                        "total_amount": 200,
++                    }
++                ]
++            )
++
++    monkeypatch.setattr("app.core.supabase.get_supabase", lambda: _SB())
++
++    q = MagicMock()
++    q.join.return_value = q
++    q.filter.return_value = q
++    q.first.return_value = None
++    q.all.return_value = []
++    db.query.return_value = q
++
++    report = settle.reconcile_ap_control(db, tenant_id="ws-a", company_id="co-a")
++    assert any(e["code"] == "OPS_PAID_NO_SETTLE_JE" for e in report["exceptions"])
++
++
++def test_reconcile_flags_duplicate_settlement_jes(monkeypatch):
++    db = MagicMock()
++    monkeypatch.setattr(settle, "gl_balance_3001", lambda *a, **k: 0.0)
++    monkeypatch.setattr(
++        settle,
++        "supporting_open_ap",
++        lambda *a, **k: {"total_outstanding": 0.0, "items": []},
++    )
++
++    class _SB:
++        def table(self, *_a, **_k):
++            return self
++
++        def select(self, *_a, **_k):
++            return self
++
++        def eq(self, *_a, **_k):
++            return self
++
++        def execute(self):
++            return SimpleNamespace(data=[])
++
++    monkeypatch.setattr("app.core.supabase.get_supabase", lambda: _SB())
++
++    dup_a = _JE(id="je-a", reference="inv-dup|k1")
++    dup_b = _JE(id="je-b", reference="inv-dup|k1")
++    call_n = {"n": 0}
++
++    def query_side_effect(*_a, **_k):
++        call_n["n"] += 1
++        q = MagicMock()
++        q.join.return_value = q
++        q.filter.return_value = q
++        # settle_jes query, support numbers query, wrong-account query
++        if call_n["n"] == 1:
++            q.all.return_value = [dup_a, dup_b]
++        else:
++            q.all.return_value = []
++        q.first.return_value = None
++        return q
++
++    db.query.side_effect = query_side_effect
++    report = settle.reconcile_ap_control(db, tenant_id="ws-a", company_id="co-a")
++    assert any(e["code"] == "DUPLICATE_SETTLEMENT_JE" for e in report["exceptions"])
++    assert report["ok"] is False
++
++
++def test_reconcile_flags_missing_supporting_ap(monkeypatch):
++    db = MagicMock()
++    monkeypatch.setattr(settle, "gl_balance_3001", lambda *a, **k: 100.0)
++    monkeypatch.setattr(
++        settle,
++        "supporting_open_ap",
++        lambda *a, **k: {"total_outstanding": 0.0, "items": []},
++    )
++    monkeypatch.setattr(
++        settle,
++        "fetch_supabase_invoice",
++        lambda iid: {"id": iid, "invoice_number": "ORPHAN-1"} if iid == "inv-orphan" else None,
++    )
++
++    class _SB:
++        def table(self, *_a, **_k):
++            return self
++
++        def select(self, *_a, **_k):
++            return self
++
++        def eq(self, *_a, **_k):
++            return self
++
++        def execute(self):
++            return SimpleNamespace(data=[])
++
++    monkeypatch.setattr("app.core.supabase.get_supabase", lambda: _SB())
++
++    orphan_je = _JE(id="je-orph", reference="inv-orphan|k1")
++    call_n = {"n": 0}
++
++    def query_side_effect(*_a, **_k):
++        call_n["n"] += 1
++        q = MagicMock()
++        q.join.return_value = q
++        q.filter.return_value = q
++        if call_n["n"] == 1:
++            q.all.return_value = [orphan_je]
++        else:
++            # supporting PI numbers empty
++            q.all.return_value = []
++        q.first.return_value = None
++        return q
++
++    db.query.side_effect = query_side_effect
++    report = settle.reconcile_ap_control(db, tenant_id="ws-a", company_id="co-a")
++    assert any(e["code"] == "MISSING_SUPPORTING_AP" for e in report["exceptions"])
++
++
++def test_payment_run_supabase_sync_failure_sets_pending_status(monkeypatch):
++    run = SimpleNamespace(
++        id="run-1",
++        run_number="PR-2026-001",
++        workspace_id="ws-a",
++        company_id="co-a",
++        status="approved",
++        payment_date=date.today(),
++        bank_account="1002",
++        approved_by="approver",
++        created_by="maker",
++        invoice_ids=["inv-1"],
++        journal_entry_id=None,
++        executed_at=None,
++        extra={},
++    )
++    item = SimpleNamespace(invoice_id="inv-1", amount_aed=500.0, vendor_name="V")
++
++    db = MagicMock()
++    q = MagicMock()
++    q.filter.return_value = q
++    q.all.return_value = [item]
++    q.first.return_value = None
++    db.query.return_value = q
++
++    monkeypatch.setattr(payrun, "ensure_payment_runs_table", lambda: None)
++    monkeypatch.setattr(
++        payrun,
++        "_mark_invoice_payment_status",
++        lambda **_kw: (_ for _ in ()).throw(RuntimeError("supabase unavailable")),
++    )
++    monkeypatch.setattr(
++        "app.services.ap_settlement_service.settle_ap_invoice",
++        lambda *a, **k: {
++            "ok": True,
++            "journal_entry_id": "je-sync",
++            "amount": 500.0,
++            "fully_settled": True,
++            "bank_account_code": "1002",
++        },
++    )
++
++    out = payrun.execute_run(db, run)
++    assert out.status == "executed_sync_pending"
++    assert out.extra["sync_status"] == "failed_retryable"
++    assert out.extra["supabase_sync_failures"][0]["invoice_id"] == "inv-1"
++    assert out.extra["supabase_sync_failures"][0]["retryable"] is True
++    assert out.extra["settlements"]["inv-1"]["amount_settled"] == 500.0
++
++
++def test_payment_run_partial_abort_records_progress(monkeypatch):
++    run = SimpleNamespace(
++        id="run-2",
++        run_number="PR-2026-002",
++        workspace_id="ws-a",
++        company_id="co-a",
++        status="approved",
++        payment_date=date.today(),
++        bank_account="1002",
++        approved_by="approver",
++        created_by="maker",
++        invoice_ids=["inv-ok", "inv-bad"],
++        journal_entry_id=None,
++        executed_at=None,
++        extra={},
++    )
++    items = [
++        SimpleNamespace(invoice_id="inv-ok", amount_aed=100.0, vendor_name="A"),
++        SimpleNamespace(invoice_id="inv-bad", amount_aed=200.0, vendor_name="B"),
++    ]
++    db = MagicMock()
++    q = MagicMock()
++    q.filter.return_value = q
++    q.all.return_value = items
++    q.first.return_value = None
++    db.query.return_value = q
++    monkeypatch.setattr(payrun, "ensure_payment_runs_table", lambda: None)
++
++    def settle_side(*_a, **kwargs):
++        if kwargs.get("invoice_id") == "inv-bad":
++            raise settle.ApSettlementError("SUPPORTING_AP_MISSING", "missing")
++        return {
++            "ok": True,
++            "journal_entry_id": "je-ok",
++            "amount": 100.0,
++            "fully_settled": True,
++            "bank_account_code": "1002",
++        }
++
++    monkeypatch.setattr(
++        "app.services.ap_settlement_service.settle_ap_invoice",
++        settle_side,
++    )
++    monkeypatch.setattr(
++        "app.services.ap_settlement_service.ApSettlementError",
++        settle.ApSettlementError,
++    )
++
++    monkeypatch.setattr(
++        payrun, "_mark_invoice_payment_status", lambda **_kw: {"ok": True, "rows": 1}
++    )
++
++    with pytest.raises(ValueError) as ei:
++        payrun.execute_run(db, run)
++    assert "SUPPORTING_AP_MISSING" in str(ei.value)
++    assert run.status == "execute_aborted"
++    assert run.extra.get("execute_aborted", {}).get("invoice_id") == "inv-bad"
++    assert run.extra.get("settlement_journal_entry_ids") == ["je-ok"]
++    assert run.extra["settlements"]["inv-ok"]["amount_settled"] == 100.0
++
++    # Bank file must be blocked — must not export original amounts for both invoices.
++    with pytest.raises(ValueError) as bank_ei:
++        payrun.build_bank_file_csv(db, run)
++    assert "execute_aborted" in str(bank_ei.value).lower() or "blocked" in str(bank_ei.value).lower()
++
++
++def test_remittance_and_bank_use_settled_not_invoice_gross():
++    """Invoice gross 1000, actual settlement 600 — exports must show 600 paid."""
++    run = SimpleNamespace(
++        id="run-remit",
++        run_number="PR-2026-003",
++        status="executed",
++        executed_at=None,
++        workspace_id="ws-a",
++        company_id="co-a",
++        extra={
++            "line_details": {
++                "inv-9": {
++                    "invoice_number": "SUP-INV-9",
++                    "net_amount": 952.38,
++                    "vat_amount": 47.62,
++                    "gross_amount": 1000.0,
++                    "vendor_name": "Vendor Nine",
++                }
++            },
++            "settlements": {
++                "inv-9": {
++                    "amount_settled": 600.0,
++                    "fully_settled": True,
++                    "journal_entry_id": "je-600",
++                }
++            },
++        },
++    )
++    item = SimpleNamespace(invoice_id="inv-9", amount_aed=1000.0, vendor_name="Vendor Nine")
++    db = MagicMock()
++    q = MagicMock()
++    q.filter.return_value = q
++    q.all.return_value = [item]
++    db.query.return_value = q
++
++    remit = payrun.build_remittance_csv(db, run)
++    header = remit.splitlines()[0]
++    row = remit.splitlines()[1]
++    assert "invoice_gross_amount" in header
++    assert "amount_paid" in header
++    assert "SUP-INV-9" in row
++    assert "1000.00" in row  # invoice gross retained
++    assert "600.00" in row  # amount paid = settled
++
++    from unittest.mock import patch
++
++    with patch.object(payrun, "vendor_iban_map", return_value={}):
++        bank = payrun.build_bank_file_csv(db, run)
++    bank_row = bank.splitlines()[1]
++    assert "600.00" in bank_row
++    assert "1000.00" not in bank_row
++
++
++def test_mark_invoice_payment_status_zero_rows_fails(monkeypatch):
++    class _Res:
++        def __init__(self, data):
++            self.data = data
++
++    class _Q:
++        def __init__(self):
++            self._filters = {}
++
++        def update(self, *_a, **_k):
++            return self
++
++        def eq(self, k, v):
++            self._filters[k] = v
++            return self
++
++        def select(self, *_a, **_k):
++            return self
++
++        def execute(self):
++            return _Res([])
++
++    class _SB:
++        def table(self, *_a, **_k):
++            return _Q()
++
++    monkeypatch.setattr("app.core.supabase.get_supabase", lambda: _SB())
++    with pytest.raises(payrun.SupabaseSyncUpdateError) as ei:
++        payrun._mark_invoice_payment_status(
++            invoice_id="inv-z",
++            company_id="co-a",
++            workspace_id="ws-a",
++            payload={"payment_status": "paid"},
++        )
++    assert ei.value.code == "SYNC_ZERO_ROWS"
++
++
++def test_mark_invoice_payment_status_one_row_ok(monkeypatch):
++    class _Res:
++        def __init__(self, data):
++            self.data = data
++
++    class _Q:
++        def update(self, *_a, **_k):
++            return self
++
++        def eq(self, *_a, **_k):
++            return self
++
++        def select(self, *_a, **_k):
++            return self
++
++        def execute(self):
++            return _Res([{"id": "inv-1"}])
++
++    class _SB:
++        def table(self, *_a, **_k):
++            return _Q()
++
++    monkeypatch.setattr("app.core.supabase.get_supabase", lambda: _SB())
++    out = payrun._mark_invoice_payment_status(
++        invoice_id="inv-1",
++        company_id="co-a",
++        workspace_id="ws-a",
++        payload={"payment_status": "paid"},
++    )
++    assert out["rows"] == 1
++
++
++def test_mark_invoice_payment_status_multiple_rows_fails(monkeypatch):
++    class _Res:
++        def __init__(self, data):
++            self.data = data
++
++    class _Q:
++        def update(self, *_a, **_k):
++            return self
++
++        def eq(self, *_a, **_k):
++            return self
++
++        def select(self, *_a, **_k):
++            return self
++
++        def execute(self):
++            return _Res([{"id": "a"}, {"id": "b"}])
++
++    class _SB:
++        def table(self, *_a, **_k):
++            return _Q()
++
++    monkeypatch.setattr("app.core.supabase.get_supabase", lambda: _SB())
++    with pytest.raises(payrun.SupabaseSyncUpdateError) as ei:
++        payrun._mark_invoice_payment_status(
++            invoice_id="inv-m",
++            company_id="co-a",
++            workspace_id="ws-a",
++            payload={"payment_status": "paid"},
++        )
++    assert ei.value.code == "SYNC_MULTIPLE_ROWS"
++
++
++def test_mark_zero_workspace_rows_does_not_company_only_fallback(monkeypatch):
++    """Cross-workspace safety: zero rows on workspace filter must not update via company-only."""
++    class _Res:
++        def __init__(self, data):
++            self.data = data
++
++    update_scopes: list[set[str]] = []
++
++    class _Q:
++        def __init__(self):
++            self._filters: dict[str, str] = {}
++            self._is_update = False
++
++        def update(self, *_a, **_k):
++            self._is_update = True
++            self._filters = {}
++            return self
++
++        def select(self, *_a, **_k):
++            return self
++
++        def eq(self, k, v):
++            self._filters[k] = v
++            return self
++
++        def limit(self, *_a, **_k):
++            return self
++
++        def execute(self):
++            if self._is_update:
++                update_scopes.append(set(self._filters.keys()))
++                # Workspace-filtered update matches nothing (invoice is on another workspace).
++                # Company-only would wrongly match — that path must never run.
++                if "workspace_id" in self._filters:
++                    return _Res([])
++                return _Res([{"id": "inv-cross"}])
++            return _Res(
++                [
++                    {
++                        "id": "inv-cross",
++                        "company_id": "co-a",
++                        "workspace_id": "ws-b",
++                    }
++                ]
++            )
++
++    class _SB:
++        def table(self, *_a, **_k):
++            return _Q()
++
++    monkeypatch.setattr("app.core.supabase.get_supabase", lambda: _SB())
++    with pytest.raises(payrun.SupabaseSyncUpdateError) as ei:
++        payrun._mark_invoice_payment_status(
++            invoice_id="inv-cross",
++            company_id="co-a",
++            workspace_id="ws-a",
++            payload={"payment_status": "paid"},
++        )
++    assert ei.value.code == "SYNC_ZERO_ROWS"
++    assert len(update_scopes) == 1
++    assert "workspace_id" in update_scopes[0]
++    assert update_scopes[0] == {"id", "company_id", "workspace_id"}
++
++
++def test_mark_missing_workspace_column_rejects_cross_workspace_invoice(monkeypatch):
++    """Schema without workspace_id column: ownership check must fail closed on mismatch."""
++    class _Res:
++        def __init__(self, data):
++            self.data = data
++
++    updated = {"n": 0}
++
++    class _Q:
++        def __init__(self):
++            self._filters = {}
++            self._is_update = False
++
++        def update(self, *_a, **_k):
++            self._is_update = True
++            return self
++
++        def select(self, *_a, **_k):
++            return self
++
++        def eq(self, k, v):
++            self._filters[k] = v
++            return self
++
++        def limit(self, *_a, **_k):
++            return self
++
++        def execute(self):
++            if self._is_update and "workspace_id" in self._filters:
++                raise RuntimeError("Could not find the 'workspace_id' column of 'invoices'")
++            if self._is_update:
++                updated["n"] += 1
++                return _Res([{"id": "inv-x"}])
++            # Ownership fetch — invoice belongs to ws-b
++            return _Res(
++                [{"id": "inv-x", "company_id": "co-a", "workspace_id": "ws-b"}]
++            )
++
++    class _SB:
++        def table(self, *_a, **_k):
++            return _Q()
++
++    monkeypatch.setattr("app.core.supabase.get_supabase", lambda: _SB())
++    with pytest.raises(payrun.SupabaseSyncUpdateError) as ei:
++        payrun._mark_invoice_payment_status(
++            invoice_id="inv-x",
++            company_id="co-a",
++            workspace_id="ws-a",
++            payload={"payment_status": "paid"},
++        )
++    assert ei.value.code == "SYNC_WORKSPACE_MISMATCH"
++    assert updated["n"] == 0
++
++
++def test_retry_sync_retains_failure_on_zero_rows(monkeypatch):
++    run = SimpleNamespace(
++        id="run-z",
++        run_number="PR-Z",
++        workspace_id="ws-a",
++        company_id="co-a",
++        status="executed_sync_pending",
++        extra={
++            "settlements": {"inv-1": {"amount_settled": 50.0, "fully_settled": True}},
++            "supabase_sync_failures": [
++                {
++                    "invoice_id": "inv-1",
++                    "retryable": True,
++                    "fully_settled": True,
++                    "target_payment_status": "paid",
++                }
++            ],
++            "sync_status": "failed_retryable",
++        },
++    )
++    db = MagicMock()
++    monkeypatch.setattr(payrun, "ensure_payment_runs_table", lambda: None)
++
++    def zero(**_kw):
++        raise payrun.SupabaseSyncUpdateError("SYNC_ZERO_ROWS", "zero")
++
++    monkeypatch.setattr(payrun, "_mark_invoice_payment_status", zero)
++    out = payrun.retry_supabase_sync(db, run)
++    assert out.status == "executed_sync_pending"
++    assert out.extra["sync_status"] == "failed_retryable"
++    assert out.extra["supabase_sync_failures"][0]["invoice_id"] == "inv-1"
++
++
++def test_retry_supabase_sync_no_second_je(monkeypatch):
++    run = SimpleNamespace(
++        id="run-retry",
++        run_number="PR-2026-R",
++        workspace_id="ws-a",
++        company_id="co-a",
++        status="executed_sync_pending",
++        extra={
++            "settlements": {
++                "inv-1": {
++                    "amount_settled": 500.0,
++                    "fully_settled": True,
++                    "journal_entry_id": "je-existing",
++                }
++            },
++            "supabase_sync_failures": [
++                {
++                    "invoice_id": "inv-1",
++                    "error": "timeout",
++                    "retryable": True,
++                    "fully_settled": True,
++                    "target_payment_status": "paid",
++                    "journal_entry_id": "je-existing",
++                }
++            ],
++            "sync_status": "failed_retryable",
++        },
++    )
++    db = MagicMock()
++    q = MagicMock()
++    q.filter.return_value = q
++    q.first.return_value = None
++    db.query.return_value = q
++    monkeypatch.setattr(payrun, "ensure_payment_runs_table", lambda: None)
++    settle_calls = {"n": 0}
++
++    def no_settle(*_a, **_k):
++        settle_calls["n"] += 1
++        raise AssertionError("retry must not settle again")
++
++    monkeypatch.setattr("app.services.ap_settlement_service.settle_ap_invoice", no_settle)
++    monkeypatch.setattr(
++        payrun,
++        "_mark_invoice_payment_status",
++        lambda **_kw: None,
++    )
++    out = payrun.retry_supabase_sync(db, run)
++    assert settle_calls["n"] == 0
++    assert out.status == "executed"
++    assert out.extra["sync_status"] == "ok"
++    assert out.extra["sync_retry_attempts"]
++
++
++def test_execute_run_passes_amount_none(monkeypatch):
++    """Payment-run must not pass original item amount into settlement."""
++    run = SimpleNamespace(
++        id="run-3",
++        run_number="PR-2026-004",
++        workspace_id="ws-a",
++        company_id="co-a",
++        status="approved",
++        payment_date=date.today(),
++        bank_account="1002",
++        approved_by="a",
++        created_by="m",
++        invoice_ids=["inv-amt"],
++        journal_entry_id=None,
++        executed_at=None,
++        extra={},
++    )
++    item = SimpleNamespace(invoice_id="inv-amt", amount_aed=1000.0, vendor_name="V")
++    db = MagicMock()
++    q = MagicMock()
++    q.filter.return_value = q
++    q.all.return_value = [item]
++    q.first.return_value = None
++    db.query.return_value = q
++    monkeypatch.setattr(payrun, "ensure_payment_runs_table", lambda: None)
++    seen = {}
++
++    def capture(*_a, **kwargs):
++        seen.update(kwargs)
++        return {
++            "ok": True,
++            "journal_entry_id": "je-a",
++            "amount": 600.0,
++            "fully_settled": True,
++        }
++
++    monkeypatch.setattr("app.services.ap_settlement_service.settle_ap_invoice", capture)
++    monkeypatch.setattr(payrun, "_mark_invoice_payment_status", lambda **_kw: None)
++    out = payrun.execute_run(db, run)
++    assert seen.get("amount") is None
++    assert seen.get("bank_account_code") == "1002"
++    assert out.status == "executed"
++    assert out.extra["settlements"]["inv-amt"]["amount_settled"] == 600.0
+diff --git a/frontend/src/components/ap-invoice/InvoiceDetailModal.tsx b/frontend/src/components/ap-invoice/InvoiceDetailModal.tsx
+index 8cde095..9a4c1c4 100644
+--- a/frontend/src/components/ap-invoice/InvoiceDetailModal.tsx
++++ b/frontend/src/components/ap-invoice/InvoiceDetailModal.tsx
+@@ -1234,18 +1234,48 @@ export function InvoiceDetailModal({
+         setPaymentProofUploading(false);
+       }
+ 
++      // Slice 1: settlement JE first — never mark Paid if GL settle fails.
++      const {
++        settleApInvoice,
++        mapPaymentBankSelectionToGlCode,
++        apSettlementBankLabel,
++      } = await import('../../lib/ap-invoice/paymentService');
++      const companyIdForLog = invoice.company_id ?? company.id;
++      if (!companyIdForLog) {
++        throw new Error('Missing company_id on invoice; cannot settle or append payment_log.');
++      }
++      // Map UI bank → approved GL leaf before settle (unknown selection fails closed).
++      const bankSelection = markPaidForm.payment_bank.trim();
++      const bankAccountCode = mapPaymentBankSelectionToGlCode(bankSelection || null);
++      const paymentBankLabel =
++        (bankAccountCode && apSettlementBankLabel(bankAccountCode)) || bankSelection || null;
++      // Settle current outstanding only — never resubmit original invoice total.
++      const settle = await settleApInvoice({
++        invoiceId: invoice.id,
++        companyId: companyIdForLog,
++        paymentReference: utrTrim || `mark-paid:${invoice.id}`,
++        paymentDate: payDate,
++        idempotencyKey: utrTrim || `mark-paid:${invoice.id}`,
++        bankAccountCode,
++        paymentBank: bankSelection || null,
++      });
++      if (!settle.ok) {
++        throw new Error(settle.message || 'Settlement journal was not posted');
++      }
++
++      const fullySettled = settle.fully_settled === true;
+       const { error: upErr } = await supabase
+         .from('invoices')
+         .update({
+-          status: 'Paid',
+-          payment_status: 'paid',
+-          paid_at: now,
++          status: fullySettled ? 'Paid' : invoice.status,
++          payment_status: fullySettled ? 'paid' : 'partial',
++          paid_at: fullySettled ? now : null,
+           utr_number: utrTrim || null,
+           payment_method: markPaidForm.payment_method || null,
+           payment_date: payDate,
+-          payment_bank: markPaidForm.payment_bank.trim() || null,
++          payment_bank: paymentBankLabel,
+           payment_note: markPaidForm.payment_note.trim() || null,
+-          payment_reference: utrTrim || null,
++          payment_reference: utrTrim || settle.je_reference || null,
+           payment_proof_url: proofUrl,
+           updated_at: now,
+         })
+@@ -1253,23 +1283,17 @@ export function InvoiceDetailModal({
+ 
+       if (upErr) throw upErr;
+ 
+-      // Must match invoice tenant for payment_log RLS (company_id = get_effective_company_id()).
+-      const companyIdForLog = invoice.company_id ?? company.id;
+-      if (!companyIdForLog) {
+-        throw new Error('Missing company_id on invoice; cannot append payment_log.');
+-      }
+-
+       const { error: logErr } = await supabase.from('payment_log').insert({
+         company_id: companyIdForLog,
+         invoice_id: invoice.id,
+         invoice_number: invoice.invoice_number,
+         vendor_name: invoice.vendor_name,
+-        amount: invoice.total_amount,
++        amount: settle.amount ?? invoice.total_amount,
+         payment_method: markPaidForm.payment_method || null,
+         utr_number: utrTrim || null,
+         payment_date: payDate,
+-        payment_bank: markPaidForm.payment_bank.trim() || null,
+-        payment_note: markPaidForm.payment_note.trim() || null,
++        payment_bank: paymentBankLabel,
++        payment_note: markPaidForm.payment_note.trim() || settle.je_reference || null,
+         paid_by: email,
+       });
+       if (logErr) throw logErr;
+@@ -1290,11 +1314,17 @@ export function InvoiceDetailModal({
+         user_name: email || 'System User',
+       });
+ 
+-      void notifyVendorStatusByInvoiceId(invoice.id, 'Paid');
++      if (fullySettled) {
++        void notifyVendorStatusByInvoiceId(invoice.id, 'Paid');
++      }
+ 
+       toast({
+-        title: 'Payment recorded',
+-        description: utrTrim ? `UTR / reference: ${utrTrim}` : 'Invoice marked as paid.',
++        title: fullySettled ? 'Payment settled' : 'Partial settlement posted',
++        description: settle.je_reference
++          ? `JE ${settle.je_reference}${utrTrim ? ` · UTR ${utrTrim}` : ''}`
++          : utrTrim
++            ? `UTR / reference: ${utrTrim}`
++            : 'Settlement journal posted.',
+       });
+       setMarkPaidOpen(false);
+       setPaymentMetaFromLog({ paid_by: email });
+@@ -4040,13 +4070,31 @@ export function InvoiceDetailModal({
+           </div>
+           <div className="space-y-2">
+             <Label>
+-              Paying bank <span className="text-muted-foreground font-normal">(optional)</span>
++              Paying bank{' '}
++              <span className="text-muted-foreground font-normal">
++                (optional — blank defaults to ENBD 1002)
++              </span>
+             </Label>
+-            <Input
+-              placeholder="e.g. HDFC Bank"
+-              value={markPaidForm.payment_bank}
+-              onChange={(e) => setMarkPaidForm((s) => ({ ...s, payment_bank: e.target.value }))}
+-            />
++            <Select
++              value={markPaidForm.payment_bank || '__default__'}
++              onValueChange={(v) =>
++                setMarkPaidForm((s) => ({
++                  ...s,
++                  payment_bank: v === '__default__' ? '' : v,
++                }))
++              }
++            >
++              <SelectTrigger>
++                <SelectValue placeholder="Default: Cash at Bank - ENBD (1002)" />
++              </SelectTrigger>
++              <SelectContent>
++                <SelectItem value="__default__">Default: Cash at Bank - ENBD (1002)</SelectItem>
++                <SelectItem value="1001">1001 — Cash in Hand - AED</SelectItem>
++                <SelectItem value="1002">1002 — Cash at Bank - ENBD</SelectItem>
++                <SelectItem value="1003">1003 — Cash at Bank - FAB</SelectItem>
++                <SelectItem value="1004">1004 — Cash at Bank - ADCB</SelectItem>
++              </SelectContent>
++            </Select>
+           </div>
+           <div className="space-y-2">
+             <Label>
+diff --git a/frontend/src/lib/ap-invoice/paymentBankGl.ts b/frontend/src/lib/ap-invoice/paymentBankGl.ts
+new file mode 100644
+index 0000000..b5bde77
+--- /dev/null
++++ b/frontend/src/lib/ap-invoice/paymentBankGl.ts
+@@ -0,0 +1,99 @@
++/** Approved AP settlement cash leaves — must match backend APPROVED_CASH_LEAF_CODES. */
++export const AP_SETTLEMENT_CASH_LEAVES = [
++  { code: '1001', name: 'Cash in Hand - AED' },
++  { code: '1002', name: 'Cash at Bank - ENBD' },
++  { code: '1003', name: 'Cash at Bank - FAB' },
++  { code: '1004', name: 'Cash at Bank - ADCB' },
++] as const;
++
++export const DEFAULT_AP_SETTLEMENT_BANK_CODE = '1002';
++
++const _LEAF_BY_CODE = Object.fromEntries(
++  AP_SETTLEMENT_CASH_LEAVES.map((l) => [l.code, l.name]),
++) as Record<string, string>;
++
++/** Explicit UI / label aliases → GL leaf. Unknown values are never remapped to 1002. */
++const _BANK_SELECTION_ALIASES: Record<string, string> = {
++  '1001': '1001',
++  '1002': '1002',
++  '1003': '1003',
++  '1004': '1004',
++  'cash in hand - aed': '1001',
++  'cash in hand': '1001',
++  cash: '1001',
++  'cash at bank - enbd': '1002',
++  enbd: '1002',
++  'emirates nbd': '1002',
++  'cash at bank - fab': '1003',
++  fab: '1003',
++  'first abu dhabi': '1003',
++  'cash at bank - adcb': '1004',
++  adcb: '1004',
++};
++
++/**
++ * Map Mark Paid bank selection to an approved GL cash-leaf code.
++ * - Blank / unset → null (backend may default to 1002).
++ * - Known code or alias → that leaf code.
++ * - Anything else → throws (never silent fallback to 1002).
++ */
++export function mapPaymentBankSelectionToGlCode(
++  selection: string | null | undefined,
++): string | null {
++  const raw = (selection ?? '').trim();
++  if (!raw) return null;
++  const code = _BANK_SELECTION_ALIASES[raw.toLowerCase()] ?? _BANK_SELECTION_ALIASES[raw];
++  if (!code || !_LEAF_BY_CODE[code]) {
++    throw new Error(
++      `Paying bank "${raw}" is not mapped to an approved cash account ` +
++        `(use 1001–1004: Cash in Hand, ENBD, FAB, or ADCB).`,
++    );
++  }
++  return code;
++}
++
++export function apSettlementBankLabel(code: string | null | undefined): string | null {
++  const c = (code ?? '').trim();
++  return c ? _LEAF_BY_CODE[c] ?? null : null;
++}
++
++/** Resolve optional bank fields for the settle-invoice JSON body. */
++export function resolveSettleBankAccountCode(params: {
++  bankAccountCode?: string | null;
++  paymentBank?: string | null;
++}): string | undefined {
++  if (params.bankAccountCode != null && String(params.bankAccountCode).trim() !== '') {
++    return mapPaymentBankSelectionToGlCode(params.bankAccountCode) ?? undefined;
++  }
++  if (params.paymentBank != null && String(params.paymentBank).trim() !== '') {
++    return mapPaymentBankSelectionToGlCode(params.paymentBank) ?? undefined;
++  }
++  return undefined;
++}
++
++export function buildSettleInvoicePayload(params: {
++  invoiceId: string;
++  companyId: string;
++  workspaceId: string;
++  amount?: number;
++  paymentReference?: string;
++  paymentDate?: string;
++  idempotencyKey?: string;
++  bankAccountCode?: string | null;
++  paymentBank?: string | null;
++}): Record<string, unknown> {
++  const bank_account_code = resolveSettleBankAccountCode({
++    bankAccountCode: params.bankAccountCode,
++    paymentBank: params.paymentBank,
++  });
++  return {
++    invoice_id: params.invoiceId,
++    company_id: params.companyId,
++    workspace_id: params.workspaceId,
++    amount: params.amount,
++    payment_reference: params.paymentReference || undefined,
++    payment_date: params.paymentDate || undefined,
++    idempotency_key: params.idempotencyKey || params.paymentReference || undefined,
++    ...(bank_account_code ? { bank_account_code } : {}),
++  };
++}
+diff --git a/frontend/src/lib/ap-invoice/paymentBankMapping.test.ts b/frontend/src/lib/ap-invoice/paymentBankMapping.test.ts
+new file mode 100644
+index 0000000..692afe3
+--- /dev/null
++++ b/frontend/src/lib/ap-invoice/paymentBankMapping.test.ts
+@@ -0,0 +1,63 @@
++import { describe, expect, it } from 'vitest';
++import {
++  DEFAULT_AP_SETTLEMENT_BANK_CODE,
++  buildSettleInvoicePayload,
++  mapPaymentBankSelectionToGlCode,
++} from './paymentBankGl';
++
++describe('mapPaymentBankSelectionToGlCode', () => {
++  it('returns null for blank so backend may default to 1002', () => {
++    expect(mapPaymentBankSelectionToGlCode(null)).toBeNull();
++    expect(mapPaymentBankSelectionToGlCode('')).toBeNull();
++    expect(mapPaymentBankSelectionToGlCode('   ')).toBeNull();
++    expect(DEFAULT_AP_SETTLEMENT_BANK_CODE).toBe('1002');
++  });
++
++  it('maps approved leaf codes and known aliases', () => {
++    expect(mapPaymentBankSelectionToGlCode('1003')).toBe('1003');
++    expect(mapPaymentBankSelectionToGlCode('FAB')).toBe('1003');
++    expect(mapPaymentBankSelectionToGlCode('Cash at Bank - ADCB')).toBe('1004');
++    expect(mapPaymentBankSelectionToGlCode('ENBD')).toBe('1002');
++    expect(mapPaymentBankSelectionToGlCode('1001')).toBe('1001');
++  });
++
++  it('rejects unknown selections without silent 1002 fallback', () => {
++    expect(() => mapPaymentBankSelectionToGlCode('HDFC Bank')).toThrow(/not mapped/i);
++    expect(() => mapPaymentBankSelectionToGlCode('9999')).toThrow(/not mapped/i);
++    expect(() => mapPaymentBankSelectionToGlCode('1000')).toThrow(/not mapped/i);
++  });
++});
++
++describe('buildSettleInvoicePayload bank_account_code', () => {
++  it('includes selected bank_account_code 1003 for Mark Paid settle body', () => {
++    const body = buildSettleInvoicePayload({
++      invoiceId: 'inv-1',
++      companyId: 'co-1',
++      workspaceId: 'ws-1',
++      paymentBank: '1003',
++      idempotencyKey: 'k1',
++    });
++    expect(body.bank_account_code).toBe('1003');
++    expect(body.invoice_id).toBe('inv-1');
++  });
++
++  it('omits bank_account_code when no bank selected (backend default 1002)', () => {
++    const body = buildSettleInvoicePayload({
++      invoiceId: 'inv-2',
++      companyId: 'co-1',
++      workspaceId: 'ws-1',
++    });
++    expect(body.bank_account_code).toBeUndefined();
++  });
++
++  it('throws before building payload when payment bank is unmapped', () => {
++    expect(() =>
++      buildSettleInvoicePayload({
++        invoiceId: 'inv-3',
++        companyId: 'co-1',
++        workspaceId: 'ws-1',
++        paymentBank: 'HDFC Bank',
++      }),
++    ).toThrow(/not mapped/i);
++  });
++});
+diff --git a/frontend/src/lib/ap-invoice/paymentService.ts b/frontend/src/lib/ap-invoice/paymentService.ts
+index 82f054a..8a7447a 100644
+--- a/frontend/src/lib/ap-invoice/paymentService.ts
++++ b/frontend/src/lib/ap-invoice/paymentService.ts
+@@ -9,6 +9,8 @@ import {
+   isInvoiceOverdueByDate,
+   normalizedOpenPaymentStatus,
+ } from './paymentStatus';
++import { getStoredWorkspaceId, workspaceHeaders } from '../../services/workspaceService';
++import { getStoredAccessToken } from '../../utils/authToken';
+ 
+ export {
+   normalizedOpenPaymentStatus,
+@@ -18,6 +20,19 @@ export {
+   buildCashFlowWeeks,
+ } from './paymentStatus';
+ 
++const API_BASE = (import.meta.env.VITE_API_URL && String(import.meta.env.VITE_API_URL).trim()) || '';
++
++export {
++  AP_SETTLEMENT_CASH_LEAVES,
++  DEFAULT_AP_SETTLEMENT_BANK_CODE,
++  apSettlementBankLabel,
++  buildSettleInvoicePayload,
++  mapPaymentBankSelectionToGlCode,
++  resolveSettleBankAccountCode,
++} from './paymentBankGl';
++
++import { buildSettleInvoicePayload } from './paymentBankGl';
++
+ /** Mark selected invoices as scheduled for a given payment date */
+ export async function schedulePayments(invoiceIds: string[], paymentDate: string) {
+   if (!invoiceIds.length) return;
+@@ -35,28 +50,118 @@ export async function schedulePayments(invoiceIds: string[], paymentDate: string
+   });
+ }
+ 
+-/** Mark invoices as paid (updates workflow status + payment fields) */
++export type SettleApResult = {
++  ok: boolean;
++  duplicate?: boolean;
++  journal_entry_id?: string;
++  je_reference?: string;
++  amount?: number;
++  outstanding_after?: number | null;
++  fully_settled?: boolean;
++  message?: string;
++};
++
++/**
++ * Slice 1: post settlement JE (Dr 3001 / Cr bank) before any Paid status write.
++ * Fail-closed — do not mark Paid if this throws.
++ */
++export async function settleApInvoice(params: {
++  invoiceId: string;
++  companyId: string;
++  amount?: number;
++  paymentReference?: string;
++  paymentDate?: string;
++  idempotencyKey?: string;
++  /** Approved GL cash leaf (1001–1004). Omit/blank → backend defaults to 1002. */
++  bankAccountCode?: string | null;
++  /** UI selection (code or known label); mapped before send. Unknown → throw. */
++  paymentBank?: string | null;
++}): Promise<SettleApResult> {
++  const token = getStoredAccessToken();
++  const workspace_id =
++    localStorage.getItem('active_workspace_id') ||
++    getStoredWorkspaceId() ||
++    localStorage.getItem('gnanova_workspace_id') ||
++    '';
++  const body = buildSettleInvoicePayload({
++    invoiceId: params.invoiceId,
++    companyId: params.companyId,
++    workspaceId: workspace_id,
++    amount: params.amount,
++    paymentReference: params.paymentReference,
++    paymentDate: params.paymentDate,
++    idempotencyKey: params.idempotencyKey,
++    bankAccountCode: params.bankAccountCode,
++    paymentBank: params.paymentBank,
++  });
++  const res = await fetch(`${API_BASE}/api/uae/ap/settle-invoice`, {
++    method: 'POST',
++    headers: {
++      ...workspaceHeaders(token, { 'Content-Type': 'application/json' }),
++    },
++    credentials: 'include',
++    body: JSON.stringify(body),
++  });
++  const data = await res.json().catch(() => ({}));
++  if (!res.ok) {
++    const detail = data?.detail;
++    const msg =
++      typeof detail === 'string'
++        ? detail
++        : detail?.message || detail?.code || `Settlement failed (${res.status})`;
++    throw new Error(msg);
++  }
++  return data as SettleApResult;
++}
++
++/** Mark invoices as paid — settlement JE required first (Slice 1 gate). */
+ export async function markAsPaid(invoiceIds: string[], paymentReference: string) {
+   if (!invoiceIds.length) return;
++  const company = await getMyCompany();
++  if (!company?.id) {
++    throw new Error('Select a company before marking invoices paid.');
++  }
++
++  for (const id of invoiceIds) {
++    // Do not pass invoice total — backend settles current outstanding.
++    const settle = await settleApInvoice({
++      invoiceId: id,
++      companyId: company.id,
++      paymentReference,
++      idempotencyKey: paymentReference || `mark-paid:${id}`,
++    });
++    if (!settle.ok) {
++      throw new Error(settle.message || 'Settlement journal was not posted');
++    }
++    // Require explicit fully_settled === true (missing/undefined is NOT paid).
++    if (settle.fully_settled !== true) {
++      const { error: partialErr } = await supabase
++        .from('invoices')
++        .update({
++          payment_status: 'partial',
++          payment_reference: paymentReference,
++        })
++        .eq('id', id);
++      if (partialErr) throw partialErr;
++      continue;
++    }
++    const { error } = await supabase
++      .from('invoices')
++      .update({
++        payment_status: 'paid',
++        payment_reference: paymentReference,
++        paid_at: new Date().toISOString(),
++        status: 'Paid',
++      })
++      .eq('id', id);
++    if (error) throw error;
++    void notifyVendorStatusByInvoiceId(id, 'Paid');
++  }
+ 
+-  const { error } = await supabase
+-    .from('invoices')
+-    .update({
+-      payment_status: 'paid',
+-      payment_reference: paymentReference,
+-      paid_at: new Date().toISOString(),
+-      status: 'Paid',
+-    })
+-    .in('id', invoiceIds);
+-  if (error) throw error;
+   logAction('payment.marked_paid', 'invoice', null, getInvoiceflowWorkEmail(), {
+     invoiceIds,
+     paymentReference,
+   });
+-
+-  for (const id of invoiceIds) {
+-    void notifyVendorStatusByInvoiceId(id, 'Paid');
+-  }
+ }
+ 
+ /** Invoices in the payment queue: unpaid / overdue / scheduled, not fully paid in workflow */

@@ -244,6 +244,10 @@ def _create_table(engine, tbl, label: str = "Table") -> None:
 
 def _run_critical_migrations() -> None:
     """Ensure ALL tables exist by creating them individually. One failure never blocks others."""
+    from app.core.startup_guard import schema_mutation_decision, skip_unless_allowed
+
+    if not skip_unless_allowed(schema_mutation_decision(), "STARTUP SCHEMA MUTATION SKIPPED"):
+        return
     try:
         from app.core.database import engine as _engine, Base as _Base
         from sqlalchemy import text as _text
@@ -426,8 +430,11 @@ def _init_db_safe() -> None:
 
 def _seed_reference_data() -> None:
     from app.core.database import SessionLocal
+    from app.core.startup_guard import reference_seed_decision, skip_unless_allowed
     from app.seed.caro_2020_clauses import seed_caro_clauses
 
+    if not skip_unless_allowed(reference_seed_decision(), "REFERENCE SEED SKIPPED"):
+        return
     db = SessionLocal()
     try:
         seed_caro_clauses(db)

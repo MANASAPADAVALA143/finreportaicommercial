@@ -6,7 +6,6 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import String, cast
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -217,8 +216,7 @@ def list_workspace_users(
         raise HTTPException(status_code=403, detail="Workspace mismatch")
     rows = (
         db.query(WorkspaceMember, User)
-        # rbac_users.id is uuid on Postgres while workspace_members.user_id is varchar.
-        .join(User, cast(User.id, String) == WorkspaceMember.user_id)
+        .join(User, User.id == WorkspaceMember.user_id)
         .filter(WorkspaceMember.workspace_id == workspace_id)
         .all()
     )
@@ -258,7 +256,10 @@ def seed_abc_trading(
     db: Session = Depends(get_db),
     user: User = Depends(require_role(UserRole.super_admin, UserRole.cfo)),
 ) -> dict[str, Any]:
-    ws = seed_abc_trading_workspace(db, user)
+    try:
+        ws = seed_abc_trading_workspace(db, user)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     return {
         "workspace_id": ws.id,
         "name": ws.name,

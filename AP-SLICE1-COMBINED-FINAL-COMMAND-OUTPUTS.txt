@@ -1,0 +1,61 @@
+﻿AP Slice 1 — Combined final commit verification outputs
+Generated: 2026-12-14T19:19:43.2740347+05:30
+Range: dc947df..HEAD
+HEAD: a0a320a9dde5fad900d0d21a57b1fa2b4fbc187e
+Commits:
+a0a320a Fix Mark Paid to pass selected cash-leaf bank_account_code into AP settlement.
+d5ff377 Accept AP Slice 1 settlement: atomic JE + outstanding with PostgreSQL FOR UPDATE idempotency.
+dc947df Add M02.1 FP&A company/user scoped storage isolation.
+PATCH: AP-SLICE1-COMBINED-FINAL.patch
+PATCH_SHA256: 197F18FFBF1DC3A8672B97A4B9EDA2D29F3B7B2268B5091401FB5FFEC1C8344F
+PATCH_BYTES: 166749
+
+===== git log -3 --oneline =====
+a0a320a Fix Mark Paid to pass selected cash-leaf bank_account_code into AP settlement.
+d5ff377 Accept AP Slice 1 settlement: atomic JE + outstanding with PostgreSQL FOR UPDATE idempotency.
+dc947df Add M02.1 FP&A company/user scoped storage isolation.
+
+===== git status --short =====
+?? AP-SLICE1-BANK-FIX-EVIDENCE.md
+?? AP-SLICE1-BANK-FIX-FRONTEND-TEST-OUTPUT.txt
+?? AP-SLICE1-BANK-FIX-SUITE-OUTPUT.txt
+?? AP-SLICE1-BANK-FIX.patch
+?? AP-SLICE1-COMBINED-FINAL.patch
+?? AP-SLICE1-FINAL-ACCEPTANCE-PACKAGE.zip
+?? AP-SLICE1-FINAL-COMMIT-COMMAND-OUTPUTS.txt
+?? AP-SLICE1-FINAL-COMMIT.patch
+?? AP-SLICE1-IMPLEMENTATION-EVIDENCE.md
+?? AP-SLICE1-PERSISTED-JE-EVIDENCE.zip
+?? AP-SLICE1-PG-CONCURRENCY-EVIDENCE.zip
+?? AP-SLICE1-PG-CONCURRENCY-OUTPUT.txt
+?? AP-SLICE1-PG-FULL-SUITE-OUTPUT.txt
+?? AP-SLICE1-PG-PERSISTED-JE-OUTPUT.txt
+?? AP-SLICE1-REVIEW-MANIFEST.txt
+?? AP-SLICE1-REVIEW-PACKAGE.zip
+?? AP-SLICE1-TEST-OUTPUT.txt
+?? AP-SLICE1-WS-FALLBACK-FIX.zip
+?? ap-slice1-persisted-je-test.patch
+?? ap-slice1-review.patch
+
+===== git diff --stat dc947df..HEAD =====
+ backend/app/api/routes/ap_payment_run_routes.py    |   59 +-
+ backend/app/api/routes/ap_payment_runs_alias.py    |    1 +
+ backend/app/api/routes/uae_accounting.py           |   75 +
+ backend/app/models/ap_payment_run.py               |    2 +-
+ backend/app/services/ai_close/ap_agent.py          |    4 +-
+ backend/app/services/ap_payment_run_service.py     |  803 +++++++++--
+ backend/app/services/ap_settlement_service.py      |  769 ++++++++++
+ backend/app/services/uae_controls_service.py       |    2 +-
+ backend/tests/test_ap_slice1_pg_concurrency.py     |  493 +++++++
+ backend/tests/test_ap_slice1_settlement.py         | 1487 ++++++++++++++++++++
+ .../components/ap-invoice/InvoiceDetailModal.tsx   |   94 +-
+ frontend/src/lib/ap-invoice/paymentBankGl.ts       |   99 ++
+ .../src/lib/ap-invoice/paymentBankMapping.test.ts  |   63 +
+ frontend/src/lib/ap-invoice/paymentService.ts      |  135 +-
+ 14 files changed, 3914 insertions(+), 172 deletions(-)
+
+===== git diff dc947df..HEAD --check =====
+
+(exit=0; no whitespace errors)
+
+Governance: no push/merge/deploy

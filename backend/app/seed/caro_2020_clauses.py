@@ -284,6 +284,10 @@ CLAUSES: list[dict[str, str]] = [
 
 def seed_caro_clauses(db: Session) -> None:
     """Insert missing clauses and refresh wording of existing ones, matched by clause number."""
+    from app.core.startup_guard import reference_seed_decision, skip_unless_allowed
+
+    if not skip_unless_allowed(reference_seed_decision(), "REFERENCE SEED SKIPPED"):
+        return
     existing = {c.clause_no: c for c in db.query(AuditCaroClause).all()}
     changed = False
     for order, data in enumerate(CLAUSES, start=1):

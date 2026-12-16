@@ -123,8 +123,11 @@ def _patch_auth() -> None:
 def _run_migrations() -> None:
     _alias_ported_orm_modules()
     _ensure_database_url()
+    from app.core.startup_guard import schema_mutation_decision, skip_unless_allowed
     from database import engine, Base  # noqa: WPS433
 
+    if not skip_unless_allowed(schema_mutation_decision(), "STARTUP SCHEMA MUTATION SKIPPED"):
+        return
     try:
         Base.metadata.create_all(bind=engine)
     except Exception:

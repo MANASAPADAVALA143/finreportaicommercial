@@ -1,0 +1,64 @@
+﻿AP Slice 1 — Final commit baseline review outputs
+Generated: 2026-12-14T18:34:27.8342399+05:30
+Candidate: d5ff37768abd360ad7e98076bd9a0c94074911b9
+Patch: AP-SLICE1-FINAL-COMMIT.patch
+PATCH_SHA256: 3D90E2CC1AF28155ABD596C2E0B2F1D8612C52E92382AC6FDAF97A019BEBF148
+
+===== git status --short =====
+?? AP-SLICE1-FINAL-ACCEPTANCE-PACKAGE.zip
+?? AP-SLICE1-FINAL-COMMIT.patch
+?? AP-SLICE1-IMPLEMENTATION-EVIDENCE.md
+?? AP-SLICE1-PERSISTED-JE-EVIDENCE.zip
+?? AP-SLICE1-PG-CONCURRENCY-EVIDENCE.zip
+?? AP-SLICE1-PG-CONCURRENCY-OUTPUT.txt
+?? AP-SLICE1-PG-FULL-SUITE-OUTPUT.txt
+?? AP-SLICE1-PG-PERSISTED-JE-OUTPUT.txt
+?? AP-SLICE1-REVIEW-MANIFEST.txt
+?? AP-SLICE1-REVIEW-PACKAGE.zip
+?? AP-SLICE1-TEST-OUTPUT.txt
+?? AP-SLICE1-WS-FALLBACK-FIX.zip
+?? ap-slice1-persisted-je-test.patch
+?? ap-slice1-review.patch
+
+===== git show --stat --oneline d5ff377 =====
+d5ff377 Accept AP Slice 1 settlement: atomic JE + outstanding with PostgreSQL FOR UPDATE idempotency.
+ backend/app/api/routes/ap_payment_run_routes.py    |   59 +-
+ backend/app/api/routes/ap_payment_runs_alias.py    |    1 +
+ backend/app/api/routes/uae_accounting.py           |   75 ++
+ backend/app/models/ap_payment_run.py               |    2 +-
+ backend/app/services/ai_close/ap_agent.py          |    4 +-
+ backend/app/services/ap_payment_run_service.py     |  803 +++++++++--
+ backend/app/services/ap_settlement_service.py      |  769 +++++++++++
+ backend/app/services/uae_controls_service.py       |    2 +-
+ backend/tests/test_ap_slice1_pg_concurrency.py     |  493 +++++++
+ backend/tests/test_ap_slice1_settlement.py         | 1414 ++++++++++++++++++++
+ .../components/ap-invoice/InvoiceDetailModal.tsx   |   49 +-
+ frontend/src/lib/ap-invoice/paymentService.ts      |  117 +-
+ 12 files changed, 3624 insertions(+), 164 deletions(-)
+
+===== git diff d5ff377^ d5ff377 --check =====
+
+(exit=0; no whitespace errors)
+
+===== git diff --name-status d5ff377^ d5ff377 =====
+M	backend/app/api/routes/ap_payment_run_routes.py
+M	backend/app/api/routes/ap_payment_runs_alias.py
+M	backend/app/api/routes/uae_accounting.py
+M	backend/app/models/ap_payment_run.py
+M	backend/app/services/ai_close/ap_agent.py
+M	backend/app/services/ap_payment_run_service.py
+A	backend/app/services/ap_settlement_service.py
+M	backend/app/services/uae_controls_service.py
+A	backend/tests/test_ap_slice1_pg_concurrency.py
+A	backend/tests/test_ap_slice1_settlement.py
+M	frontend/src/components/ap-invoice/InvoiceDetailModal.tsx
+M	frontend/src/lib/ap-invoice/paymentService.ts
+
+===== git rev-parse d5ff377^ =====
+dc947df9bb206bb8f7d860eaa885525b75250b17
+
+===== git rev-parse origin/master =====
+dc947df9bb206bb8f7d860eaa885525b75250b17
+
+Baseline match: d5ff377^ == origin/master == dc947df9bb206bb8f7d860eaa885525b75250b17
+Governance: no push/merge/deploy

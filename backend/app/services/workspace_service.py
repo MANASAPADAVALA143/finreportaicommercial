@@ -233,6 +233,12 @@ def add_workspace_member(
 
 def seed_abc_trading_workspace(db: Session, owner_user: User) -> Workspace:
     """Seed ABC Trading LLC with demo accounting data."""
+    from app.services.auth_service import demo_seed_decision
+
+    allowed, reason = demo_seed_decision()
+    if not allowed:
+        raise PermissionError(f"DEMO SEED BLOCKED: {reason}")
+
     existing = db.query(Workspace).filter(Workspace.name == "ABC Trading LLC").first()
     if existing:
         return existing
