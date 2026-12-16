@@ -18,7 +18,7 @@ import {
 } from '../../lib/ap-invoice/workspaceCompanySync';
 import { getStoredWorkspaceId } from '../../services/workspaceService';
 import {
-  LayoutDashboard, FileText, Upload, CheckCircle, Users,
+  LayoutDashboard, FileText, Upload, CheckCircle, CheckCircle2, Users,
   ShoppingCart, Package, ListTodo, TrendingUp,   Landmark,
   Receipt, CalendarDays, BookOpen, Link2, Settings,
   BarChart3, Mail, AlertTriangle, ClipboardList, Building,
@@ -63,7 +63,8 @@ function useNavSections(isUAE: boolean, costCenterLabel: string, apLabel: string
       items: [
         { to: '/ap-invoices/aging',        label: 'AP Aging',             icon: TrendingUp },
         { to: '/ap-invoices/payment-run',  label: 'Payment Runs',         icon: Banknote },
-        { to: '/ap-invoices/bank-recon',   label: 'Bank Recon',           icon: Landmark },
+        { to: '/ap-invoices/bank-recon',    label: 'Bank Recon',           icon: Landmark },
+        { to: '/ap-invoices/control-recon', label: 'AP Control Recon',     icon: CheckCircle },
         { to: '/ap-invoices/gst-recon',    label: isUAE ? 'VAT Recon' : 'GST Recon', icon: Receipt },
         { to: '/ap-invoices/calendar',     label: 'Payment Calendar',     icon: CalendarDays },
         { to: '/ap-invoices/gl-accounts',  label: 'GL Accounts',          icon: BookOpen },

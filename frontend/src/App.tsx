@@ -435,6 +435,7 @@ const APActionQueue     = namedLazy(() => import('./pages/ap-invoices/ActionQueu
 const APAgingReport     = safeLazy(() => import('./pages/ap-invoices/ApAging'));
 const APBankRecon       = namedLazy(() => import('./pages/ap-invoices/BankRecon'), 'BankRecon');
 const APGSTRecon        = namedLazy(() => import('./pages/ap-invoices/GstRecon'), 'GstRecon');
+const APControlRecon    = namedLazy(() => import('./pages/ap-invoices/APControlRecon'), 'APControlRecon');
 const APCalendar        = namedLazy(() => import('./pages/ap-invoices/PaymentCalendar'), 'PaymentCalendar');
 const APGLAccounts      = namedLazy(() => import('./pages/ap-invoices/GLAccounts'), 'GLAccounts');
 const APIntegrations    = safeLazy(() => import('./pages/ap-invoices/APIntegrations'));
@@ -703,8 +704,9 @@ function App() {
                   <Route path="grn"          element={<APGoodsReceipts />} />
                   <Route path="vendors"      element={<APVendors />} />
                   <Route path="aging"        element={<APAgingReport />} />
-                  <Route path="bank-recon"   element={<APBankRecon />} />
-                  <Route path="gst-recon"    element={<APGSTRecon />} />
+                  <Route path="bank-recon"     element={<APBankRecon />} />
+                  <Route path="gst-recon"      element={<APGSTRecon />} />
+                  <Route path="control-recon"  element={<APControlRecon />} />
                   <Route path="calendar"     element={<APCalendar />} />
                   <Route path="gl-accounts"  element={<APGLAccounts />} />
                   <Route path="integrations"   element={<APIntegrations />} />
