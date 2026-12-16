@@ -577,6 +577,88 @@ export const predictPayments = (body: { company_id: string; invoice_id?: string;
     workspace_id: body.workspace_id ?? localStorage.getItem('gnanova_workspace_id'),
   });
 
+// ── Cash Application ─────────────────────────────────────────────────────────
+
+export interface UnallocatedReceiptPayload {
+  company_id: string;
+  customer_id: string;
+  amount: number;
+  payment_date: string;
+  bank_account_code?: string;
+  reference?: string;
+  idempotency_key?: string;
+}
+
+export interface AllocationItem {
+  invoice_id: string;
+  amount: number;
+  idempotency_key?: string;
+  notes?: string;
+}
+
+export interface ApplyCashPayload {
+  company_id: string;
+  receipt_je_id: string;
+  allocation_date: string;
+  allocations: AllocationItem[];
+}
+
+export interface AllocationResult {
+  invoice_id: string;
+  invoice_number?: string;
+  allocated: number;
+  outstanding_after?: number;
+  status?: string;
+  idempotent_replay: boolean;
+  allocation_id: string;
+}
+
+export interface ApplyCashResult {
+  ok: boolean;
+  receipt_je_id: string;
+  receipt_total: number;
+  allocated_this_call: number;
+  unallocated_remaining: number;
+  allocations: AllocationResult[];
+}
+
+export interface ReceiptSummary {
+  receipt_je_id: string;
+  receipt_total: number;
+  allocated: number;
+  unallocated: number;
+  allocations: Array<{
+    id: string;
+    receipt_je_id: string;
+    invoice_id: string;
+    allocated_amount: number;
+    allocation_date: string | null;
+    reference: string | null;
+    created_at: string | null;
+    created_by: string | null;
+  }>;
+}
+
+export const postUnallocatedReceipt = (body: UnallocatedReceiptPayload) =>
+  post<{ ok: boolean; receipt_je_id: string; unallocated_amount: number; idempotent_replay: boolean }>(
+    '/receipts',
+    { ...body, workspace_id: body.company_id ? undefined : localStorage.getItem('gnanova_workspace_id') },
+  );
+
+export const applyCash = (body: ApplyCashPayload) =>
+  post<ApplyCashResult>(
+    '/apply-cash',
+    { ...body, workspace_id: localStorage.getItem('gnanova_workspace_id') },
+  );
+
+export const getReceiptSummary = (receiptJeId: string, companyId?: string) =>
+  get<ReceiptSummary>(`/receipts/${receiptJeId}/summary`, companyId ? { company_id: companyId } : {});
+
+export const listCashAllocations = (params: { company_id?: string; receipt_je_id?: string; invoice_id?: string; limit?: number }) =>
+  get<{ allocations: ReceiptSummary['allocations'] }>('/allocations', Object.fromEntries(
+    Object.entries(params).filter(([, v]) => v != null).map(([k, v]) => [k, String(v)]),
+  ));
+
 export async function downloadARPdf(invoiceId: string, filename: string): Promise<void> {
   const res = await fetch(`${BASE}/invoices/${invoiceId}/pdf`, { headers: hdrs(), credentials: 'include' });
   if (!res.ok) throw new Error(await res.text());

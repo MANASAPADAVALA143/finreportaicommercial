@@ -382,3 +382,33 @@ class UAEPeriodClose(Base):
     audit_trail_exported = Column(Boolean, default=False)
     closed_at               = Column(DateTime)
     created_at              = Column(DateTime, default=datetime.utcnow)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CASH ALLOCATIONS  (AR — multi-invoice receipt application)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class UAECashAllocation(Base):
+    """Links a posted AR receipt JE to one or more sales invoices.
+
+    One receipt may be allocated across multiple invoices (or partially to one).
+    The receipt JE (DR bank / CR 1100) is posted once; allocations track how the
+    1100 credit is consumed against individual invoice outstanding balances.
+    """
+    __tablename__ = "uae_cash_allocations"
+
+    id               = Column(String(36), primary_key=True, default=_uuid)
+    tenant_id        = Column(String(36), nullable=False, index=True)
+    company_id       = Column(String(36), nullable=True, index=True)
+    receipt_je_id    = Column(String(36), ForeignKey("uae_journal_entries.id"), nullable=False, index=True)
+    invoice_id       = Column(String(36), ForeignKey("uae_sales_invoices.id"), nullable=False, index=True)
+    allocated_amount = Column(Numeric(15, 2), nullable=False)
+    allocation_date  = Column(Date, nullable=False)
+    reference        = Column(String(200), nullable=True)
+    idempotency_key  = Column(String(200), nullable=True)
+    created_at       = Column(DateTime, default=datetime.utcnow)
+    created_by       = Column(String(200), nullable=True)
+    notes            = Column(Text, nullable=True)
+
+    receipt_je = relationship("UAEJournalEntry", foreign_keys=[receipt_je_id])
+    invoice    = relationship("UAESalesInvoice", foreign_keys=[invoice_id])

@@ -41,6 +41,13 @@ from app.services.ar_sales_invoice_service import (
     next_invoice_number,
 )
 from app.services.ar_receipt_service import ReceiptValidationError, record_ar_receipt
+from app.services.ar_cash_application_service import (
+    CashApplicationError,
+    apply_cash,
+    list_allocations,
+    post_unallocated_receipt,
+    receipt_summary,
+)
 from app.services.ar_aging_service import compute_ar_aging
 from app.services.ar_customer_risk_service import compute_customer_risk, filter_by_risk_tier
 from app.services.dunning_service import get_dunning_history, get_dunning_templates, run_dunning as run_dunning_service
@@ -1178,3 +1185,117 @@ def create_credit_note_for_invoice(
     if not result.get("ok"):
         raise HTTPException(status_code=400, detail=result)
     return result
+
+
+# ── Cash Application endpoints ────────────────────────────────────────────────
+
+class UnallocatedReceiptIn(BaseModel):
+    company_id: str
+    workspace_id: str = ""
+    customer_id: str
+    amount: float
+    payment_date: str
+    bank_account_code: str = "1002"
+    reference: Optional[str] = None
+    idempotency_key: Optional[str] = None
+
+
+class AllocationItemIn(BaseModel):
+    invoice_id: str
+    amount: float
+    idempotency_key: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class ApplyCashIn(BaseModel):
+    company_id: str
+    workspace_id: str = ""
+    receipt_je_id: str
+    allocation_date: str
+    allocations: list[AllocationItemIn] = Field(..., min_length=1)
+
+
+@router.post("/receipts", summary="Post an unallocated AR receipt (DR bank / CR 1100) for later allocation")
+def post_receipt(body: UnallocatedReceiptIn, request: Request, db: Session = Depends(get_db)):
+    ws = _ws(request, body.workspace_id)
+    try:
+        pay_date = date.fromisoformat(body.payment_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid payment_date") from exc
+    try:
+        result = post_unallocated_receipt(
+            db,
+            tenant_id=ws,
+            company_id=body.company_id,
+            customer_id=body.customer_id,
+            amount=body.amount,
+            payment_date=pay_date,
+            bank_account_code=body.bank_account_code,
+            reference=body.reference,
+            idempotency_key=body.idempotency_key,
+        )
+    except CashApplicationError as exc:
+        raise HTTPException(status_code=400, detail=exc.message) from exc
+    except PeriodControlError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return result
+
+
+@router.post("/apply-cash", summary="Apply a posted AR receipt to one or more invoices")
+def apply_cash_route(body: ApplyCashIn, request: Request, db: Session = Depends(get_db)):
+    ws = _ws(request, body.workspace_id)
+    try:
+        alloc_date = date.fromisoformat(body.allocation_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid allocation_date") from exc
+    actor = request_user_email(request)
+    try:
+        result = apply_cash(
+            db,
+            tenant_id=ws,
+            company_id=body.company_id,
+            receipt_je_id=body.receipt_je_id,
+            allocations=[a.model_dump() for a in body.allocations],
+            allocation_date=alloc_date,
+            actor=actor,
+        )
+    except CashApplicationError as exc:
+        status = 404 if "not_found" in exc.code else 400
+        raise HTTPException(status_code=status, detail=exc.message) from exc
+    except PeriodControlError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return result
+
+
+@router.get("/receipts/{receipt_je_id}/summary", summary="Get receipt summary and allocation status")
+def get_receipt_summary(
+    receipt_je_id: str,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+    request: Request = None,
+    db: Session = Depends(get_db),
+):
+    ws = _ws(request, workspace_id)
+    try:
+        return receipt_summary(db, tenant_id=ws, company_id=company_id, receipt_je_id=receipt_je_id)
+    except CashApplicationError as exc:
+        raise HTTPException(status_code=404, detail=exc.message) from exc
+
+
+@router.get("/allocations", summary="List cash allocations for a receipt or invoice")
+def get_allocations(
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+    receipt_je_id: Optional[str] = None,
+    invoice_id: Optional[str] = None,
+    limit: int = 100,
+    request: Request = None,
+    db: Session = Depends(get_db),
+):
+    ws = _ws(request, workspace_id)
+    return {
+        "allocations": list_allocations(
+            db, tenant_id=ws, company_id=company_id,
+            receipt_je_id=receipt_je_id, invoice_id=invoice_id, limit=limit,
+        )
+    }
