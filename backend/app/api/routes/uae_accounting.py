@@ -1026,6 +1026,104 @@ async def settle_ap_invoice_route(
         raise HTTPException(status_code=422, detail={"code": exc.code, "message": exc.message}) from exc
 
 
+class MarkOpsPaymentIn(BaseModel):
+    invoice_id: str = Field(..., description="Supabase AP invoice UUID")
+    company_id: str
+    workspace_id: str = ""
+    payment_status: str = Field("paid", description="Ops status to sync: 'paid' or 'partial'")
+    paid_at: str | None = Field(None, description="ISO datetime override; defaults to now")
+
+
+@router.post(
+    "/ap/mark-ops-payment-status",
+    summary="H1 — Sync ops payment status to Supabase after a confirmed GL settlement",
+)
+async def mark_ops_payment_status(
+    body: MarkOpsPaymentIn,
+    ctx: WorkspaceContext = Depends(validate_workspace),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Gate: only syncs to Supabase when a posted AP_SETTLEMENT or ap_payment_run JE exists for
+    this invoice in the GL.  Never updates Supabase directly by invoice id alone.
+
+    Returns:
+      - ok=true + sync result when GL evidence is present and Supabase updated.
+      - ok=false + code="NO_GL_SETTLEMENT" when no posted JE exists (safe refusal).
+      - ok=true + je_posted=true + ops_sync_pending=true when GL ok but Supabase fails.
+    """
+    from datetime import datetime as _dt
+
+    from app.models.uae_accounting_full import UAEJournalEntry
+    from app.services.ap_payment_run_service import (
+        SupabaseSyncUpdateError,
+        _mark_invoice_payment_status,
+    )
+
+    resolved_ws = _authorize_invoice_write(
+        db, ctx, [body.invoice_id], body.company_id, body.workspace_id
+    )
+    tenant_id = resolved_ws or ctx.workspace_id
+
+    # Gate: a posted AP_SETTLEMENT or ap_payment_run JE must exist for this invoice.
+    gl_evidence = (
+        db.query(UAEJournalEntry.id)
+        .filter(
+            UAEJournalEntry.tenant_id == tenant_id,
+            UAEJournalEntry.reference == body.invoice_id,
+            UAEJournalEntry.source.in_(["AP_SETTLEMENT", "ap_payment_run"]),
+            UAEJournalEntry.status == "posted",
+        )
+        .first()
+    )
+    if gl_evidence is None:
+        return {
+            "ok": False,
+            "code": "NO_GL_SETTLEMENT",
+            "message": (
+                f"No posted AP_SETTLEMENT or ap_payment_run journal found for invoice "
+                f"{body.invoice_id} in tenant {tenant_id}. "
+                "Ops status not updated."
+            ),
+            "invoice_id": body.invoice_id,
+        }
+
+    paid_at = body.paid_at or _dt.utcnow().isoformat()
+    payload = {
+        "payment_status": body.payment_status,
+        "paid_at": paid_at,
+        "je_posted": True,
+    }
+    if body.payment_status == "paid":
+        payload["status"] = "Paid"
+
+    try:
+        result = _mark_invoice_payment_status(
+            invoice_id=body.invoice_id,
+            company_id=body.company_id,
+            workspace_id=resolved_ws,
+            payload=payload,
+        )
+        return {"ok": True, "je_posted": True, "ops_sync": result}
+    except SupabaseSyncUpdateError as exc:
+        return {
+            "ok": True,
+            "je_posted": True,
+            "ops_sync_pending": True,
+            "message": "JE posted, ops sync pending",
+            "sync_error": {"code": exc.code, "detail": exc.message},
+            "invoice_id": body.invoice_id,
+        }
+    except Exception as exc:
+        return {
+            "ok": True,
+            "je_posted": True,
+            "ops_sync_pending": True,
+            "message": "JE posted, ops sync pending",
+            "sync_error": {"code": "SYNC_EXCEPTION", "detail": str(exc)},
+            "invoice_id": body.invoice_id,
+        }
+
+
 @router.get("/ap/control-reconciliation", summary="AP control recon v0: GL 3001 vs open supporting AP")
 async def ap_control_reconciliation(
     company_id: str = Query(...),
