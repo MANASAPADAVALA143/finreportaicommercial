@@ -135,28 +135,28 @@ def _partial_post_invoices(
     tenant_id: str,
     company_id: str,
 ) -> list[dict[str, Any]]:
-    """Invoices that have a journal_entry_id but the JE is not in posted status."""
+    """Invoices that have a journal_entry_id but the JE is not in posted status (JOIN, not N+1)."""
     rows = (
-        db.query(UAESalesInvoice)
+        db.query(UAESalesInvoice, UAEJournalEntry)
+        .join(UAEJournalEntry, UAESalesInvoice.journal_entry_id == UAEJournalEntry.id)
         .filter(
             UAESalesInvoice.tenant_id == tenant_id,
             UAESalesInvoice.company_id == company_id,
             UAESalesInvoice.journal_entry_id.isnot(None),
+            UAEJournalEntry.status != "posted",
         )
         .all()
     )
-    result = []
-    for inv in rows:
-        je = db.get(UAEJournalEntry, inv.journal_entry_id)
-        if je and je.status != "posted":
-            result.append({
-                "invoice_id": inv.id,
-                "invoice_number": inv.invoice_number,
-                "journal_entry_id": inv.journal_entry_id,
-                "je_status": je.status,
-                "outstanding": _money(inv.outstanding),
-            })
-    return result
+    return [
+        {
+            "invoice_id": inv.id,
+            "invoice_number": inv.invoice_number,
+            "journal_entry_id": inv.journal_entry_id,
+            "je_status": je.status,
+            "outstanding": _money(inv.outstanding),
+        }
+        for inv, je in rows
+    ]
 
 
 # ── Main reconciliation ───────────────────────────────────────────────────────

@@ -79,8 +79,9 @@ async def get_dashboard_data(
     period = date.today().strftime("%Y-%m")
 
     try:
-        tb = get_trial_balance(tenant_id, period, db, company_id=cid)
-        totals = tb.get("totals", {})
+        from app.services.uae_journal_service import get_cumulative_balances
+        cb = get_cumulative_balances(tenant_id, period, db, company_id=cid)
+        totals = cb["totals"]
         wc = build_working_capital(db, tenant_id=tenant_id, company_id=cid)
         if wc["data_quality"]["has_live_data"]:
             revenue = abs(totals.get("revenue", 0))

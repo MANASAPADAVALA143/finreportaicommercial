@@ -15,7 +15,6 @@ from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.uae_accounting_full import (
@@ -150,44 +149,86 @@ def _bank_statement_cash(db: Session, *, tenant_id: str, company_id: str | None)
     return {"total": round(total, 2), "accounts": accounts}
 
 
-# ── 13-week cash forecast (simple projection) ─────────────────────────────────
+# ── 13-week cash forecast (transaction-driven) ────────────────────────────────
 
-def _thirteen_week_forecast(
+def _thirteen_week_forecast_tx(
+    db: Session,
     *,
+    tenant_id: str,
+    company_id: str | None,
     opening_cash: float,
-    ar_collectible_30: float,
-    ap_due_30: float,
-    weekly_ar_run_rate: float = 0.0,
-    weekly_ap_run_rate: float = 0.0,
 ) -> list[dict[str, Any]]:
-    """Simple 13-week rolling forward from current cash + AR/AP profile.
+    """Transaction-driven 13-week rolling forecast.
 
-    Each week:
-      inflow  = weekly_ar_run_rate (average weekly collections based on 30-day AR / 4.3)
-      outflow = weekly_ap_run_rate (average weekly payments based on 30-day AP / 4.3)
+    AR inflows: open sales invoices bucketed by due_date into the week they fall in.
+    AP outflows: open purchase invoices bucketed by due_date into the week they fall in.
+    Invoices with no due_date or due_date > 13 weeks are placed in week 13 (conservative).
+    Overdue invoices (due_date < today) are placed in week 1 (immediate collection/payment).
 
-    Week 1 adds the full AR collectible within 30 days and subtracts AP due within 30 days
-    as a lump-sum adjustment (conservative front-loading).
+    This avoids the run-rate double-counting of the previous approach.
     """
     today = date.today()
+    week_cutoffs = [today + timedelta(weeks=w) for w in range(14)]  # 0 = today … 13
+
+    # Build week index: given a due_date, return 1-13 bucket
+    def _week_bucket(d: date | None) -> int:
+        if d is None or d >= week_cutoffs[13]:
+            return 13
+        if d < today:
+            return 1  # overdue — collect/pay now
+        for w in range(1, 14):
+            if d < week_cutoffs[w]:
+                return w
+        return 13
+
+    # AR: open sales invoices
+    ar_q = (
+        db.query(UAESalesInvoice)
+        .filter(
+            UAESalesInvoice.tenant_id == tenant_id,
+            UAESalesInvoice.outstanding > 0,
+            UAESalesInvoice.status.in_(["sent", "partial", "overdue", "posted"]),
+        )
+    )
+    if company_id:
+        ar_q = ar_q.filter(UAESalesInvoice.company_id == company_id)
+    ar_rows = ar_q.all()
+
+    # AP: open purchase invoices
+    ap_q = (
+        db.query(UAEPurchaseInvoice)
+        .filter(
+            UAEPurchaseInvoice.tenant_id == tenant_id,
+            UAEPurchaseInvoice.outstanding > 0,
+            UAEPurchaseInvoice.status.in_(["posted", "approved", "partial"]),
+        )
+    )
+    if company_id:
+        ap_q = ap_q.filter(UAEPurchaseInvoice.company_id == company_id)
+    ap_rows = ap_q.all()
+
+    ar_by_week: dict[int, float] = {w: 0.0 for w in range(1, 14)}
+    ap_by_week: dict[int, float] = {w: 0.0 for w in range(1, 14)}
+
+    for inv in ar_rows:
+        ar_by_week[_week_bucket(inv.due_date)] += _m(inv.outstanding)
+    for inv in ap_rows:
+        ap_by_week[_week_bucket(inv.due_date)] += _m(inv.outstanding)
+
     cash = opening_cash
     rows = []
     for w in range(1, 14):
-        week_start = today + timedelta(weeks=w - 1)
-        inflow = round(weekly_ar_run_rate, 2)
-        outflow = round(weekly_ap_run_rate, 2)
-        # First week — add immediate AR/AP profile
-        if w == 1:
-            inflow = round(inflow + ar_collectible_30, 2)
-            outflow = round(outflow + ap_due_30, 2)
+        week_start = (today + timedelta(weeks=w - 1)).isoformat()
+        inflow  = round(ar_by_week[w], 2)
+        outflow = round(ap_by_week[w], 2)
         cash = round(cash + inflow - outflow, 2)
         rows.append({
             "week": w,
-            "week_start": week_start.isoformat(),
+            "week_start": week_start,
             "inflow": inflow,
             "outflow": outflow,
             "closing_cash": cash,
-            "source": "ACTUAL_AR_AP" if w == 1 else "RUN_RATE",
+            "source": "ACTUAL_INVOICES",
         })
     return rows
 
@@ -222,16 +263,11 @@ def build_working_capital(
     current_liabilities = ap["total"]
     nwc = round(current_assets - current_liabilities, 2)
 
-    # Run-rate: scale 30-day inflows/outflows to weekly
-    weekly_ar = round(ar["collectible_within_30_days"] / 4.3, 2)
-    weekly_ap = round(ap["due_within_30_days"] / 4.3, 2)
-
-    forecast = _thirteen_week_forecast(
+    forecast = _thirteen_week_forecast_tx(
+        db,
+        tenant_id=tenant_id,
+        company_id=company_id,
         opening_cash=cash_balance,
-        ar_collectible_30=ar["collectible_within_30_days"],
-        ap_due_30=ap["due_within_30_days"],
-        weekly_ar_run_rate=weekly_ar,
-        weekly_ap_run_rate=weekly_ap,
     )
 
     # Cash runway: how many weeks until cash goes negative

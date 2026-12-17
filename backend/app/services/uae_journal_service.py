@@ -279,6 +279,106 @@ def get_trial_balance(tenant_id: str, period: str, db: Session, company_id: str 
     }
 
 
+def get_cumulative_balances(
+    tenant_id: str,
+    period: str,
+    db: Session,
+    company_id: str | None = None,
+) -> dict[str, Any]:
+    """Financial statement totals with correct accounting scope.
+
+    Balance sheet accounts (asset, liability, equity) are CUMULATIVE — they sum all
+    posted JEs across ALL periods (the account balance is the running total since
+    inception, not just the current period).
+
+    P&L accounts (income/expense/revenue) are PERIOD-SCOPED — only the current
+    `period` (YYYY-MM) is summed, matching the income statement convention.
+
+    Returns the same `totals` structure as get_trial_balance plus a
+    `pl_period` key holding the isolated P&L amounts, so callers can use
+    either without breaking the existing contract.
+    """
+    # Fetch account types once
+    acct_q = db.query(UAEAccount).filter(
+        UAEAccount.tenant_id == tenant_id,
+        UAEAccount.is_active == True,
+    )
+    if company_id:
+        acct_q = acct_q.filter(UAEAccount.company_id == company_id)
+    acct_types: dict[str, str] = {a.code: (a.account_type or "").lower() for a in acct_q.all()}
+    BS_TYPES = {"asset", "liability", "equity"}
+    PL_TYPES = {"income", "expense", "revenue"}
+
+    # ── Balance sheet: ALL posted JEs (no period filter) ─────────────────────
+    bs_q = (
+        db.query(UAEJournalLine, UAEJournalEntry)
+        .join(UAEJournalEntry, UAEJournalLine.journal_entry_id == UAEJournalEntry.id)
+        .filter(
+            UAEJournalEntry.tenant_id == tenant_id,
+            UAEJournalEntry.status == "posted",
+        )
+    )
+    if company_id:
+        bs_q = bs_q.filter(UAEJournalEntry.company_id == company_id)
+
+    totals: dict[str, float] = {
+        "asset": 0.0, "liability": 0.0, "equity": 0.0,
+        "income": 0.0, "expense": 0.0, "revenue": 0.0,
+        "cash": 0.0, "trade_payables": 0.0, "vat_payable": 0.0,
+        "long_term_debt": 0.0,
+    }
+    bs_lines: list[tuple] = []
+    pl_lines: list[tuple] = []
+
+    for line, je in bs_q.all():
+        at = acct_types.get(line.account_code or "", "")
+        if at in BS_TYPES:
+            bs_lines.append((line, je, at))
+        elif at in PL_TYPES:
+            # Collect P&L lines — only period-matching ones are summed below
+            if je.period == period:
+                pl_lines.append((line, je, at))
+
+    for line, _je, at in bs_lines:
+        dr = float(line.debit or 0)
+        cr = float(line.credit or 0)
+        code = line.account_code or ""
+        name = (line.account_name or "").lower()
+        if at == "asset":
+            totals["asset"] += dr - cr
+            if code.startswith("100") or "cash" in name or "bank" in name:
+                totals["cash"] += dr - cr
+        elif at == "liability":
+            totals["liability"] += cr - dr
+            if code in ("3001",) or "payable" in name:
+                totals["trade_payables"] += cr - dr
+            if code in ("3010",) or "vat" in name:
+                totals["vat_payable"] += cr - dr
+            if code.startswith("40") or "loan" in name:
+                totals["long_term_debt"] += cr - dr
+        elif at == "equity":
+            totals["equity"] += cr - dr
+
+    # ── P&L: only the current period ─────────────────────────────────────────
+    for line, _je, at in pl_lines:
+        dr = float(line.debit or 0)
+        cr = float(line.credit or 0)
+        if at in ("income", "revenue"):
+            totals["revenue"] += cr - dr
+            totals["income"] += cr - dr
+        elif at == "expense":
+            totals["expense"] += dr - cr
+
+    return {
+        "period": period,
+        "totals": totals,
+        "scope": {
+            "balance_sheet": "ALL_PERIODS",
+            "pnl": f"PERIOD_{period}",
+        },
+    }
+
+
 _MONTHS = {
     "jan": "01", "feb": "02", "mar": "03", "apr": "04", "may": "05", "jun": "06",
     "jul": "07", "aug": "08", "sep": "09", "oct": "10", "nov": "11", "dec": "12",

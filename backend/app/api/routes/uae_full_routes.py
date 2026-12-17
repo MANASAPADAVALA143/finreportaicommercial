@@ -53,6 +53,7 @@ from app.services.uae_bank_recon_service import (
 from app.services.ar_aging_service import compute_ar_aging
 from app.services.working_capital_service import build_working_capital
 from app.services.ar_control_recon_service import reconcile_ar_control
+from app.services.cfo_live_statements_service import build_live_financial_statements
 
 router = APIRouter(
     prefix="/api/uae/full",
@@ -1719,7 +1720,7 @@ async def cfo_live_summary(
     outstanding, GL cash, and working capital — all from posted GL entries.
     No file upload required.
     """
-    from app.services.uae_journal_service import get_trial_balance
+    from app.services.uae_journal_service import get_cumulative_balances
 
     tenant_id = request_workspace(request, workspace_id)
     cid = company_id or (request.headers.get("x-company-id") if request else None)
@@ -1727,8 +1728,9 @@ async def cfo_live_summary(
     from datetime import date as _date
     period = period or _date.today().strftime("%Y-%m")
 
-    tb = get_trial_balance(tenant_id, period, db, company_id=cid)
-    totals = tb.get("totals", {})
+    # Cumulative BS + period P&L (fixes period-only understatement of BS)
+    cb = get_cumulative_balances(tenant_id, period, db, company_id=cid)
+    totals = cb["totals"]
 
     wc = build_working_capital(db, tenant_id=tenant_id, company_id=cid)
 
@@ -1741,6 +1743,7 @@ async def cfo_live_summary(
         "period": period,
         "as_of": _date.today().isoformat(),
         "source": "LIVE_GL",
+        "scope": cb["scope"],
         "income_statement": {
             "revenue": revenue,
             "expenses": expenses,
@@ -1763,3 +1766,26 @@ async def cfo_live_summary(
         },
         "data_quality": wc["data_quality"],
     }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CFO LIVE FINANCIAL STATEMENTS  (P&L + Balance Sheet + Cash Flow from GL)
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/financial-statements", summary="Live P&L, Balance Sheet and Cash Flow from PostgreSQL GL")
+async def live_financial_statements(
+    company_id: str | None = None,
+    workspace_id: str | None = None,
+    period: str | None = None,
+    request: Request = None,
+    db: Session = Depends(get_db),
+):
+    """Full IFRS-structured financial statements from live GL.
+
+    Balance sheet accounts are cumulative across all posted periods.
+    P&L is scoped to period (YYYY-MM, defaults to current month).
+    Returns income_statement, balance_sheet, cash_flow, and data_quality.
+    """
+    tenant_id = request_workspace(request, workspace_id)
+    cid = company_id or (request.headers.get("x-company-id") if request else None)
+    return build_live_financial_statements(db, tenant_id=tenant_id, company_id=cid, period=period)
