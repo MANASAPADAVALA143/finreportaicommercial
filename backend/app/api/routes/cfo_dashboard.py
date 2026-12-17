@@ -63,9 +63,50 @@ def _load_dashboard_data(time_range: str) -> Dict[str, Any]:
 
 @router.get("/dashboard")
 async def get_dashboard_data(
-    time_range: str = Query("month", json_schema_extra={"enum": ["week", "month", "quarter", "year"]})
+    time_range: str = Query("month", json_schema_extra={"enum": ["week", "month", "quarter", "year"]}),
+    company_id: Optional[str] = Query(None),
+    workspace_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    ctx: WorkspaceContext = Depends(validate_workspace),
 ):
-    """Get CFO dashboard data from a configured file source, or 501 if none."""
+    """CFO dashboard — live GL when available, falls back to uploaded file."""
+    from app.services.working_capital_service import build_working_capital
+    from app.services.uae_journal_service import get_trial_balance
+    from datetime import date
+
+    tenant_id = ctx.workspace_id
+    cid = company_id
+    period = date.today().strftime("%Y-%m")
+
+    try:
+        tb = get_trial_balance(tenant_id, period, db, company_id=cid)
+        totals = tb.get("totals", {})
+        wc = build_working_capital(db, tenant_id=tenant_id, company_id=cid)
+        if wc["data_quality"]["has_live_data"]:
+            revenue = abs(totals.get("revenue", 0))
+            expenses = abs(totals.get("expense", 0))
+            return {
+                "source": "LIVE_GL",
+                "period": period,
+                "revenue": revenue,
+                "expenses": expenses,
+                "net_profit": round(revenue - expenses, 2),
+                "gross_margin": round((revenue - expenses) / revenue * 100, 1) if revenue else 0,
+                "total_assets": abs(totals.get("asset", 0)),
+                "total_liabilities": abs(totals.get("liability", 0)),
+                "total_equity": abs(totals.get("equity", 0)),
+                "cash_position": wc["cash_position"]["gl_balance"],
+                "ar_outstanding": wc["ar"]["total"],
+                "ap_outstanding": wc["ap"]["total"],
+                "net_working_capital": wc["net_working_capital"],
+                "nwc_ratio": wc["nwc_ratio"],
+                "cash_runway_weeks": wc["cash_runway_weeks"],
+                "alerts": wc["alerts"],
+                "data_quality": wc["data_quality"],
+            }
+    except Exception:
+        pass  # fall through to file-based path
+
     return _load_dashboard_data(time_range)
 
 @router.post("/export")

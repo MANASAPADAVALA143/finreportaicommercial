@@ -409,6 +409,8 @@ const UAEJournalEntries      = safeLazy(() => import('./pages/uae-accounting/Jou
 const UAESalesInvoices       = safeLazy(() => import('./pages/uae-accounting/SalesInvoices'));
 const ARInvoices             = safeLazy(() => import('./pages/uae-full/ARInvoices'));
 const ARCashApplication      = safeLazy(() => import('./pages/uae-full/ARCashApplication'));
+const ARControlRecon         = safeLazy(() => import('./pages/uae-full/ARControlRecon'));
+const WorkingCapital         = safeLazy(() => import('./pages/uae-full/WorkingCapital'));
 const ARInvoiceExtract       = safeLazy(() => import('./pages/uae-full/ARInvoiceExtract'));
 const ARCustomerRisk         = safeLazy(() => import('./pages/uae-full/ARCustomerRisk'));
 const ARDunning              = safeLazy(() => import('./pages/uae-full/ARDunning'));
@@ -764,6 +766,8 @@ function App() {
                 <Route path="/uae-full/invoices"                           element={<UAESalesInvoices />} />
                 <Route path="/uae-full/ar"                                 element={<ARInvoices />} />
                 <Route path="/uae-full/ar/cash-application"              element={<ARCashApplication />} />
+                <Route path="/uae-full/ar/control-recon"                element={<ARControlRecon />} />
+                <Route path="/uae-full/working-capital"                 element={<WorkingCapital />} />
                 <Route path="/uae-full/ar/extract-pdf"                   element={<ARInvoiceExtract />} />
                 <Route path="/uae-full/ar/customer-risk"                 element={<ARCustomerRisk />} />
                 <Route path="/uae-full/ar/dunning"                       element={<ARDunning />} />

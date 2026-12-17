@@ -41,6 +41,7 @@ from app.services.ar_sales_invoice_service import (
     next_invoice_number,
 )
 from app.services.ar_receipt_service import ReceiptValidationError, record_ar_receipt
+from app.services.ar_control_recon_service import reconcile_ar_control
 from app.services.ar_cash_application_service import (
     CashApplicationError,
     apply_cash,
@@ -1299,3 +1300,28 @@ def get_allocations(
             receipt_je_id=receipt_je_id, invoice_id=invoice_id, limit=limit,
         )
     }
+
+
+# ── AR Control Reconciliation ─────────────────────────────────────────────────
+
+@router.get("/control-reconciliation", summary="AR control recon: GL 1100 vs open sales invoice subledger")
+def ar_control_reconciliation(
+    company_id: str,
+    workspace_id: Optional[str] = None,
+    tolerance: float = 1.0,
+    request: Request = None,
+    db: Session = Depends(get_db),
+):
+    """Compare GL account 1100 (Trade Receivables) net debit balance against
+    the sum of outstanding balances on open sales invoices.
+
+    Returns reconciliation status, difference, and any exceptions (control diff,
+    unposted invoices, partial-post anomalies).
+    """
+    ws = _ws(request, workspace_id)
+    return reconcile_ar_control(
+        db,
+        tenant_id=ws,
+        company_id=company_id,
+        tolerance=tolerance,
+    )

@@ -51,6 +51,8 @@ from app.services.uae_bank_recon_service import (
     import_bank_statement, run_reconciliation, get_reconciliation_summary,
 )
 from app.services.ar_aging_service import compute_ar_aging
+from app.services.working_capital_service import build_working_capital
+from app.services.ar_control_recon_service import reconcile_ar_control
 
 router = APIRouter(
     prefix="/api/uae/full",
@@ -1675,4 +1677,89 @@ def dashboard_kpis(
         "expenses":      abs(totals.get("expense",   0)),
         "net_profit":    abs(totals.get("revenue",   0)) - abs(totals.get("expense", 0)),
         "total_assets":  abs(totals.get("asset",     0)),
+    }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# WORKING CAPITAL INTELLIGENCE
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/working-capital", summary="Live working capital: AP + AR + Bank cash position")
+async def get_working_capital(
+    company_id: str | None = None,
+    workspace_id: str | None = None,
+    request: Request = None,
+    db: Session = Depends(get_db),
+):
+    """Live net working capital from PostgreSQL AP, AR and GL cash balances.
+
+    Returns current assets, current liabilities, NWC ratio, 13-week cash
+    forecast, alerts and data-quality flags.
+    """
+    tenant_id = request_workspace(request, workspace_id)
+    cid = company_id or (request.headers.get("x-company-id") if request else None)
+    return build_working_capital(db, tenant_id=tenant_id, company_id=cid)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CFO LIVE GL SUMMARY  (replaces file-based 501 for dashboard KPIs)
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/cfo-live-summary", summary="CFO dashboard KPIs from live PostgreSQL GL")
+async def cfo_live_summary(
+    company_id: str | None = None,
+    workspace_id: str | None = None,
+    period: str | None = None,
+    request: Request = None,
+    db: Session = Depends(get_db),
+):
+    """Trial-balance-driven KPIs for the CFO dashboard.
+
+    Returns revenue, expenses, net profit, total assets, AR outstanding, AP
+    outstanding, GL cash, and working capital — all from posted GL entries.
+    No file upload required.
+    """
+    from app.services.uae_journal_service import get_trial_balance
+
+    tenant_id = request_workspace(request, workspace_id)
+    cid = company_id or (request.headers.get("x-company-id") if request else None)
+
+    from datetime import date as _date
+    period = period or _date.today().strftime("%Y-%m")
+
+    tb = get_trial_balance(tenant_id, period, db, company_id=cid)
+    totals = tb.get("totals", {})
+
+    wc = build_working_capital(db, tenant_id=tenant_id, company_id=cid)
+
+    revenue = abs(totals.get("revenue", 0))
+    expenses = abs(totals.get("expense", 0))
+    net_profit = round(revenue - expenses, 2)
+    gross_margin_pct = round(net_profit / revenue * 100, 1) if revenue else None
+
+    return {
+        "period": period,
+        "as_of": _date.today().isoformat(),
+        "source": "LIVE_GL",
+        "income_statement": {
+            "revenue": revenue,
+            "expenses": expenses,
+            "net_profit": net_profit,
+            "gross_margin_pct": gross_margin_pct,
+        },
+        "balance_sheet": {
+            "total_assets": abs(totals.get("asset", 0)),
+            "total_liabilities": abs(totals.get("liability", 0)),
+            "total_equity": abs(totals.get("equity", 0)),
+        },
+        "working_capital": {
+            "net_working_capital": wc["net_working_capital"],
+            "nwc_ratio": wc["nwc_ratio"],
+            "cash_position": wc["cash_position"]["gl_balance"],
+            "ar_outstanding": wc["ar"]["total"],
+            "ap_outstanding": wc["ap"]["total"],
+            "cash_runway_weeks": wc["cash_runway_weeks"],
+            "alerts": wc["alerts"],
+        },
+        "data_quality": wc["data_quality"],
     }
