@@ -12,6 +12,7 @@ from app.agents.command_center import (
     ifrs_delegate_runner,
     je_anomaly_runner,
     recon_runner,
+    working_capital_runner,
 )
 
 Runner = Callable[[Session, str, dict[str, Any]], dict[str, Any]]
@@ -23,6 +24,7 @@ AGENT_REGISTRY: dict[str, Runner] = {
     "je_anomaly": je_anomaly_runner.run,
     "recon": recon_runner.run,
     "ifrs": ifrs_delegate_runner.run,
+    "working_capital": working_capital_runner.run,
 }
 
 

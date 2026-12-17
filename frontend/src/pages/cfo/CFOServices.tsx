@@ -28,6 +28,9 @@ import { loadCFOServicesContext, saveCFOServicesContext } from '../../types/cfoS
 import { parseCFOServicesContextFromFile } from '../../utils/cfoContextParser';
 import type { CFOServicesContext } from '../../types/cfoServicesContext';
 import { joinApiUrl, isBackendConfigured } from '../../utils/backendOrigin';
+import { workspaceHeaders } from '../../utils/workspaceHeaders';
+import { useWorkspace } from '../../context/WorkspaceContext';
+import { useCompany } from '../../context/CompanyContext';
 import {
   type CFODataSource,
   SAFE_SUGGESTED_QUESTIONS,
@@ -80,6 +83,8 @@ function SourceIndicator({ source, warning }: { source: CFODataSource; warning?:
 const CFOServices: React.FC<CFOServicesProps> = ({ defaultTab = 'assistant' }) => {
   const navigate = useNavigate();
   const { pushAction, markActive } = useAgentActivity();
+  const { workspaceId } = useWorkspace();
+  const { companyId } = useCompany();
   const empty = emptyOperationalState();
   const [activeTab, setActiveTab] = useState<CFOTab>(defaultTab);
   const [dataSource, setDataSource] = useState<CFODataSource>(empty.source);
@@ -168,6 +173,56 @@ const CFOServices: React.FC<CFOServicesProps> = ({ defaultTab = 'assistant' }) =
     const ctx = loadCFOServicesContext();
     if (ctx) applyContext(ctx);
   }, []);
+
+  // Bootstrap from live GL when no uploaded context exists
+  useEffect(() => {
+    if (!isBackendConfigured()) return;
+    const params = new URLSearchParams();
+    if (workspaceId) params.set('workspace_id', workspaceId);
+    if (companyId) params.set('company_id', companyId);
+    fetch(joinApiUrl(`/api/uae/full/cfo-live-summary?${params}`), {
+      headers: workspaceHeaders(),
+      credentials: 'include',
+    })
+      .then(r => r.ok ? r.json() : null)
+      .then((live: Record<string, unknown> | null) => {
+        if (!live) return;
+        const dq = live.data_quality as Record<string, unknown> | undefined;
+        if (!dq?.has_live_data) return;
+        // Only switch to ledger source if no uploaded file is already loaded
+        setDataSource(prev => prev === 'upload' ? prev : 'ledger');
+        // Build KPI alerts from live working capital alerts
+        const liveAlerts = ((live.working_capital as Record<string, unknown>)?.alerts ?? []) as Array<Record<string, unknown>>;
+        const kpiAlerts: KPIAlert[] = liveAlerts.map((a, i) => ({
+          id: `live-${i}`,
+          kpi: String(a.code ?? 'KPI'),
+          current: 0,
+          threshold: 0,
+          severity: (a.severity === 'critical' ? 'critical' : a.severity === 'high' ? 'warning' : 'info') as KPIAlert['severity'],
+          message: String(a.message ?? ''),
+          recommendation: 'Review working capital position',
+          triggeredAt: new Date().toISOString(),
+        }));
+        setAlerts(prev => prev === mockKPIAlerts ? kpiAlerts : prev);
+        // Build a plain-text financial context for the AI assistant
+        const is = live.income_statement as Record<string, unknown> | undefined;
+        const wc = live.working_capital as Record<string, unknown> | undefined;
+        const fmt = (n: unknown) => typeof n === 'number' ? `AED ${n.toLocaleString('en-AE', { maximumFractionDigits: 0 })}` : '—';
+        const ctx = [
+          `LIVE LEDGER DATA — period ${String(live.period ?? '')} — as of ${String(live.as_of ?? '')}`,
+          `Revenue: ${fmt(is?.revenue)}`,
+          `Net Profit: ${fmt(is?.net_profit)}  Gross Margin: ${is?.gross_margin_pct != null ? `${Number(is.gross_margin_pct).toFixed(1)}%` : '—'}`,
+          `Total Assets: ${fmt((live.balance_sheet as Record<string, unknown>)?.total_assets)}`,
+          `Cash Position: ${fmt(wc?.cash_position)}`,
+          `AR Outstanding: ${fmt(wc?.ar_outstanding)}  AP Outstanding: ${fmt(wc?.ap_outstanding)}`,
+          `Net Working Capital: ${fmt(wc?.net_working_capital)}  NWC Ratio: ${wc?.nwc_ratio != null ? `${Number(wc.nwc_ratio).toFixed(2)}x` : '—'}`,
+          `Cash Runway: ${wc?.cash_runway_weeks != null ? `${wc.cash_runway_weeks} weeks` : '—'}`,
+          kpiAlerts.length ? `Alerts: ${kpiAlerts.map(a => a.message).join('; ')}` : '',
+        ].filter(Boolean).join('\n');
+        setEffectiveContext(prev => prev.includes('LIVE LEDGER') ? prev : ctx);
+      })
+      .catch(() => { /* silent — backend may be offline */ });
+  }, [workspaceId, companyId]);
 
   const [voiceState, setVoiceState] = useState<VoiceState>('idle');
   const [voiceError, setVoiceError] = useState<string | null>(null);
