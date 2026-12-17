@@ -18,10 +18,14 @@ from __future__ import annotations
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.models.uae_accounting_full import UAEJournalEntry, UAEJournalLine, UAESalesInvoice
+from app.models.uae_accounting_full import UAECashAllocation, UAEJournalEntry, UAEJournalLine, UAESalesInvoice
 from app.services.ar_invoice_post_service import AR_RECEIVABLE_CODE
+
+# AR_RECEIPT_SOURCE is "AR_RECEIPT"; AR_CASH_APP_SOURCE is "AR_CASH_APP"
+_AR_SOURCES = {"AR_RECEIPT", "AR_CASH_APP", "AR_INVOICE"}
 
 _TWO = Decimal("0.01")
 
@@ -159,6 +163,147 @@ def _partial_post_invoices(
     ]
 
 
+# ── Orphan GL lines ───────────────────────────────────────────────────────────
+
+def _orphan_gl_lines(
+    db: Session,
+    *,
+    tenant_id: str,
+    company_id: str,
+) -> list[dict[str, Any]]:
+    """JE lines on account 1100 whose JE is NOT linked to any sales invoice.
+
+    Legitimate 1100 postings come from AR invoice JEs and AR receipt JEs.
+    Any other source is an orphan (manual entry, error, unmatched receipt).
+    """
+    # Collect all JE IDs linked to sales invoices (invoice JEs + receipt JEs via UAECashAllocation)
+    invoice_je_ids: set[str] = set(
+        r[0]
+        for r in db.query(UAESalesInvoice.journal_entry_id)
+        .filter(
+            UAESalesInvoice.tenant_id == tenant_id,
+            UAESalesInvoice.company_id == company_id,
+            UAESalesInvoice.journal_entry_id.isnot(None),
+        )
+        .all()
+        if r[0]
+    )
+    receipt_je_ids: set[str] = set(
+        r[0]
+        for r in db.query(UAECashAllocation.receipt_je_id)
+        .filter(
+            UAECashAllocation.tenant_id == tenant_id,
+            UAECashAllocation.company_id == company_id,
+        )
+        .all()
+        if r[0]
+    )
+    # Also collect receipt JEs from uae_journal_entries with AR_RECEIPT / AR_CASH_APP source
+    ar_source_je_ids: set[str] = set(
+        r[0]
+        for r in db.query(UAEJournalEntry.id)
+        .filter(
+            UAEJournalEntry.tenant_id == tenant_id,
+            UAEJournalEntry.company_id == company_id,
+            UAEJournalEntry.source.in_(list(_AR_SOURCES)),
+        )
+        .all()
+        if r[0]
+    )
+    known_je_ids = invoice_je_ids | receipt_je_ids | ar_source_je_ids
+
+    # Find JE lines on 1100 from JEs NOT in the known set
+    rows = (
+        db.query(UAEJournalLine, UAEJournalEntry)
+        .join(UAEJournalEntry, UAEJournalLine.journal_entry_id == UAEJournalEntry.id)
+        .filter(
+            UAEJournalEntry.tenant_id == tenant_id,
+            UAEJournalEntry.company_id == company_id,
+            UAEJournalEntry.status == "posted",
+            UAEJournalLine.account_code == AR_RECEIVABLE_CODE,
+        )
+        .all()
+    )
+    orphans = []
+    for line, je in rows:
+        if je.id not in known_je_ids:
+            orphans.append({
+                "journal_entry_id": je.id,
+                "entry_date": je.entry_date.isoformat() if je.entry_date else None,
+                "source": je.source,
+                "description": je.description,
+                "debit": _money(line.debit),
+                "credit": _money(line.credit),
+                "net": _money((line.debit or 0) - (line.credit or 0)),
+            })
+    return orphans
+
+
+# ── Unapplied receipts ────────────────────────────────────────────────────────
+
+def _unapplied_receipts(
+    db: Session,
+    *,
+    tenant_id: str,
+    company_id: str,
+) -> dict[str, Any]:
+    """Receipt JEs that have an unallocated balance (posted receipt with no matching allocation).
+
+    These represent cash received from customers that hasn't been matched to an invoice.
+    They are DR bank / CR 1100 entries that reduce GL 1100 but have no allocation record.
+    """
+    # Sum allocated amounts per receipt JE
+    alloc_sums = dict(
+        db.query(UAECashAllocation.receipt_je_id, func.sum(UAECashAllocation.allocated_amount))
+        .filter(
+            UAECashAllocation.tenant_id == tenant_id,
+            UAECashAllocation.company_id == company_id,
+        )
+        .group_by(UAECashAllocation.receipt_je_id)
+        .all()
+    )
+
+    # Get all posted AR receipt JEs
+    receipt_jes = (
+        db.query(UAEJournalEntry)
+        .filter(
+            UAEJournalEntry.tenant_id == tenant_id,
+            UAEJournalEntry.company_id == company_id,
+            UAEJournalEntry.status == "posted",
+            UAEJournalEntry.source.in_(["AR_RECEIPT", "AR_CASH_APP"]),
+        )
+        .all()
+    )
+
+    unapplied = []
+    total_unapplied = 0.0
+    for je in receipt_jes:
+        # Total receipt amount = sum of credit lines on 1100 (the offset to bank debit)
+        total = sum(
+            _money(line.credit)
+            for line in je.lines
+            if line.account_code == AR_RECEIVABLE_CODE
+        )
+        allocated = _money(alloc_sums.get(je.id, 0))
+        balance = round(total - allocated, 2)
+        if balance > 0.01:
+            unapplied.append({
+                "receipt_je_id": je.id,
+                "entry_date": je.entry_date.isoformat() if je.entry_date else None,
+                "receipt_total": total,
+                "allocated": allocated,
+                "unallocated_balance": balance,
+                "description": je.description,
+            })
+            total_unapplied += balance
+
+    return {
+        "count": len(unapplied),
+        "total_unapplied": round(total_unapplied, 2),
+        "items": unapplied[:20],
+    }
+
+
 # ── Main reconciliation ───────────────────────────────────────────────────────
 
 def reconcile_ar_control(
@@ -219,6 +364,35 @@ def reconcile_ar_control(
             "invoices": partial[:20],
         })
 
+    orphans = _orphan_gl_lines(db, tenant_id=tenant_id, company_id=company_id)
+    if orphans:
+        orphan_net = round(sum(o["net"] for o in orphans), 2)
+        exceptions.append({
+            "code": "ORPHAN_GL",
+            "severity": "high",
+            "message": (
+                f"{len(orphans)} GL line(s) on account 1100 have no matching AR source "
+                f"(net {orphan_net:+,.2f}). Manual JE or unmatched receipt."
+            ),
+            "count": len(orphans),
+            "net_amount": orphan_net,
+            "lines": orphans[:20],
+        })
+
+    unapplied = _unapplied_receipts(db, tenant_id=tenant_id, company_id=company_id)
+    if unapplied["count"] > 0:
+        exceptions.append({
+            "code": "UNAPPLIED_RECEIPTS",
+            "severity": "medium",
+            "message": (
+                f"{unapplied['count']} receipt(s) have an unallocated balance of "
+                f"{unapplied['total_unapplied']:,.2f} — cash received but not matched to invoices."
+            ),
+            "count": unapplied["count"],
+            "total_unapplied": unapplied["total_unapplied"],
+            "receipts": unapplied["items"],
+        })
+
     return {
         "gl_1100": gl,
         "subledger_total": subledger,
@@ -227,10 +401,13 @@ def reconcile_ar_control(
         "status": "RECONCILED" if not exceptions else "EXCEPTION",
         "exceptions": exceptions,
         "supporting_ar": support,
+        "unapplied_receipts": unapplied,
         "metadata": {
             "open_invoice_count": len(support["items"]),
             "unposted_count": len(unposted),
             "partial_post_count": len(partial),
+            "orphan_gl_count": len(orphans),
+            "unapplied_receipt_count": unapplied["count"],
             "exception_count": len(exceptions),
         },
     }

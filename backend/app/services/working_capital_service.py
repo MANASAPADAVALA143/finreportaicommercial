@@ -270,14 +270,9 @@ def build_working_capital(
         opening_cash=cash_balance,
     )
 
-    # Cash runway: how many weeks until cash goes negative
-    runway_weeks = None
-    for row in forecast:
-        if row["closing_cash"] < 0:
-            runway_weeks = row["week"] - 1
-            break
-    if runway_weeks is None and forecast:
-        runway_weeks = 13  # cash positive through full 13 weeks
+    runway_weeks = _runway_weeks(forecast) if forecast else 0
+
+    scenarios = _scenario_forecast(forecast, opening_cash=cash_balance)
 
     data_quality = {
         "gl_cash_lines": gl_cash["line_count"],
@@ -303,6 +298,19 @@ def build_working_capital(
         "ap": ap,
         "ar": ar,
         "forecast_13w": forecast,
+        "forecast_scenarios": {
+            "base": scenarios["base"],
+            "optimistic": {
+                "weeks": scenarios["optimistic"],
+                "runway_weeks": _runway_weeks(scenarios["optimistic"]),
+                "assumption": "AR collections +20%, AP payments −15% vs invoice schedule",
+            },
+            "conservative": {
+                "weeks": scenarios["conservative"],
+                "runway_weeks": _runway_weeks(scenarios["conservative"]),
+                "assumption": "AR collections −25%, AP payments +15% vs invoice schedule",
+            },
+        },
         "cash_runway_weeks": runway_weeks,
         "alerts": _build_alerts(nwc=nwc, ap=ap, ar=ar, cash=cash_balance, runway=runway_weeks),
         "data_quality": data_quality,
@@ -334,3 +342,57 @@ def _build_alerts(
         alerts.append({"code": "OVERDUE_AP", "severity": "medium",
                         "message": f"AED {ap['overdue']:,.2f} AP is overdue — supplier relationship risk"})
     return alerts
+
+
+# ── 3-scenario forecast ───────────────────────────────────────────────────────
+
+def _scenario_forecast(
+    base_forecast: list[dict[str, Any]],
+    *,
+    opening_cash: float,
+    # Optimistic: collect 20% more AR, pay 15% less AP each week
+    # Conservative: collect 25% less AR, 15% more AP (early payments)
+    ar_optimistic_factor: float = 1.20,
+    ar_conservative_factor: float = 0.75,
+    ap_optimistic_factor: float = 0.85,
+    ap_conservative_factor: float = 1.15,
+) -> dict[str, list[dict[str, Any]]]:
+    """Generate optimistic and conservative variants from the base transaction-driven forecast.
+
+    Items labelled source=ACTUAL_INVOICES are real; scenario adjustments are labelled ASSUMPTION.
+    The base scenario comes directly from _thirteen_week_forecast_tx (source=ACTUAL_INVOICES).
+    """
+    def _apply(factor_ar: float, factor_ap: float, label: str) -> list[dict[str, Any]]:
+        cash = opening_cash
+        rows = []
+        for row in base_forecast:
+            inflow = round(row["inflow"] * factor_ar, 2)
+            outflow = round(row["outflow"] * factor_ap, 2)
+            cash = round(cash + inflow - outflow, 2)
+            rows.append({
+                "week": row["week"],
+                "week_start": row["week_start"],
+                "inflow": inflow,
+                "outflow": outflow,
+                "closing_cash": cash,
+                "source": "ACTUAL_INVOICES" if (factor_ar == 1.0 and factor_ap == 1.0) else "ASSUMPTION",
+                "scenario": label,
+                "adjustment_note": (
+                    None if (factor_ar == 1.0 and factor_ap == 1.0)
+                    else f"AR ×{factor_ar}, AP ×{factor_ap} vs base invoice schedule"
+                ),
+            })
+        return rows
+
+    return {
+        "base": _apply(1.0, 1.0, "base"),
+        "optimistic": _apply(ar_optimistic_factor, ap_optimistic_factor, "optimistic"),
+        "conservative": _apply(ar_conservative_factor, ap_conservative_factor, "conservative"),
+    }
+
+
+def _runway_weeks(forecast: list[dict[str, Any]]) -> int:
+    for row in forecast:
+        if row["closing_cash"] < 0:
+            return row["week"] - 1
+    return 13

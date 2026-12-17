@@ -15,6 +15,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.models.fpa_master import FPALineItem
 from app.models.uae_accounting_full import UAEAccount, UAEJournalEntry, UAEJournalLine
 
 _TWO = Decimal("0.01")
@@ -348,13 +349,12 @@ def build_live_financial_statements(
 
     pnl = _build_pnl(pl_net, accounts)
     bs = _build_bs(bs_net, accounts)
-    cf = _build_cash_flow(
-        pnl, bs_net, pl_net, accounts,
-        opening_cash=bs["current_assets"].get(
-            next((k for k in bs["current_assets"] if "cash" in k.lower() or "bank" in k.lower()), ""),
-            0.0,
-        ),
+    # Opening cash = sum of all cash/bank asset accounts from BS
+    opening_cash = sum(
+        v for k, v in bs["current_assets"].items()
+        if "cash" in k.lower() or "bank" in k.lower() or k.startswith("100")
     )
+    cf = _build_cash_flow(pnl, bs_net, pl_net, accounts, opening_cash=opening_cash)
 
     has_data = bool(bs_net) or bool(pl_net)
 
@@ -379,4 +379,90 @@ def build_live_financial_statements(
             "pl_account_lines": len(pl_net),
             "has_live_data": has_data,
         },
+    }
+
+
+# ── Budget vs Actual ──────────────────────────────────────────────────────────
+
+def build_budget_vs_actual(
+    db: Session,
+    *,
+    tenant_id: str,
+    company_id: str | None,
+    period: str | None = None,
+) -> dict[str, Any]:
+    """Compare uploaded FP&A budget data against live GL actuals.
+
+    Budget data comes from fpa_master_data (uploaded via the FP&A module).
+    Actuals come from the live GL via build_live_financial_statements.
+    Period format: YYYY-MM.
+
+    Returns per-line variance: actual, budget, variance, variance_pct, status.
+    """
+    period = period or date.today().strftime("%Y-%m")
+    year, month_str = period.split("-")
+    month_idx = int(month_str) - 1  # 0-based Jan=0
+
+    # Live GL actuals
+    live = build_live_financial_statements(db, tenant_id=tenant_id, company_id=company_id, period=period)
+    pnl = live["income_statement"]
+
+    # Actual totals from GL (P&L only — BvA is a P&L-level comparison)
+    gl_actuals = {
+        "revenue": pnl["revenue"],
+        "cogs": pnl["cogs"],
+        "gross_profit": pnl["gross_profit"],
+        "opex": pnl["opex"],
+        "ebitda": pnl["ebitda"],
+        "net_profit": pnl["pat"],
+    }
+
+    # FP&A budget rows for this company / section=PL
+    q = db.query(FPALineItem).filter(FPALineItem.section == "PL")
+    if company_id:
+        q = q.filter(FPALineItem.company_id == company_id)
+    fpa_rows = q.order_by(FPALineItem.row_order).all()
+
+    budget_lines: list[dict[str, Any]] = []
+    for row in fpa_rows:
+        budgets = row.budgets_list()
+        budget_month = budgets[month_idx] if month_idx < len(budgets) else 0.0
+        actuals = row.actuals_list()
+        actual_month = actuals[month_idx] if month_idx < len(actuals) else 0.0
+        variance = round(actual_month - budget_month, 2)
+        variance_pct = round((variance / budget_month * 100) if budget_month else 0.0, 1)
+        budget_lines.append({
+            "label": row.label,
+            "section": row.section,
+            "actual": round(actual_month, 2),
+            "budget": round(budget_month, 2),
+            "variance": variance,
+            "variance_pct": variance_pct,
+            "status": "over" if variance > 0 else ("under" if variance < 0 else "on_budget"),
+            "ytd_actual": round(sum(actuals[:month_idx + 1]), 2),
+            "ytd_budget": round(sum(budgets[:month_idx + 1]), 2),
+        })
+
+    has_budget = len(budget_lines) > 0
+
+    return {
+        "period": period,
+        "as_of": date.today().isoformat(),
+        "tenant_id": tenant_id,
+        "company_id": company_id,
+        "has_budget": has_budget,
+        "has_live_data": live["has_data"],
+        "gl_actuals_summary": gl_actuals,
+        "budget_lines": budget_lines,
+        "source": {
+            "actuals": "LIVE_GL",
+            "budget": "FPA_UPLOAD" if has_budget else "NONE",
+        },
+        "note": (
+            "Budget data uploaded via FP&A module. "
+            "Actuals from live GL (posted journal entries). "
+            "Variance = Actual − Budget."
+            if has_budget
+            else "No FP&A budget data found for this company/period. Upload budget via FP&A module."
+        ),
     }

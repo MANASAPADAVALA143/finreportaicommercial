@@ -53,7 +53,7 @@ from app.services.uae_bank_recon_service import (
 from app.services.ar_aging_service import compute_ar_aging
 from app.services.working_capital_service import build_working_capital
 from app.services.ar_control_recon_service import reconcile_ar_control
-from app.services.cfo_live_statements_service import build_live_financial_statements
+from app.services.cfo_live_statements_service import build_budget_vs_actual, build_live_financial_statements
 
 router = APIRouter(
     prefix="/api/uae/full",
@@ -1789,3 +1789,17 @@ async def live_financial_statements(
     tenant_id = request_workspace(request, workspace_id)
     cid = company_id or (request.headers.get("x-company-id") if request else None)
     return build_live_financial_statements(db, tenant_id=tenant_id, company_id=cid, period=period)
+
+
+@router.get("/budget-vs-actual", summary="Budget vs Actual comparison — FP&A budget vs live GL")
+async def budget_vs_actual(
+    company_id: str | None = None,
+    workspace_id: str | None = None,
+    period: str | None = None,
+    request: Request = None,
+    db: Session = Depends(get_db),
+):
+    """Compare uploaded FP&A budget against live GL actuals for the given period (YYYY-MM)."""
+    tenant_id = request_workspace(request, workspace_id)
+    cid = company_id or (request.headers.get("x-company-id") if request else None)
+    return build_budget_vs_actual(db, tenant_id=tenant_id, company_id=cid, period=period)
