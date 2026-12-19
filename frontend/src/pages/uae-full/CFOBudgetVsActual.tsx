@@ -10,7 +10,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { format } from 'date-fns';
 import {
   RefreshCw, TrendingUp, TrendingDown, Minus,
-  AlertCircle, CheckCircle2, Info, ChevronDown, ChevronRight,
+  AlertCircle, CheckCircle2, Info,
 } from 'lucide-react';
 import { joinApiUrl } from '../../utils/backendOrigin';
 import { workspaceHeaders } from '../../utils/workspaceHeaders';
@@ -21,15 +21,19 @@ import { useWorkspace } from '../../context/WorkspaceContext';
 
 interface BudgetLine {
   label: string;
+  account_code: string | null;
+  account_type: string | null;
   section: string;
-  actual: number;
-  budget: number;
-  variance: number;
-  variance_pct: number;
-  /** "over" | "under" | "on_budget" */
-  status: string;
-  ytd_actual: number;
-  ytd_budget: number;
+  /** false when the budget row has no account code that exists in the chart of accounts */
+  gl_matched: boolean;
+  budget_set: boolean;
+  actual: number | null;
+  budget: number | null;
+  variance: number | null;
+  variance_pct: number | null;
+  favourable: boolean | null;
+  ytd_actual: number | null;
+  ytd_budget: number | null;
 }
 
 interface GlActualsSummary {
@@ -56,16 +60,11 @@ interface BvaResponse {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-const COST_LINES = new Set(['cogs', 'opex', 'cost of sales', 'operating expenses', 'expenses']);
+const COST_LABELS = new Set(['cogs', 'opex']);
 
+/** Summary KPIs only: COGS and OPEX are costs, so lower is favourable. */
 function isCostLabel(label: string) {
-  return COST_LINES.has(label.toLowerCase());
-}
-
-/** For cost lines, favourable means actual < budget (variance < 0). For income lines, favourable = variance > 0. */
-function isFavourable(line: BudgetLine): boolean | null {
-  if (line.variance === 0) return null;
-  return isCostLabel(line.label) ? line.variance < 0 : line.variance > 0;
+  return COST_LABELS.has(label.toLowerCase());
 }
 
 function fmtAED(n: number, showSign = false) {
@@ -86,14 +85,21 @@ function currentMonthDefault() {
 
 // ── Sub-components ────────────────────────────────────────────────────────────
 
+function money(n: number | null, showSign = false) {
+  return n === null ? '—' : fmtAED(n, showSign);
+}
+
+function favColor(fav: boolean | null) {
+  return fav === true ? 'text-emerald-600' : fav === false ? 'text-red-500' : 'text-gray-500';
+}
+
 function VarianceBadge({ line }: { line: BudgetLine }) {
-  const fav = isFavourable(line);
-  if (line.variance === 0 || line.budget === 0)
+  if (line.variance === null || line.variance_pct === null || line.variance === 0)
     return <span className="text-gray-400 text-xs">—</span>;
-  const color = fav === true ? 'text-emerald-600' : fav === false ? 'text-red-500' : 'text-gray-500';
+  const fav = line.favourable;
   const Icon = fav === true ? TrendingUp : fav === false ? TrendingDown : Minus;
   return (
-    <span className={`flex items-center gap-1 text-xs font-medium ${color}`}>
+    <span className={`flex items-center justify-end gap-1 text-xs font-medium ${favColor(fav)}`}>
       <Icon size={12} />
       {fmtPct(line.variance_pct, true)}
     </span>
@@ -101,9 +107,12 @@ function VarianceBadge({ line }: { line: BudgetLine }) {
 }
 
 function FavTag({ line }: { line: BudgetLine }) {
-  const fav = isFavourable(line);
-  if (fav === null) return <span className="text-gray-400 text-xs">On budget</span>;
-  return fav
+  if (!line.gl_matched)
+    return <span className="text-xs bg-amber-50 text-amber-700 px-1.5 py-0.5 rounded">No GL account</span>;
+  if (!line.budget_set)
+    return <span className="text-xs bg-gray-100 text-gray-500 px-1.5 py-0.5 rounded">No budget</span>;
+  if (line.favourable === null) return <span className="text-gray-400 text-xs">On budget</span>;
+  return line.favourable
     ? <span className="text-xs bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded font-medium">Favourable</span>
     : <span className="text-xs bg-red-50 text-red-600 px-1.5 py-0.5 rounded font-medium">Unfavourable</span>;
 }
@@ -137,7 +146,6 @@ export default function CFOBudgetVsActual() {
   const [data, setData] = useState<BvaResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [expandedRows, setExpandedRows] = useState<Set<number>>(new Set());
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -163,14 +171,6 @@ export default function CFOBudgetVsActual() {
   }, [period, companyId, workspaceId]);
 
   useEffect(() => { load(); }, [load]);
-
-  function toggleRow(i: number) {
-    setExpandedRows(prev => {
-      const next = new Set(prev);
-      next.has(i) ? next.delete(i) : next.add(i);
-      return next;
-    });
-  }
 
   // ── render helpers ──────────────────────────────────────────────────────────
 
@@ -206,9 +206,9 @@ export default function CFOBudgetVsActual() {
         <table className="w-full text-sm">
           <thead className="bg-gray-50 text-xs text-gray-500 uppercase tracking-wide">
             <tr>
-              <th className="text-left px-4 py-3 font-medium">Line Item</th>
-              <th className="text-right px-4 py-3 font-medium">Actual (Month)</th>
-              <th className="text-right px-4 py-3 font-medium">Budget (Month)</th>
+              <th className="text-left px-4 py-3 font-medium">Account</th>
+              <th className="text-right px-4 py-3 font-medium">Actual (GL)</th>
+              <th className="text-right px-4 py-3 font-medium">Budget</th>
               <th className="text-right px-4 py-3 font-medium">Variance</th>
               <th className="text-right px-4 py-3 font-medium">Var %</th>
               <th className="text-right px-4 py-3 font-medium">YTD Actual</th>
@@ -218,86 +218,32 @@ export default function CFOBudgetVsActual() {
           </thead>
           <tbody className="divide-y divide-gray-100">
             {lines.map((line, i) => {
-              const expanded = expandedRows.has(i);
-              const ytdVariance = line.ytd_actual - line.ytd_budget;
-              const isCost = isCostLabel(line.label);
-              const varColor = line.variance === 0 ? 'text-gray-500'
-                : (isCost ? line.variance < 0 : line.variance > 0)
-                  ? 'text-emerald-600' : 'text-red-500';
-              const ytdVarColor = ytdVariance === 0 ? 'text-gray-500'
-                : (isCost ? ytdVariance < 0 : ytdVariance > 0)
-                  ? 'text-emerald-600' : 'text-red-500';
-
+              const ytdVar = line.ytd_actual !== null && line.ytd_budget !== null ? line.ytd_actual - line.ytd_budget : null;
+              const isIncome = ['income', 'revenue'].includes((line.account_type || '').toLowerCase());
+              const ytdFav = ytdVar === null || ytdVar === 0 ? null : (isIncome ? ytdVar > 0 : ytdVar < 0);
               return (
-                <>
-                  <tr
-                    key={i}
-                    className="hover:bg-gray-50 cursor-pointer"
-                    onClick={() => toggleRow(i)}
-                  >
-                    <td className="px-4 py-3 font-medium text-gray-800 flex items-center gap-2">
-                      {expanded
-                        ? <ChevronDown size={14} className="text-gray-400 shrink-0" />
-                        : <ChevronRight size={14} className="text-gray-400 shrink-0" />}
-                      {line.label}
-                    </td>
-                    <td className="px-4 py-3 text-right tabular-nums text-gray-900">{fmtAED(line.actual)}</td>
-                    <td className="px-4 py-3 text-right tabular-nums text-gray-500">
-                      {line.budget === 0
-                        ? <span className="text-xs text-gray-400 italic">No budget</span>
-                        : fmtAED(line.budget)}
-                    </td>
-                    <td className={`px-4 py-3 text-right tabular-nums font-medium ${varColor}`}>
-                      {line.budget !== 0 ? fmtAED(line.variance, true) : '—'}
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      <VarianceBadge line={line} />
-                    </td>
-                    <td className="px-4 py-3 text-right tabular-nums text-gray-700">{fmtAED(line.ytd_actual)}</td>
-                    <td className={`px-4 py-3 text-right tabular-nums font-medium ${ytdVarColor}`}>
-                      {fmtAED(line.ytd_budget !== 0 ? ytdVariance : line.ytd_actual, line.ytd_budget !== 0)}
-                    </td>
-                    <td className="px-4 py-3 text-center">
-                      <FavTag line={line} />
-                    </td>
-                  </tr>
-                  {expanded && (
-                    <tr key={`${i}-detail`} className="bg-blue-50/40">
-                      <td colSpan={8} className="px-6 py-3">
-                        <div className="text-xs text-gray-600 grid grid-cols-2 md:grid-cols-4 gap-3">
-                          <div>
-                            <span className="font-medium text-gray-500 block">Monthly Actual</span>
-                            <span className="text-gray-900">{fmtAED(line.actual)}</span>
-                          </div>
-                          <div>
-                            <span className="font-medium text-gray-500 block">Monthly Budget</span>
-                            <span className="text-gray-700">{line.budget === 0 ? 'Not set' : fmtAED(line.budget)}</span>
-                          </div>
-                          <div>
-                            <span className="font-medium text-gray-500 block">YTD Actual</span>
-                            <span className="text-gray-900">{fmtAED(line.ytd_actual)}</span>
-                          </div>
-                          <div>
-                            <span className="font-medium text-gray-500 block">YTD Budget</span>
-                            <span className="text-gray-700">{line.ytd_budget === 0 ? 'Not set' : fmtAED(line.ytd_budget)}</span>
-                          </div>
-                          <div>
-                            <span className="font-medium text-gray-500 block">Actuals source</span>
-                            <span className="text-blue-700 font-medium">Live GL (posted JEs)</span>
-                          </div>
-                          <div>
-                            <span className="font-medium text-gray-500 block">Budget source</span>
-                            <span className="text-gray-700">{line.budget === 0 ? 'No budget uploaded' : 'FP&A upload'}</span>
-                          </div>
-                          <div>
-                            <span className="font-medium text-gray-500 block">Sign convention</span>
-                            <span className="text-gray-600">{isCostLabel(line.label) ? 'Cost — lower is favourable' : 'Income — higher is favourable'}</span>
-                          </div>
-                        </div>
-                      </td>
-                    </tr>
-                  )}
-                </>
+                <tr key={i} className="hover:bg-gray-50">
+                  <td className="px-4 py-3 font-medium text-gray-800">
+                    {line.label}
+                    {line.account_code && <span className="ml-2 text-xs text-gray-400">{line.account_code}</span>}
+                  </td>
+                  <td className="px-4 py-3 text-right tabular-nums text-gray-900">{money(line.actual)}</td>
+                  <td className="px-4 py-3 text-right tabular-nums text-gray-500">
+                    {line.budget_set ? money(line.budget) : <span className="text-xs text-gray-400 italic">Not set</span>}
+                  </td>
+                  <td className={`px-4 py-3 text-right tabular-nums font-medium ${favColor(line.favourable)}`}>
+                    {money(line.variance, true)}
+                  </td>
+                  <td className="px-4 py-3 text-right"><VarianceBadge line={line} /></td>
+                  <td className="px-4 py-3 text-right tabular-nums text-gray-700">{money(line.ytd_actual)}</td>
+                  <td className="px-4 py-3 text-right tabular-nums text-gray-500">{money(line.ytd_budget)}</td>
+                  <td className={`px-4 py-3 text-center`} title={ytdVar === null ? undefined : `YTD variance ${fmtAED(ytdVar, true)}`}>
+                    <FavTag line={line} />
+                    {ytdFav !== null && (
+                      <span className={`block text-[10px] mt-0.5 ${favColor(ytdFav)}`}>YTD {fmtAED(ytdVar as number, true)}</span>
+                    )}
+                  </td>
+                </tr>
               );
             })}
           </tbody>
@@ -404,58 +350,11 @@ export default function CFOBudgetVsActual() {
               </h2>
               {renderTable(data.budget_lines)}
               <p className="text-xs text-gray-400 mt-1">
-                Click a row to expand. Actuals = live GL posted transactions. Variance = Actual − Budget.
-                Favourable/Unfavourable reflects income vs cost sign conventions.
+                Actuals = posted GL transactions matched by account code. Variance = Actual − Budget. Income: above budget is favourable; expenses: below budget is favourable. Budget: latest FP&A upload.
               </p>
             </div>
           )}
 
-          {/* YTD summary table */}
-          {data.has_budget && data.budget_lines.length > 0 && (
-            <div className="space-y-2">
-              <h2 className="text-sm font-semibold text-gray-700">Year-to-date summary</h2>
-              <div className="overflow-x-auto rounded-lg border border-gray-200">
-                <table className="w-full text-sm">
-                  <thead className="bg-gray-50 text-xs text-gray-500 uppercase tracking-wide">
-                    <tr>
-                      <th className="text-left px-4 py-2.5 font-medium">Line Item</th>
-                      <th className="text-right px-4 py-2.5 font-medium">YTD Actual</th>
-                      <th className="text-right px-4 py-2.5 font-medium">YTD Budget</th>
-                      <th className="text-right px-4 py-2.5 font-medium">YTD Variance</th>
-                      <th className="text-center px-4 py-2.5 font-medium">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100">
-                    {data.budget_lines.map((line, i) => {
-                      const ytdVar = line.ytd_actual - line.ytd_budget;
-                      const isCost = isCostLabel(line.label);
-                      const fav = ytdVar === 0 ? null : (isCost ? ytdVar < 0 : ytdVar > 0);
-                      const varColor = fav === true ? 'text-emerald-600' : fav === false ? 'text-red-500' : 'text-gray-500';
-                      return (
-                        <tr key={i} className="hover:bg-gray-50">
-                          <td className="px-4 py-2.5 text-gray-800 font-medium">{line.label}</td>
-                          <td className="px-4 py-2.5 text-right tabular-nums text-gray-900">{fmtAED(line.ytd_actual)}</td>
-                          <td className="px-4 py-2.5 text-right tabular-nums text-gray-500">
-                            {line.ytd_budget === 0 ? <span className="text-xs italic text-gray-400">No budget</span> : fmtAED(line.ytd_budget)}
-                          </td>
-                          <td className={`px-4 py-2.5 text-right tabular-nums font-medium ${varColor}`}>
-                            {line.ytd_budget !== 0 ? fmtAED(ytdVar, true) : '—'}
-                          </td>
-                          <td className="px-4 py-2.5 text-center">
-                            {fav === true
-                              ? <span className="text-xs bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded">Favourable</span>
-                              : fav === false
-                                ? <span className="text-xs bg-red-50 text-red-600 px-1.5 py-0.5 rounded">Unfavourable</span>
-                                : <span className="text-xs text-gray-400">On budget</span>}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
         </>
       )}
     </div>

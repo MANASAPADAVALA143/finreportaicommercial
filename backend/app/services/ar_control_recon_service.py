@@ -25,7 +25,7 @@ from app.models.uae_accounting_full import UAECashAllocation, UAEJournalEntry, U
 from app.services.ar_invoice_post_service import AR_RECEIVABLE_CODE
 
 # AR_RECEIPT_SOURCE is "AR_RECEIPT"; AR_CASH_APP_SOURCE is "AR_CASH_APP"
-_AR_SOURCES = {"AR_RECEIPT", "AR_CASH_APP", "AR_INVOICE"}
+_AR_SOURCES = {"AR_RECEIPT", "AR_CASH_APP", "AR_INVOICE", "AR_CREDIT_NOTE", "AR_CREDIT_NOTE_VOID"}
 
 _TWO = Decimal("0.01")
 
@@ -75,14 +75,20 @@ def supporting_open_ar(
     tenant_id: str,
     company_id: str,
 ) -> dict[str, Any]:
-    """Sum of outstanding balances on sales invoices for this tenant/company."""
+    """Outstanding on open sales invoices whose GL journal is POSTED (the GL-comparable subledger).
+
+    Invoices with no journal, or a journal not in posted status, are not in GL 1100 and so
+    are excluded here; they are reported separately as UNPOSTED_INVOICES / PARTIAL_POST.
+    """
     rows = (
         db.query(UAESalesInvoice)
+        .join(UAEJournalEntry, UAESalesInvoice.journal_entry_id == UAEJournalEntry.id)
         .filter(
             UAESalesInvoice.tenant_id == tenant_id,
             UAESalesInvoice.company_id == company_id,
             UAESalesInvoice.outstanding > 0,
             UAESalesInvoice.status.in_(["sent", "partial", "overdue", "posted"]),
+            UAEJournalEntry.status == "posted",
         )
         .all()
     )
@@ -245,35 +251,30 @@ def _unapplied_receipts(
     db: Session,
     *,
     tenant_id: str,
-    company_id: str,
+    company_id: str | None,
 ) -> dict[str, Any]:
-    """Receipt JEs that have an unallocated balance (posted receipt with no matching allocation).
+    """Cash-application receipts (AR_CASH_APP) with an unallocated balance.
 
-    These represent cash received from customers that hasn't been matched to an invoice.
-    They are DR bank / CR 1100 entries that reduce GL 1100 but have no allocation record.
+    DR bank / CR 1100 entries that have reduced GL 1100 but not yet any invoice outstanding.
+    Direct single-invoice receipts (AR_RECEIPT) reduce the invoice immediately and are never unapplied.
     """
     # Sum allocated amounts per receipt JE
     alloc_sums = dict(
         db.query(UAECashAllocation.receipt_je_id, func.sum(UAECashAllocation.allocated_amount))
-        .filter(
-            UAECashAllocation.tenant_id == tenant_id,
-            UAECashAllocation.company_id == company_id,
-        )
+        .filter(UAECashAllocation.tenant_id == tenant_id)
         .group_by(UAECashAllocation.receipt_je_id)
         .all()
     )
 
     # Get all posted AR receipt JEs
-    receipt_jes = (
-        db.query(UAEJournalEntry)
-        .filter(
-            UAEJournalEntry.tenant_id == tenant_id,
-            UAEJournalEntry.company_id == company_id,
-            UAEJournalEntry.status == "posted",
-            UAEJournalEntry.source.in_(["AR_RECEIPT", "AR_CASH_APP"]),
-        )
-        .all()
+    je_q = db.query(UAEJournalEntry).filter(
+        UAEJournalEntry.tenant_id == tenant_id,
+        UAEJournalEntry.status == "posted",
+        UAEJournalEntry.source == "AR_CASH_APP",
     )
+    if company_id:
+        je_q = je_q.filter(UAEJournalEntry.company_id == company_id)
+    receipt_jes = je_q.all()
 
     unapplied = []
     total_unapplied = 0.0
@@ -326,8 +327,12 @@ def reconcile_ar_control(
     """
     gl = gl_balance_1100(db, tenant_id=tenant_id, company_id=company_id)
     support = supporting_open_ar(db, tenant_id=tenant_id, company_id=company_id)
+    unapplied = _unapplied_receipts(db, tenant_id=tenant_id, company_id=company_id)
     subledger = support["total_outstanding"]
-    difference = round(gl - subledger, 2)
+    # Unapplied cash has already credited 1100 but not yet reduced any invoice, so the
+    # expected GL balance is invoices outstanding LESS unapplied cash.
+    expected_gl = round(subledger - unapplied["total_unapplied"], 2)
+    difference = round(gl - expected_gl, 2)
 
     exceptions: list[dict[str, Any]] = []
 
@@ -336,7 +341,7 @@ def reconcile_ar_control(
             "code": "CONTROL_DIFF",
             "severity": "high" if abs(difference) >= 100 else "medium",
             "message": (
-                f"GL 1100 ({gl:,.2f}) vs AR subledger outstanding ({subledger:,.2f}) "
+                f"GL 1100 ({gl:,.2f}) vs expected ({expected_gl:,.2f} = AR outstanding {subledger:,.2f} less unapplied cash) "
                 f"— difference {difference:+,.2f}"
             ),
             "gl_1100": gl,
@@ -379,7 +384,6 @@ def reconcile_ar_control(
             "lines": orphans[:20],
         })
 
-    unapplied = _unapplied_receipts(db, tenant_id=tenant_id, company_id=company_id)
     if unapplied["count"] > 0:
         exceptions.append({
             "code": "UNAPPLIED_RECEIPTS",
@@ -396,6 +400,8 @@ def reconcile_ar_control(
     return {
         "gl_1100": gl,
         "subledger_total": subledger,
+        "unapplied_cash": unapplied["total_unapplied"],
+        "expected_gl_1100": expected_gl,
         "difference": difference,
         "tolerance": tolerance,
         "status": "RECONCILED" if not exceptions else "EXCEPTION",

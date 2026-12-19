@@ -451,12 +451,15 @@ def test_f16_zero_outstanding_rejected(monkeypatch, db):
 
 
 # ---------------------------------------------------------------------------
-# F17 — Alembic version is 037
+# F17 — Alembic version is 037 or a later descendant (038 adds AR cash allocations)
 # ---------------------------------------------------------------------------
 def test_f17_alembic_version_037(db):
     row = db.execute(text("SELECT version_num FROM alembic_version")).fetchone()
     assert row is not None
-    assert row[0] == "037_ap_settlement_je_uniqueness", f"F17: got {row[0]}"
+    assert row[0] in (
+        "037_ap_settlement_je_uniqueness",
+        "038_ar_cash_allocations",
+    ), f"F17: got {row[0]}"
 
 
 # ---------------------------------------------------------------------------

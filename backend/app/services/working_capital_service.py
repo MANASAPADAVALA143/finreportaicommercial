@@ -25,6 +25,7 @@ from app.models.uae_accounting_full import (
     UAESalesInvoice,
 )
 from app.models.uae_ap import UAEPurchaseInvoice
+from app.services.ar_control_recon_service import _unapplied_receipts
 
 logger = logging.getLogger(__name__)
 
@@ -84,11 +85,16 @@ def _ar_outstanding(db: Session, *, tenant_id: str, company_id: str | None) -> d
     overdue = round(sum(_m(r.outstanding) for r in rows if r.due_date and r.due_date < today), 2)
     collectible_30 = round(sum(_m(r.outstanding) for r in rows
                                if r.due_date and today <= r.due_date <= today + timedelta(days=30)), 2)
+    unapplied = _unapplied_receipts(db, tenant_id=tenant_id, company_id=company_id)
     return {
         "total": total,
         "overdue": overdue,
         "collectible_within_30_days": collectible_30,
         "invoice_count": len(rows),
+        # Cash already received (in the bank) but not yet applied to these invoices.
+        "unapplied_cash": unapplied["total_unapplied"],
+        "net_total": round(total - unapplied["total_unapplied"], 2),
+        "unapplied_receipts": unapplied["items"],
     }
 
 
@@ -157,78 +163,93 @@ def _thirteen_week_forecast_tx(
     tenant_id: str,
     company_id: str | None,
     opening_cash: float,
+    unapplied: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Transaction-driven 13-week rolling forecast.
+    """Transaction-driven 13-week rolling forecast. Every amount is traceable to its source.
 
-    AR inflows: open sales invoices bucketed by due_date into the week they fall in.
-    AP outflows: open purchase invoices bucketed by due_date into the week they fall in.
-    Invoices with no due_date or due_date > 13 weeks are placed in week 13 (conservative).
-    Overdue invoices (due_date < today) are placed in week 1 (immediate collection/payment).
-
-    This avoids the run-rate double-counting of the previous approach.
+    Inflows : open sales invoices bucketed by due_date.
+    Outflows: open purchase invoices bucketed by due_date.
+    Offsets : unapplied customer receipts are already in the bank; they are deducted from
+              week-1 inflows so the same cash is not counted twice.
+    Each item carries `basis`: DUE_DATE (transaction-backed) or an explicit ASSUMPTION basis
+    (overdue -> week 1, no due date / beyond horizon -> week 13).
     """
     today = date.today()
-    week_cutoffs = [today + timedelta(weeks=w) for w in range(14)]  # 0 = today … 13
+    cutoffs = [today + timedelta(weeks=w) for w in range(14)]  # 0 = today ... 13
 
-    # Build week index: given a due_date, return 1-13 bucket
-    def _week_bucket(d: date | None) -> int:
-        if d is None or d >= week_cutoffs[13]:
-            return 13
+    def _bucket(d: date | None) -> tuple[int, str]:
+        if d is None:
+            return 13, "NO_DUE_DATE_ASSUMED_WEEK_13"
+        if d >= cutoffs[13]:
+            return 13, "BEYOND_HORIZON_ASSUMED_WEEK_13"
         if d < today:
-            return 1  # overdue — collect/pay now
+            return 1, "OVERDUE_ASSUMED_WEEK_1"
         for w in range(1, 14):
-            if d < week_cutoffs[w]:
-                return w
-        return 13
+            if d < cutoffs[w]:
+                return w, "DUE_DATE"
+        return 13, "BEYOND_HORIZON_ASSUMED_WEEK_13"
 
-    # AR: open sales invoices
-    ar_q = (
-        db.query(UAESalesInvoice)
-        .filter(
-            UAESalesInvoice.tenant_id == tenant_id,
-            UAESalesInvoice.outstanding > 0,
-            UAESalesInvoice.status.in_(["sent", "partial", "overdue", "posted"]),
-        )
+    ar_q = db.query(UAESalesInvoice).filter(
+        UAESalesInvoice.tenant_id == tenant_id,
+        UAESalesInvoice.outstanding > 0,
+        UAESalesInvoice.status.in_(["sent", "partial", "overdue", "posted"]),
     )
     if company_id:
         ar_q = ar_q.filter(UAESalesInvoice.company_id == company_id)
-    ar_rows = ar_q.all()
-
-    # AP: open purchase invoices
-    ap_q = (
-        db.query(UAEPurchaseInvoice)
-        .filter(
-            UAEPurchaseInvoice.tenant_id == tenant_id,
-            UAEPurchaseInvoice.outstanding > 0,
-            UAEPurchaseInvoice.status.in_(["posted", "approved", "partial"]),
-        )
+    ap_q = db.query(UAEPurchaseInvoice).filter(
+        UAEPurchaseInvoice.tenant_id == tenant_id,
+        UAEPurchaseInvoice.outstanding > 0,
+        UAEPurchaseInvoice.status.in_(["posted", "approved", "partial"]),
     )
     if company_id:
         ap_q = ap_q.filter(UAEPurchaseInvoice.company_id == company_id)
-    ap_rows = ap_q.all()
 
-    ar_by_week: dict[int, float] = {w: 0.0 for w in range(1, 14)}
-    ap_by_week: dict[int, float] = {w: 0.0 for w in range(1, 14)}
+    inflow_items: dict[int, list[dict[str, Any]]] = {w: [] for w in range(1, 14)}
+    outflow_items: dict[int, list[dict[str, Any]]] = {w: [] for w in range(1, 14)}
+    adjustments: dict[int, list[dict[str, Any]]] = {w: [] for w in range(1, 14)}
 
-    for inv in ar_rows:
-        ar_by_week[_week_bucket(inv.due_date)] += _m(inv.outstanding)
-    for inv in ap_rows:
-        ap_by_week[_week_bucket(inv.due_date)] += _m(inv.outstanding)
+    for inv in ar_q.all():
+        week, basis = _bucket(inv.due_date)
+        inflow_items[week].append({
+            "source_type": "SALES_INVOICE", "source_id": inv.id, "reference": inv.invoice_number,
+            "due_date": inv.due_date.isoformat() if inv.due_date else None,
+            "amount": _m(inv.outstanding), "basis": basis,
+        })
+    for inv in ap_q.all():
+        week, basis = _bucket(inv.due_date)
+        outflow_items[week].append({
+            "source_type": "PURCHASE_INVOICE", "source_id": inv.id, "reference": inv.invoice_number,
+            "due_date": inv.due_date.isoformat() if inv.due_date else None,
+            "amount": _m(inv.outstanding), "basis": basis,
+        })
+    for rc in unapplied or []:
+        adjustments[1].append({
+            "source_type": "UNAPPLIED_RECEIPT", "source_id": rc["receipt_je_id"],
+            "reference": rc.get("description"), "due_date": rc.get("entry_date"),
+            "amount": -_m(rc["unallocated_balance"]), "basis": "ALREADY_IN_BANK_OFFSET",
+        })
 
     cash = opening_cash
     rows = []
     for w in range(1, 14):
-        week_start = (today + timedelta(weeks=w - 1)).isoformat()
-        inflow  = round(ar_by_week[w], 2)
-        outflow = round(ap_by_week[w], 2)
+        inv_in = round(sum(i["amount"] for i in inflow_items[w]), 2)
+        adj = round(sum(i["amount"] for i in adjustments[w]), 2)
+        inflow = round(inv_in + adj, 2)
+        outflow = round(sum(i["amount"] for i in outflow_items[w]), 2)
         cash = round(cash + inflow - outflow, 2)
+        all_items = inflow_items[w] + outflow_items[w]
         rows.append({
             "week": w,
-            "week_start": week_start,
+            "week_start": (today + timedelta(weeks=w - 1)).isoformat(),
             "inflow": inflow,
+            "inflow_invoices": inv_in,
+            "inflow_adjustments": adj,
             "outflow": outflow,
             "closing_cash": cash,
             "source": "ACTUAL_INVOICES",
+            "contains_assumptions": any(i["basis"] != "DUE_DATE" for i in all_items),
+            "inflow_items": inflow_items[w] + adjustments[w],
+            "outflow_items": outflow_items[w],
         })
     return rows
 
@@ -259,7 +280,7 @@ def build_working_capital(
     stmt_cash = _bank_statement_cash(db, tenant_id=tenant_id, company_id=company_id)
 
     cash_balance = gl_cash["gl_cash_balance"]
-    current_assets = round(ar["total"] + cash_balance, 2)
+    current_assets = round(ar["net_total"] + cash_balance, 2)
     current_liabilities = ap["total"]
     nwc = round(current_assets - current_liabilities, 2)
 
@@ -268,6 +289,7 @@ def build_working_capital(
         tenant_id=tenant_id,
         company_id=company_id,
         opening_cash=cash_balance,
+        unapplied=ar["unapplied_receipts"],
     )
 
     runway_weeks = _runway_weeks(forecast) if forecast else 0
@@ -350,24 +372,20 @@ def _scenario_forecast(
     base_forecast: list[dict[str, Any]],
     *,
     opening_cash: float,
-    # Optimistic: collect 20% more AR, pay 15% less AP each week
-    # Conservative: collect 25% less AR, 15% more AP (early payments)
     ar_optimistic_factor: float = 1.20,
     ar_conservative_factor: float = 0.75,
     ap_optimistic_factor: float = 0.85,
     ap_conservative_factor: float = 1.15,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Generate optimistic and conservative variants from the base transaction-driven forecast.
-
-    Items labelled source=ACTUAL_INVOICES are real; scenario adjustments are labelled ASSUMPTION.
-    The base scenario comes directly from _thirteen_week_forecast_tx (source=ACTUAL_INVOICES).
-    """
-    def _apply(factor_ar: float, factor_ap: float, label: str) -> list[dict[str, Any]]:
+    """Base = transaction-backed forecast. Optimistic / conservative apply explicit ASSUMPTION
+    factors to the invoice amounts; the already-in-bank offset is never scaled."""
+    def _apply(f_ar: float, f_ap: float, label: str) -> list[dict[str, Any]]:
         cash = opening_cash
+        is_base = f_ar == 1.0 and f_ap == 1.0
         rows = []
         for row in base_forecast:
-            inflow = round(row["inflow"] * factor_ar, 2)
-            outflow = round(row["outflow"] * factor_ap, 2)
+            inflow = round(row["inflow_invoices"] * f_ar + row["inflow_adjustments"], 2)
+            outflow = round(row["outflow"] * f_ap, 2)
             cash = round(cash + inflow - outflow, 2)
             rows.append({
                 "week": row["week"],
@@ -375,12 +393,9 @@ def _scenario_forecast(
                 "inflow": inflow,
                 "outflow": outflow,
                 "closing_cash": cash,
-                "source": "ACTUAL_INVOICES" if (factor_ar == 1.0 and factor_ap == 1.0) else "ASSUMPTION",
+                "source": "ACTUAL_INVOICES" if is_base else "ASSUMPTION",
                 "scenario": label,
-                "adjustment_note": (
-                    None if (factor_ar == 1.0 and factor_ap == 1.0)
-                    else f"AR ×{factor_ar}, AP ×{factor_ap} vs base invoice schedule"
-                ),
+                "adjustment_note": None if is_base else f"AR x{f_ar}, AP x{f_ap} applied to the base invoice schedule",
             })
         return rows
 

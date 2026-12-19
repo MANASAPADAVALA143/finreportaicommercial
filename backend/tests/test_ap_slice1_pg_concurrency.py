@@ -33,10 +33,20 @@ from app.services import ap_settlement_service as settle
 from app.services.uae_journal_service import create_journal_entry as real_create_journal_entry
 
 
+_PROTECTED_PORTS = ("55432", "55433", "55434", "55435")
+
+
 def _postgres_url() -> str | None:
-    for key in ("AP_SLICE1_PG_URL", "DATABASE_URL", "SQLALCHEMY_DATABASE_URI"):
+    # This fixture DROPs tables. Only the dedicated variable is honoured: DATABASE_URL is
+    # shared process-wide (other test modules set it at import) and has hit real staging.
+    for key in ("AP_SLICE1_PG_URL",):
         raw = (os.environ.get(key) or "").strip()
         if raw.startswith("postgres"):
+            if any(f":{port}/" in raw for port in _PROTECTED_PORTS):
+                raise RuntimeError(
+                    f"{key} points at a protected staging/verify database; "
+                    "this test drops tables and must use a disposable database."
+                )
             if raw.startswith("postgres://"):
                 return "postgresql+psycopg2://" + raw[len("postgres://") :]
             if raw.startswith("postgresql://") and "+psycopg" not in raw:

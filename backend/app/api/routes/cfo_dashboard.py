@@ -67,7 +67,7 @@ async def get_dashboard_data(
     company_id: Optional[str] = Query(None),
     workspace_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
-    ctx: WorkspaceContext = Depends(validate_workspace),
+    ctx: WorkspaceContext = Depends(workspace_reader),
 ):
     """CFO dashboard — live GL when available, falls back to uploaded file."""
     from app.services.working_capital_service import build_working_capital

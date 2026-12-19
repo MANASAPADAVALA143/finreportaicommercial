@@ -1,11 +1,17 @@
-"""CFO Live Financial Statements — P&L, Balance Sheet, Cash Flow from live PostgreSQL GL.
+"""CFO Live Financial Statements — Trial Balance, P&L, Balance Sheet, Cash Flow from the live GL.
 
-Reads posted journal entries directly from uae_journal_entries/uae_journal_lines.
-No file upload required. Balance sheet accounts are cumulative (all periods);
-P&L accounts are period-scoped (current YYYY-MM only).
+Source of truth: POSTED journal lines only (uae_journal_entries.status = 'posted').
+Classification comes from the chart of accounts (account_type / sub_type), never from guessed
+code ranges.
 
-Output structure mirrors the IFRS presentation used by the existing statement_generator
-so the same frontend components can consume it.
+Conventions
+  * period = 'YYYY-MM'. P&L is that month; balance sheet and trial balance are cumulative
+    through the END of that month (later periods never leak in).
+  * No closing entries are assumed. Cumulative P&L is presented in equity as
+    "Retained earnings (prior periods, unclosed)" + "Profit for the period", so
+    Assets = Liabilities + Equity holds exactly.
+  * Cash flow is the indirect method from period movements; closing cash is checked against the
+    GL cash accounts (reconciles_to_gl_cash).
 """
 from __future__ import annotations
 
@@ -13,13 +19,16 @@ from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
-from app.models.fpa_master import FPALineItem
+from app.models.fpa_master import FpaMasterRow
 from app.models.uae_accounting_full import UAEAccount, UAEJournalEntry, UAEJournalLine
 
 _TWO = Decimal("0.01")
 _ZERO = Decimal("0.00")
+_PL_TYPES = {"income", "revenue", "expense"}
+_BS_TYPES = {"asset", "liability", "equity"}
 
 
 def _d(v: Any) -> Decimal:
@@ -36,293 +45,272 @@ def _f(v: Any) -> float:
 # ── CoA lookup ────────────────────────────────────────────────────────────────
 
 def _load_accounts(db: Session, tenant_id: str, company_id: str | None) -> dict[str, dict]:
-    q = db.query(UAEAccount).filter(
-        UAEAccount.tenant_id == tenant_id,
-        UAEAccount.is_active == True,
-    )
+    q = db.query(UAEAccount).filter(UAEAccount.tenant_id == tenant_id, UAEAccount.is_active == True)  # noqa: E712
     if company_id:
         q = q.filter(UAEAccount.company_id == company_id)
-    return {
-        a.code: {
+    out: dict[str, dict] = {}
+    for a in q.all():
+        out.setdefault(a.code, {
             "type": (a.account_type or "").lower(),
+            "sub": (a.sub_type or "").lower(),
             "name": a.name or a.code,
             "code": a.code,
-        }
-        for a in q.all()
-    }
+        })
+    return out
 
 
-# ── GL scan (cumulative BS, period P&L) ──────────────────────────────────────
+def _is_cash(code: str, acct: dict) -> bool:
+    n = acct.get("name", "").lower()
+    return acct.get("type") == "asset" and ("cash" in n or "bank" in n)
 
-def _scan_gl(
-    db: Session,
-    tenant_id: str,
-    period: str,
-    company_id: str | None,
-    accounts: dict[str, dict],
-) -> tuple[dict[str, Decimal], dict[str, Decimal]]:
-    """Returns (bs_net, pl_net) keyed by account_code.
 
-    bs_net — net debit balance (dr - cr) across ALL periods for BS accounts.
-    pl_net — net for P&L accounts in `period` only.
-    """
-    BS_TYPES = {"asset", "liability", "equity"}
-    PL_TYPES = {"income", "revenue", "expense"}
+# ── GL aggregation ────────────────────────────────────────────────────────────
 
-    # Balance sheet: all posted JEs, no period filter
-    bs_q = (
-        db.query(UAEJournalLine, UAEJournalEntry)
-        .join(UAEJournalEntry, UAEJournalLine.journal_entry_id == UAEJournalEntry.id)
-        .filter(UAEJournalEntry.tenant_id == tenant_id, UAEJournalEntry.status == "posted")
-    )
-    if company_id:
-        bs_q = bs_q.filter(UAEJournalEntry.company_id == company_id)
+def _aggregate(db: Session, tenant_id: str, company_id: str | None, period: str) -> dict[str, dict[str, Decimal]]:
+    """Per account: debit/credit sums cumulative-to-period-end, within the period, and before it."""
+    in_period = UAEJournalEntry.period == period
+    before = UAEJournalEntry.period < period
 
-    # P&L: only current period
-    pl_q = (
-        db.query(UAEJournalLine, UAEJournalEntry)
+    def _sum(col, cond):
+        return func.coalesce(func.sum(case((cond, col), else_=0)), 0)
+
+    q = (
+        db.query(
+            UAEJournalLine.account_code,
+            func.coalesce(func.sum(UAEJournalLine.debit), 0),
+            func.coalesce(func.sum(UAEJournalLine.credit), 0),
+            _sum(UAEJournalLine.debit, in_period), _sum(UAEJournalLine.credit, in_period),
+            _sum(UAEJournalLine.debit, before), _sum(UAEJournalLine.credit, before),
+        )
         .join(UAEJournalEntry, UAEJournalLine.journal_entry_id == UAEJournalEntry.id)
         .filter(
             UAEJournalEntry.tenant_id == tenant_id,
             UAEJournalEntry.status == "posted",
-            UAEJournalEntry.period == period,
+            UAEJournalEntry.period <= period,
         )
+        .group_by(UAEJournalLine.account_code)
     )
     if company_id:
-        pl_q = pl_q.filter(UAEJournalEntry.company_id == company_id)
-
-    bs_net: dict[str, Decimal] = {}
-    pl_net: dict[str, Decimal] = {}
-
-    for line, _je in bs_q.all():
-        code = line.account_code or ""
-        at = accounts.get(code, {}).get("type", "")
-        if at in BS_TYPES:
-            net = _d(line.debit) - _d(line.credit)
-            bs_net[code] = bs_net.get(code, _ZERO) + net
-
-    for line, _je in pl_q.all():
-        code = line.account_code or ""
-        at = accounts.get(code, {}).get("type", "")
-        if at in PL_TYPES:
-            net = _d(line.debit) - _d(line.credit)
-            pl_net[code] = pl_net.get(code, _ZERO) + net
-
-    return bs_net, pl_net
+        q = q.filter(UAEJournalEntry.company_id == company_id)
+    rows: dict[str, dict[str, Decimal]] = {}
+    for code, cdr, ccr, pdr, pcr, bdr, bcr in q.all():
+        rows[code or ""] = {
+            "cum_dr": _d(cdr), "cum_cr": _d(ccr),
+            "per_dr": _d(pdr), "per_cr": _d(pcr),
+            "pri_dr": _d(bdr), "pri_cr": _d(bcr),
+        }
+    return rows
 
 
-# ── P&L (Income Statement) ────────────────────────────────────────────────────
+def _net(r: dict[str, Decimal], kind: str) -> Decimal:
+    """Debit-minus-credit for 'cum' (to period end), 'per' (in period) or 'pri' (before period)."""
+    return r[f"{kind}_dr"] - r[f"{kind}_cr"]
 
-def _build_pnl(pl_net: dict[str, Decimal], accounts: dict[str, dict]) -> dict[str, Any]:
-    revenue = _ZERO
-    cogs = _ZERO
-    opex = _ZERO
-    other_income = _ZERO
-    finance_costs = _ZERO
-    tax_expense = _ZERO
+
+# ── Trial balance ─────────────────────────────────────────────────────────────
+
+def _build_trial_balance(agg: dict, accounts: dict) -> dict[str, Any]:
     lines = []
+    tot_dr = tot_cr = _ZERO
+    for code in sorted(agg):
+        r = agg[code]
+        a = accounts.get(code, {})
+        closing = _net(r, "cum")
+        opening = _net(r, "pri")
+        dr = closing if closing > 0 else _ZERO
+        cr = -closing if closing < 0 else _ZERO
+        tot_dr += dr
+        tot_cr += cr
+        lines.append({
+            "code": code, "name": a.get("name", code), "type": a.get("type") or "unmapped",
+            "mapped": code in accounts,
+            "opening": _f(opening), "period_debit": _f(r["per_dr"]), "period_credit": _f(r["per_cr"]),
+            "closing_debit": _f(dr), "closing_credit": _f(cr),
+        })
+    return {
+        "basis": "Cumulative to period end (no closing entries assumed)",
+        "lines": lines,
+        "total_debit": _f(tot_dr), "total_credit": _f(tot_cr),
+        "balanced": abs(tot_dr - tot_cr) < Decimal("0.01"),
+    }
 
-    for code, net in pl_net.items():
-        at = accounts.get(code, {}).get("type", "")
-        name = accounts.get(code, {}).get("name", code)
-        if at in ("income", "revenue"):
-            # Revenues are credit-normal: net = dr - cr → revenue amount = -net
+
+# ── P&L ───────────────────────────────────────────────────────────────────────
+
+def _build_pnl(agg: dict, accounts: dict) -> dict[str, Any]:
+    revenue = cogs = opex = depreciation = other_income = finance = tax = _ZERO
+    lines = []
+    for code, r in agg.items():
+        a = accounts.get(code)
+        if not a or a["type"] not in _PL_TYPES:
+            continue
+        net = _net(r, "per")
+        if net == 0 and r["per_dr"] == 0 and r["per_cr"] == 0:
+            continue
+        if a["type"] in ("income", "revenue"):
             amt = -net
-            revenue += amt
-            lines.append({"code": code, "name": name, "category": "revenue", "amount": float(amt)})
-        elif at == "expense":
-            # Expenses are debit-normal: net = dr - cr → expense amount = net
-            amt = net
-            code_int = int(code) if code.isdigit() else 0
-            if 5000 <= code_int <= 5999:
-                cogs += amt
-                cat = "cogs"
-            elif 6000 <= code_int <= 6999:
-                opex += amt
-                cat = "opex"
-            elif "finance" in name.lower() or "interest" in name.lower():
-                finance_costs += amt
-                cat = "finance_costs"
-            elif "tax" in name.lower():
-                tax_expense += amt
-                cat = "tax"
+            if "other" in a["sub"]:
+                other_income += amt; cat = "other_income"
             else:
-                opex += amt
-                cat = "opex"
-            lines.append({"code": code, "name": name, "category": cat, "amount": float(amt)})
+                revenue += amt; cat = "revenue"
+        else:
+            amt = net
+            if a["sub"] == "cogs":
+                cogs += amt; cat = "cogs"
+            elif a["sub"] == "depreciation":
+                depreciation += amt; cat = "depreciation"
+            elif a["sub"] == "finance":
+                finance += amt; cat = "finance_costs"
+            elif a["sub"] == "tax":
+                tax += amt; cat = "tax"
+            else:
+                opex += amt; cat = "opex"
+        lines.append({"code": code, "name": a["name"], "category": cat, "amount": _f(amt)})
 
     gross_profit = revenue - cogs
     ebitda = gross_profit - opex
-    ebit = ebitda
-    pbt = ebit - finance_costs
-    pat = pbt - tax_expense
-
+    ebit = ebitda - depreciation
+    pbt = ebit + other_income - finance
+    pat = pbt - tax
     return {
-        "revenue": float(revenue),
-        "cogs": float(cogs),
-        "gross_profit": float(gross_profit),
+        "revenue": _f(revenue), "cogs": _f(cogs), "gross_profit": _f(gross_profit),
         "gross_margin_pct": float(gross_profit / revenue * 100) if revenue else None,
-        "opex": float(opex),
-        "ebitda": float(ebitda),
-        "ebit": float(ebit),
-        "finance_costs": float(finance_costs),
-        "pbt": float(pbt),
-        "tax_expense": float(tax_expense),
-        "pat": float(pat),
+        "opex": _f(opex), "ebitda": _f(ebitda), "depreciation": _f(depreciation), "ebit": _f(ebit),
+        "other_income": _f(other_income), "finance_costs": _f(finance), "pbt": _f(pbt),
+        "tax_expense": _f(tax), "pat": _f(pat),
         "net_margin_pct": float(pat / revenue * 100) if revenue else None,
-        "lines": lines,
+        "lines": sorted(lines, key=lambda x: x["code"]),
     }
 
 
-# ── Balance Sheet ─────────────────────────────────────────────────────────────
+# ── Balance sheet ─────────────────────────────────────────────────────────────
 
-def _build_bs(bs_net: dict[str, Decimal], accounts: dict[str, dict]) -> dict[str, Any]:
-    # Bucket by account code ranges (UAE CoA seed)
-    # 10xx = current assets (cash/bank)
-    # 1100 = trade receivables
-    # 1200+ = other current assets
-    # 15xx = non-current assets
-    # 20xx = current liabilities
-    # 30xx = AP / trade payables
-    # 40xx = long-term debt
-    # 50xx+ = equity
-    current_assets: dict[str, float] = {}
-    noncurrent_assets: dict[str, float] = {}
-    current_liab: dict[str, float] = {}
-    noncurrent_liab: dict[str, float] = {}
-    equity: dict[str, float] = {}
+def _build_bs(agg: dict, accounts: dict, pnl: dict) -> dict[str, Any]:
+    ca: dict[str, float] = {}
+    nca: dict[str, float] = {}
+    cl: dict[str, float] = {}
+    ncl: dict[str, float] = {}
+    eq: dict[str, float] = {}
+    pl_cum = _ZERO       # cumulative P&L (credit-positive profit) through period end
+    unmapped = _ZERO
 
-    for code, net in bs_net.items():
-        at = accounts.get(code, {}).get("type", "")
-        name = accounts.get(code, {}).get("name", code)
-        ci = int(code) if code.isdigit() else 0
+    for code, r in agg.items():
+        a = accounts.get(code)
+        net = _net(r, "cum")
+        if a is None:
+            unmapped += net
+            continue
+        label = f"{code} {a['name']}"
+        if a["type"] == "asset":
+            if net != 0:
+                (ca if a["sub"] == "current asset" else nca)[label] = _f(net)
+        elif a["type"] == "liability":
+            if net != 0:
+                (cl if a["sub"] == "current liability" else ncl)[label] = _f(-net)
+        elif a["type"] == "equity":
+            if net != 0:
+                eq[label] = _f(-net)
+        elif a["type"] in _PL_TYPES:
+            pl_cum += -net
 
-        if at == "asset":
-            # Debit-normal: net = dr - cr (positive = asset balance)
-            if ci < 1500:
-                current_assets[f"{code} {name}"] = float(net)
-            else:
-                noncurrent_assets[f"{code} {name}"] = float(net)
-        elif at == "liability":
-            # Credit-normal: net = dr - cr (negative = liability balance; flip sign for presentation)
-            if ci < 4000:
-                current_liab[f"{code} {name}"] = float(-net)
-            else:
-                noncurrent_liab[f"{code} {name}"] = float(-net)
-        elif at == "equity":
-            equity[f"{code} {name}"] = float(-net)
+    profit_period = _d(pnl["pat"])
+    retained_prior = pl_cum - profit_period
+    if retained_prior != 0:
+        eq["Retained earnings (prior periods, unclosed)"] = _f(retained_prior)
+    if profit_period != 0:
+        eq["Profit for the period"] = _f(profit_period)
 
-    total_ca = sum(v for v in current_assets.values())
-    total_nca = sum(v for v in noncurrent_assets.values())
-    total_assets = total_ca + total_nca
-    total_cl = sum(v for v in current_liab.values())
-    total_ncl = sum(v for v in noncurrent_liab.values())
-    total_liab = total_cl + total_ncl
-    total_eq = sum(v for v in equity.values())
-    total_liab_eq = total_liab + total_eq
-
-    # Retained earnings plug to balance (net profit from P&L adds to equity)
-    balance_diff = round(total_assets - total_liab_eq, 2)
-
+    tca, tnca = sum(ca.values()), sum(nca.values())
+    tcl, tncl = sum(cl.values()), sum(ncl.values())
+    teq = sum(eq.values())
+    total_assets = round(tca + tnca, 2)
+    total_le = round(tcl + tncl + teq, 2)
+    diff = round(total_assets - total_le, 2)
     return {
-        "current_assets": current_assets,
-        "total_current_assets": round(total_ca, 2),
-        "noncurrent_assets": noncurrent_assets,
-        "total_noncurrent_assets": round(total_nca, 2),
-        "total_assets": round(total_assets, 2),
-        "current_liabilities": current_liab,
-        "total_current_liabilities": round(total_cl, 2),
-        "noncurrent_liabilities": noncurrent_liab,
-        "total_noncurrent_liabilities": round(total_ncl, 2),
-        "total_liabilities": round(total_liab, 2),
-        "equity": equity,
-        "total_equity": round(total_eq, 2),
-        "total_liabilities_and_equity": round(total_liab_eq, 2),
-        "balance_check": {
-            "balanced": abs(balance_diff) < 1.0,
-            "difference": balance_diff,
-        },
+        "current_assets": ca, "total_current_assets": round(tca, 2),
+        "noncurrent_assets": nca, "total_noncurrent_assets": round(tnca, 2),
+        "total_assets": total_assets,
+        "current_liabilities": cl, "total_current_liabilities": round(tcl, 2),
+        "noncurrent_liabilities": ncl, "total_noncurrent_liabilities": round(tncl, 2),
+        "total_liabilities": round(tcl + tncl, 2),
+        "equity": eq, "total_equity": round(teq, 2),
+        "total_liabilities_and_equity": total_le,
+        "unmapped_balance": _f(unmapped),
+        "balance_check": {"balanced": abs(diff) < 0.01 and unmapped == 0, "difference": diff},
     }
 
 
-# ── Cash Flow (IAS 7 indirect method simplified) ─────────────────────────────
+# ── Cash flow (indirect, from period movements) ───────────────────────────────
 
-def _build_cash_flow(
-    pnl: dict[str, Any],
-    bs_net: dict[str, Decimal],
-    pl_net: dict[str, Decimal],
-    accounts: dict[str, dict],
-    opening_cash: float,
-) -> dict[str, Any]:
-    """IAS 7 indirect — start from net profit, adjust for non-cash + WC movements.
+def _build_cash_flow(agg: dict, accounts: dict, pnl: dict) -> dict[str, Any]:
+    opening = closing = _ZERO
+    d_noncash_ca = d_cl = d_nca = d_ncl = d_eq = _ZERO
+    for code, r in agg.items():
+        a = accounts.get(code)
+        if a is None:
+            continue
+        mv = _net(r, "per")   # debit-positive movement in the period
+        if _is_cash(code, a):
+            opening += _net(r, "pri")
+            closing += _net(r, "cum")
+        elif a["type"] == "asset":
+            if a["sub"] == "current asset":
+                d_noncash_ca += mv
+            else:
+                d_nca += mv
+        elif a["type"] == "liability":
+            if a["sub"] == "current liability":
+                d_cl += -mv
+            else:
+                d_ncl += -mv
+        elif a["type"] == "equity":
+            d_eq += -mv
 
-    Simplified approach: estimate WC movements from subledger balances.
-    AR, AP, inventory movements are approximated from GL account movements.
-    """
-    pat = pnl["pat"]
-
-    # Depreciation add-back (non-cash): sum of expense lines with 'depreciation' in name
-    depreciation = sum(
-        abs(v)
-        for code, v in pl_net.items()
-        if "deprec" in accounts.get(code, {}).get("name", "").lower()
-    )
-
-    # Working capital movements from BS (net change in AR/AP/inventory)
-    # We use the cumulative BS balances as proxies since we don't have prior period
-    ar_balance = sum(
-        float(net) for code, net in bs_net.items()
-        if code == "1100" or accounts.get(code, {}).get("name", "").lower().find("receivable") >= 0
-    )
-    ap_balance = sum(
-        float(-net) for code, net in bs_net.items()
-        if accounts.get(code, {}).get("type", "") == "liability"
-        and (code in ("3001", "2100") or "payable" in accounts.get(code, {}).get("name", "").lower())
-    )
-
-    # Cash flows — operating
-    operating = round(pat + depreciation - ar_balance + ap_balance, 2)
-
-    # Cash flows — investing (CapEx proxy: non-current asset debit movements)
-    capex = sum(
-        float(net) for code, net in bs_net.items()
-        if accounts.get(code, {}).get("type", "") == "asset"
-        and (int(code) >= 1500 if code.isdigit() else False)
-    )
-    investing = round(-capex, 2)
-
-    # Cash flows — financing (debt repayments proxy)
-    lt_debt = sum(
-        float(-net) for code, net in bs_net.items()
-        if accounts.get(code, {}).get("type", "") == "liability"
-        and (int(code) >= 4000 if code.isdigit() else False)
-    )
-    financing = round(lt_debt, 2)
-
-    net_change = round(operating + investing + financing, 2)
-    closing_cash = round(opening_cash + net_change, 2)
-
+    pat = _d(pnl["pat"])
+    dep = _d(pnl["depreciation"])
+    operating = pat + dep - d_noncash_ca + d_cl
+    investing = -(d_nca + dep)          # net movement in non-current assets = capex - depreciation
+    financing = d_ncl + d_eq
+    net_change = operating + investing + financing
+    computed_closing = opening + net_change
     return {
-        "opening_cash": round(opening_cash, 2),
+        "opening_cash": _f(opening),
         "operating": {
-            "net_profit": round(pat, 2),
-            "add_depreciation": round(float(depreciation), 2),
-            "movement_ar": round(-ar_balance, 2),
-            "movement_ap": round(ap_balance, 2),
-            "net_operating": operating,
+            "net_profit": _f(pat), "add_depreciation": _f(dep),
+            "movement_ar": _f(-d_noncash_ca),
+            "movement_ap": _f(d_cl),
+            "net_operating": _f(operating),
         },
-        "investing": {
-            "capex": round(-capex, 2),
-            "net_investing": investing,
-        },
-        "financing": {
-            "net_debt_movement": round(lt_debt, 2),
-            "net_financing": financing,
-        },
-        "net_change_in_cash": net_change,
-        "closing_cash": closing_cash,
-        "note": "IAS 7 indirect — simplified from GL balances. Use full statement_generator for IFRS-mapped statements.",
+        "investing": {"capex": _f(-(d_nca + dep)), "net_investing": _f(investing)},
+        "financing": {"net_debt_movement": _f(d_ncl), "equity_movement": _f(d_eq), "net_financing": _f(financing)},
+        "net_change_in_cash": _f(net_change),
+        "closing_cash": _f(computed_closing),
+        "gl_closing_cash": _f(closing),
+        "reconciles_to_gl_cash": abs(computed_closing - closing) < Decimal("0.01"),
+        "note": (
+            "IAS 7 indirect. 'movement_ar' = change in all non-cash current assets; 'movement_ap' = change in "
+            "all current liabilities; both from GL period movements."
+        ),
     }
+
+
+# ── Entity-level summary ──────────────────────────────────────────────────────
+
+def _entity_summaries(db: Session, tenant_id: str, period: str) -> list[dict[str, Any]]:
+    ids = [r[0] for r in db.query(UAEJournalEntry.company_id)
+           .filter(UAEJournalEntry.tenant_id == tenant_id, UAEJournalEntry.status == "posted",
+                   UAEJournalEntry.period <= period)
+           .distinct().all() if r[0]]
+    out = []
+    for cid in sorted(ids):
+        acc = _load_accounts(db, tenant_id, cid)
+        agg = _aggregate(db, tenant_id, cid, period)
+        pnl = _build_pnl(agg, acc)
+        bs = _build_bs(agg, acc, pnl)
+        out.append({"company_id": cid, "revenue": pnl["revenue"], "pat": pnl["pat"],
+                    "total_assets": bs["total_assets"], "total_liabilities": bs["total_liabilities"],
+                    "total_equity": bs["total_equity"], "balanced": bs["balance_check"]["balanced"]})
+    return out
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -334,29 +322,16 @@ def build_live_financial_statements(
     company_id: str | None,
     period: str | None = None,
 ) -> dict[str, Any]:
-    """Generate P&L, Balance Sheet and Cash Flow from live PostgreSQL GL.
-
-    Returns a fully-structured financial statements package. Balance sheet
-    accounts are cumulative (all posted JEs); P&L is period-scoped.
-
-    Parameters
-    ----------
-    period : YYYY-MM string. Defaults to current month.
-    """
+    """Trial balance, P&L, balance sheet and cash flow from posted GL. period = YYYY-MM (default: now)."""
     period = period or date.today().strftime("%Y-%m")
     accounts = _load_accounts(db, tenant_id, company_id)
-    bs_net, pl_net = _scan_gl(db, tenant_id, period, company_id, accounts)
+    agg = _aggregate(db, tenant_id, company_id, period)
 
-    pnl = _build_pnl(pl_net, accounts)
-    bs = _build_bs(bs_net, accounts)
-    # Opening cash = sum of all cash/bank asset accounts from BS
-    opening_cash = sum(
-        v for k, v in bs["current_assets"].items()
-        if "cash" in k.lower() or "bank" in k.lower() or k.startswith("100")
-    )
-    cf = _build_cash_flow(pnl, bs_net, pl_net, accounts, opening_cash=opening_cash)
-
-    has_data = bool(bs_net) or bool(pl_net)
+    pnl = _build_pnl(agg, accounts)
+    bs = _build_bs(agg, accounts, pnl)
+    cf = _build_cash_flow(agg, accounts, pnl)
+    tb = _build_trial_balance(agg, accounts)
+    has_data = bool(agg)
 
     return {
         "as_of": date.today().isoformat(),
@@ -365,18 +340,19 @@ def build_live_financial_statements(
         "company_id": company_id,
         "currency": "AED",
         "source": "LIVE_GL",
-        "scope": {
-            "balance_sheet": "ALL_PERIODS_CUMULATIVE",
-            "pnl": f"PERIOD_{period}",
-        },
+        "scope": {"balance_sheet": f"CUMULATIVE_THROUGH_{period}", "pnl": f"PERIOD_{period}"},
         "has_data": has_data,
+        "trial_balance": tb,
         "income_statement": pnl,
         "balance_sheet": bs,
         "cash_flow": cf,
+        "by_entity": [] if company_id else _entity_summaries(db, tenant_id, period),
         "data_quality": {
             "account_count": len(accounts),
-            "bs_account_lines": len(bs_net),
-            "pl_account_lines": len(pl_net),
+            "gl_accounts_with_activity": len(agg),
+            "unmapped_gl_accounts": sorted(c for c in agg if c not in accounts),
+            "bs_account_lines": sum(1 for c in agg if accounts.get(c, {}).get("type") in _BS_TYPES),
+            "pl_account_lines": len(pnl["lines"]),
             "has_live_data": has_data,
         },
     }
@@ -417,30 +393,60 @@ def build_budget_vs_actual(
         "net_profit": pnl["pat"],
     }
 
-    # FP&A budget rows for this company / section=PL
-    q = db.query(FPALineItem).filter(FPALineItem.section == "PL")
+    # Budget: rows of the most recent FP&A upload for this company (section PL).
+    q = db.query(FpaMasterRow).filter(FpaMasterRow.section == "PL")
     if company_id:
-        q = q.filter(FPALineItem.company_id == company_id)
-    fpa_rows = q.order_by(FPALineItem.row_order).all()
+        q = q.filter(FpaMasterRow.company_id == company_id)
+    latest = q.order_by(FpaMasterRow.uploaded_at.desc(), FpaMasterRow.id.desc()).first()
+    fpa_rows = q.filter(FpaMasterRow.upload_id == latest.upload_id).order_by(FpaMasterRow.id).all() if latest else []
+
+    # Actuals: live GL per account code. Month = this period; YTD = Jan..period.
+    def _gl_amounts(per: str) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for code, r in _aggregate(db, tenant_id, company_id, per).items():
+            t = accounts.get(code, {}).get("type", "")
+            if t in _PL_TYPES:
+                net = _net(r, "per")
+                out[code] = float(-net if t in ("income", "revenue") else net)
+        return out
+
+    accounts = _load_accounts(db, tenant_id, company_id)
+    month_gl = _gl_amounts(period)
+    ytd_gl: dict[str, float] = {}
+    for m in range(1, month_idx + 2):
+        for code, amt in _gl_amounts(f"{year}-{m:02d}").items():
+            ytd_gl[code] = ytd_gl.get(code, 0.0) + amt
 
     budget_lines: list[dict[str, Any]] = []
     for row in fpa_rows:
         budgets = row.budgets_list()
-        budget_month = budgets[month_idx] if month_idx < len(budgets) else 0.0
-        actuals = row.actuals_list()
-        actual_month = actuals[month_idx] if month_idx < len(actuals) else 0.0
-        variance = round(actual_month - budget_month, 2)
-        variance_pct = round((variance / budget_month * 100) if budget_month else 0.0, 1)
+        budget_month = budgets[month_idx] if month_idx < len(budgets) else None
+        ytd_budget = round(sum(budgets[:month_idx + 1]), 2) if budgets else None
+        code = (row.account_code or "").strip()
+        matched = bool(code) and code in accounts
+        actual_month = round(month_gl.get(code, 0.0), 2) if matched else None
+        ytd_actual = round(ytd_gl.get(code, 0.0), 2) if matched else None
+        is_income = (row.account_type or "").lower() in ("income", "revenue")
+        variance = variance_pct = None
+        favourable = None
+        if actual_month is not None and budget_month is not None:
+            variance = round(actual_month - budget_month, 2)
+            variance_pct = round(variance / budget_month * 100, 1) if budget_month else None
+            favourable = None if variance == 0 else (variance > 0 if is_income else variance < 0)
         budget_lines.append({
-            "label": row.label,
+            "label": row.account_name,
+            "account_code": code or None,
+            "account_type": row.account_type,
             "section": row.section,
-            "actual": round(actual_month, 2),
-            "budget": round(budget_month, 2),
+            "gl_matched": matched,
+            "budget_set": budget_month is not None,
+            "actual": actual_month,
+            "budget": None if budget_month is None else round(budget_month, 2),
             "variance": variance,
             "variance_pct": variance_pct,
-            "status": "over" if variance > 0 else ("under" if variance < 0 else "on_budget"),
-            "ytd_actual": round(sum(actuals[:month_idx + 1]), 2),
-            "ytd_budget": round(sum(budgets[:month_idx + 1]), 2),
+            "favourable": favourable,
+            "ytd_actual": ytd_actual,
+            "ytd_budget": ytd_budget,
         })
 
     has_budget = len(budget_lines) > 0

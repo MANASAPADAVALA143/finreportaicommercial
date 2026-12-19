@@ -63,7 +63,9 @@ def _receipt_je(db: Session, *, tenant_id: str, company_id: str | None, receipt_
     q = db.query(UAEJournalEntry).filter(
         UAEJournalEntry.id == receipt_je_id,
         UAEJournalEntry.tenant_id == tenant_id,
-        UAEJournalEntry.source.in_([AR_RECEIPT_SOURCE, AR_CASH_APP_SOURCE]),
+        # Only unallocated cash-application receipts may be applied; AR_RECEIPT journals
+        # already reduced their invoice and re-applying them would double count.
+        UAEJournalEntry.source == AR_CASH_APP_SOURCE,
         UAEJournalEntry.status == "posted",
     )
     if company_id:
