@@ -83,8 +83,9 @@ function SourceIndicator({ source, warning }: { source: CFODataSource; warning?:
 const CFOServices: React.FC<CFOServicesProps> = ({ defaultTab = 'assistant' }) => {
   const navigate = useNavigate();
   const { pushAction, markActive } = useAgentActivity();
-  const { workspaceId } = useWorkspace();
-  const { companyId } = useCompany();
+  const { activeWorkspace } = useWorkspace();
+  const workspaceId = activeWorkspace?.id ?? null;
+  const { activeCompanyId: companyId } = useCompany();
   const empty = emptyOperationalState();
   const [activeTab, setActiveTab] = useState<CFOTab>(defaultTab);
   const [dataSource, setDataSource] = useState<CFODataSource>(empty.source);

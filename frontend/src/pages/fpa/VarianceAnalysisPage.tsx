@@ -350,7 +350,7 @@ export function VarianceAnalysisPage() {
         const monthlyBud = budArr.reduce((s, v) => s + v, 0);
         // Master CSV often has annual totals only (monthly maps are all zeros).
         const actual = monthlyAct || Number(item.actual || 0);
-        const budget = monthlyBud || Number(item.budget ?? budItem?.budget || 0);
+        const budget = monthlyBud || Number((item.budget ?? budItem?.budget) || 0);
         const accType = String(item.accountType || item.account_type || '').toLowerCase();
         const name = String(item.account || item.account_name || item.category || '');
         return {

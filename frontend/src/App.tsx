@@ -412,6 +412,7 @@ const ARCashApplication      = safeLazy(() => import('./pages/uae-full/ARCashApp
 const ARControlRecon         = safeLazy(() => import('./pages/uae-full/ARControlRecon'));
 const WorkingCapital         = safeLazy(() => import('./pages/uae-full/WorkingCapital'));
 const CFOFinancialStatements = safeLazy(() => import('./pages/uae-full/CFOFinancialStatements'));
+const CFOBudgetVsActual      = safeLazy(() => import('./pages/uae-full/CFOBudgetVsActual'));
 const ARInvoiceExtract       = safeLazy(() => import('./pages/uae-full/ARInvoiceExtract'));
 const ARCustomerRisk         = safeLazy(() => import('./pages/uae-full/ARCustomerRisk'));
 const ARDunning              = safeLazy(() => import('./pages/uae-full/ARDunning'));
@@ -770,6 +771,7 @@ function App() {
                 <Route path="/uae-full/ar/control-recon"                element={<ARControlRecon />} />
                 <Route path="/uae-full/working-capital"                 element={<WorkingCapital />} />
                 <Route path="/uae-full/financial-statements"            element={<CFOFinancialStatements />} />
+                <Route path="/uae-full/budget-vs-actual"               element={<CFOBudgetVsActual />} />
                 <Route path="/uae-full/ar/extract-pdf"                   element={<ARInvoiceExtract />} />
                 <Route path="/uae-full/ar/customer-risk"                 element={<ARCustomerRisk />} />
                 <Route path="/uae-full/ar/dunning"                       element={<ARDunning />} />

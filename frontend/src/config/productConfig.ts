@@ -121,6 +121,7 @@ const finreportaiSections: NavSection[] = [
       { label: 'Recurring Invoices',  path: '/uae-full/ar/recurring',         icon: 'CalendarClock' },
       { label: 'Working Capital',     path: '/uae-full/working-capital',      icon: 'TrendingUp' },
       { label: 'Financial Statements',path: '/uae-full/financial-statements', icon: 'BarChart2' },
+      { label: 'Budget vs Actual',    path: '/uae-full/budget-vs-actual',     icon: 'BarChart2' },
       { label: 'Bank Reconciliation', path: '/uae-full/bank-recon',           icon: 'Landmark' },
       { label: 'Fixed Assets',        path: '/uae-full/fixed-assets',         icon: 'Building2' },
       { label: 'Accruals',            path: '/uae-full/accruals',             icon: 'AlertCircle' },

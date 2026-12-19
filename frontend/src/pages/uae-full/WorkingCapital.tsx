@@ -42,8 +42,9 @@ const SEV: Record<string, string> = {
 };
 
 export default function WorkingCapital() {
-  const { companyId } = useCompany();
-  const { workspaceId } = useWorkspace();
+  const { activeCompanyId: companyId } = useCompany();
+  const { activeWorkspace } = useWorkspace();
+  const workspaceId = activeWorkspace?.id ?? null;
 
   const [data, setData] = useState<WCResult | null>(null);
   const [loading, setLoading] = useState(false);

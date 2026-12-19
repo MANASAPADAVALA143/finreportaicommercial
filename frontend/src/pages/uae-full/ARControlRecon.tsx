@@ -59,8 +59,9 @@ const SEV: Record<string, string> = {
 };
 
 export default function ARControlRecon() {
-  const { companyId } = useCompany();
-  const { workspaceId } = useWorkspace();
+  const { activeCompanyId: companyId } = useCompany();
+  const { activeWorkspace } = useWorkspace();
+  const workspaceId = activeWorkspace?.id ?? null;
 
   const [result, setResult] = useState<ReconResult | null>(null);
   const [loading, setLoading] = useState(false);

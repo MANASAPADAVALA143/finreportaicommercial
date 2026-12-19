@@ -34,8 +34,9 @@ function fmtDate(d: string | null) {
 interface BankAccount { code: string; name: string }
 
 export default function ARCashApplication() {
-  const { companyId } = useCompany();
-  const { workspaceId } = useWorkspace();
+  const { activeCompanyId: companyId } = useCompany();
+  const { activeWorkspace } = useWorkspace();
+  const workspaceId = activeWorkspace?.id ?? null;
 
   // Step tracking: 1 = post receipt, 2 = allocate, 3 = done
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -67,9 +68,9 @@ export default function ARCashApplication() {
   // Load bank accounts
   useEffect(() => {
     if (!companyId) return;
-    listAccounts(companyId)
-      .then((accts) => {
-        const banks = accts.filter((a: { type?: string; code: string; name: string }) =>
+    listAccounts()
+      .then(({ accounts: accts }) => {
+        const banks = (accts as unknown as Array<{ type?: string; code: string; name: string }>).filter((a: { type?: string; code: string; name: string }) =>
           a.type === 'bank' || a.code?.startsWith('11') || a.code?.startsWith('10')
         );
         setBankAccounts(banks.length ? banks : [{ code: '1002', name: 'Bank Account' }]);
@@ -81,7 +82,7 @@ export default function ARCashApplication() {
   useEffect(() => {
     if (step !== 2 || !companyId) return;
     listARInvoices()
-      .then((invs) => setOpenInvoices(invs.filter((i) => i.status === 'sent' || i.status === 'partial' || i.status === 'overdue')))
+      .then(({ invoices: invs }) => setOpenInvoices(invs.filter((i) => i.status === 'sent' || i.status === 'partial' || i.status === 'overdue')))
       .catch(() => toast.error('Failed to load open invoices'));
   }, [step, companyId]);
 
@@ -324,7 +325,7 @@ export default function ARCashApplication() {
                         // Auto-fill with outstanding balance
                         const selInv = openInvoices.find((i) => i.id === e.target.value);
                         if (selInv && !updated[idx].amount) {
-                          updated[idx].amount = String(selInv.outstanding ?? 0);
+                          updated[idx].amount = String(selInv.amount_due ?? 0);
                         }
                         setAllocLines(updated);
                       }}
@@ -332,7 +333,7 @@ export default function ARCashApplication() {
                       <option value="">Select invoice…</option>
                       {openInvoices.map((i) => (
                         <option key={i.id} value={i.id}>
-                          {i.invoice_number} — {i.customer_name || i.customer_id} — {fmtAED(i.outstanding ?? 0)} outstanding
+                          {i.invoice_number} — {i.customer_name} — {fmtAED(i.amount_due ?? 0)} outstanding
                         </option>
                       ))}
                     </select>

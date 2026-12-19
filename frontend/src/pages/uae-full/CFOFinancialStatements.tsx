@@ -75,8 +75,9 @@ function StatRow({ label, value, bold, indent, positive, negative }: {
 }
 
 export default function CFOFinancialStatements() {
-  const { companyId } = useCompany();
-  const { workspaceId } = useWorkspace();
+  const { activeCompanyId: companyId } = useCompany();
+  const { activeWorkspace } = useWorkspace();
+  const workspaceId = activeWorkspace?.id ?? null;
 
   const [data, setData] = useState<Statements | null>(null);
   const [loading, setLoading] = useState(false);
