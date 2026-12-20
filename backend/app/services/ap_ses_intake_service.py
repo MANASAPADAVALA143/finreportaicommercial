@@ -86,6 +86,9 @@ def count_pending_emails() -> int:
 
 
 def test_email_intake_bucket() -> dict[str, Any]:
+    from app.core.aws_config import aws_configured
+    if not aws_configured():
+        return {"enabled": False, "status": "disabled", "detail": "AWS SES email intake is disabled (AWS decommissioned)."}
     s3 = get_email_s3_client()
     try:
         s3.head_bucket(Bucket=EMAIL_INTAKE_BUCKET)
@@ -525,6 +528,10 @@ async def process_s3_email_object(key: str) -> dict[str, Any]:
 
 
 async def process_pending_emails(limit: int = 20) -> dict[str, Any]:
+    from app.core.aws_config import aws_configured
+    if not aws_configured():
+        return {"processed": 0, "invoices_created": 0, "enabled": False, "status": "disabled",
+                "detail": "AWS SES email intake is disabled (AWS decommissioned)."}
     keys = list_pending_email_keys(max_keys=limit)
     processed = 0
     invoices_created = 0

@@ -53,7 +53,7 @@ class Settings(BaseSettings):
     # Scheduled month-end closes (AI close command centre) — checks every 15 minutes
     ENABLE_CLOSE_SCHEDULER: bool = True
     # SES email intake — poll S3 every N minutes (independent of CFO scheduler)
-    ENABLE_SES_EMAIL_INTAKE: bool = True
+    ENABLE_SES_EMAIL_INTAKE: bool = False  # AWS decommissioned; opt in explicitly
     SES_EMAIL_INTAKE_INTERVAL_MINUTES: int = 5
     CFO_BRIEFING_HOUR_LOCAL: int = 7
     CFO_BRIEFING_MINUTE: int = 0

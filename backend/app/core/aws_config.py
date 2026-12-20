@@ -113,6 +113,8 @@ _FOLDERS = [
 
 def create_bucket_folders() -> dict:
     """Create standard folder structure in both buckets (idempotent)."""
+    if not aws_configured():
+        return {"enabled": False, "status": "disabled", "detail": "AWS is decommissioned (no AWS credentials configured)."}
     results: dict = {}
     for country in ["UAE", "India"]:
         s3 = get_s3_client(country)
@@ -136,6 +138,8 @@ def create_bucket_folders() -> dict:
 # ── connectivity test ───────────────────────────────────────────────────────
 
 def test_aws_connection() -> dict:
+    if not aws_configured():
+        return {"enabled": False, "status": "disabled", "detail": "AWS is decommissioned (no AWS credentials configured)."}
     results: dict = {}
     for country in ["UAE", "India"]:
         try:
