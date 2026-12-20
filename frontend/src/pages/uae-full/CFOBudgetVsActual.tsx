@@ -117,18 +117,19 @@ function FavTag({ line }: { line: BudgetLine }) {
     : <span className="text-xs bg-red-50 text-red-600 px-1.5 py-0.5 rounded font-medium">Unfavourable</span>;
 }
 
-function SummaryKpi({ label, actual, budget }: { label: string; actual: number; budget: number }) {
-  const variance = actual - budget;
+function SummaryKpi({ label, actual, budget }: { label: string; actual: number; budget: number | null }) {
+  const hasBudget = budget !== null;
+  const variance = hasBudget ? actual - (budget as number) : 0;
   const isCost = isCostLabel(label);
   const fav = variance === 0 ? null : (isCost ? variance < 0 : variance > 0);
   return (
     <div className="bg-white rounded-lg border border-gray-200 p-4 flex flex-col gap-1 min-w-[140px]">
       <span className="text-xs text-gray-500 font-medium uppercase tracking-wide">{label}</span>
       <span className="text-lg font-semibold text-gray-900">{fmtAED(actual)}</span>
-      <span className="text-xs text-gray-400">Budget {fmtAED(budget)}</span>
-      {budget !== 0 && (
+      <span className="text-xs text-gray-400">Budget {hasBudget ? fmtAED(budget as number) : '—'}</span>
+      {hasBudget && budget !== 0 && (
         <span className={`text-xs font-medium ${fav === true ? 'text-emerald-600' : fav === false ? 'text-red-500' : 'text-gray-400'}`}>
-          {fmtAED(variance, true)} ({fmtPct((variance / budget) * 100, true)})
+          {fmtAED(variance, true)} ({fmtPct((variance / (budget as number)) * 100, true)})
         </span>
       )}
     </div>
@@ -332,7 +333,7 @@ export default function CFOBudgetVsActual() {
                     key={k}
                     label={k.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())}
                     actual={v as number}
-                    budget={budgetLine?.budget ?? 0}
+                    budget={budgetLine?.budget ?? null}
                   />
                 );
               })}
