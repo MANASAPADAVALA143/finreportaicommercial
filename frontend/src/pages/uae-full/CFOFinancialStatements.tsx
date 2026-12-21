@@ -79,6 +79,7 @@ export default function CFOFinancialStatements() {
   const { activeWorkspace } = useWorkspace();
   const workspaceId = activeWorkspace?.id ?? null;
 
+  const [period, setPeriod] = useState<string>(''); // YYYY-MM; empty = current month (server default)
   const [data, setData] = useState<Statements | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -91,6 +92,7 @@ export default function CFOFinancialStatements() {
       const params = new URLSearchParams();
       if (companyId) params.set('company_id', companyId);
       if (workspaceId) params.set('workspace_id', workspaceId);
+      if (period) params.set('period', period);
       const res = await fetch(joinApiUrl(`/api/uae/full/financial-statements?${params}`),
         { headers: workspaceHeaders(), credentials: 'include' });
       if (!res.ok) throw new Error(await res.text());
@@ -98,7 +100,7 @@ export default function CFOFinancialStatements() {
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Failed to load');
     } finally { setLoading(false); }
-  }, [companyId, workspaceId]);
+  }, [companyId, workspaceId, period]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -116,11 +118,17 @@ export default function CFOFinancialStatements() {
             Live GL · {data ? `P&L: ${data.period} · BS: cumulative · as of ${data.as_of}` : 'P&L period-scoped · BS cumulative'}
           </p>
         </div>
+        <div className="flex items-center gap-3">
+        <label className="text-xs text-gray-400 flex items-center gap-2">Period
+          <input type="month" value={period || (data?.period ?? '')} onChange={e => setPeriod(e.target.value)}
+            className="bg-gray-800 border border-gray-600 text-white rounded px-2 py-1 text-sm" />
+        </label>
         <button onClick={load} disabled={loading}
           className="flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-medium disabled:opacity-50">
           <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           {loading ? 'Loading…' : 'Refresh'}
         </button>
+        </div>
       </div>
 
       {error && (
