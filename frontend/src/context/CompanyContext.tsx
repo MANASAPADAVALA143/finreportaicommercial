@@ -37,10 +37,9 @@ export function CompanyProvider({ children }: { children: React.ReactNode }) {
       // New /register accounts get auth.company_id + workspace, but may have no
       // company-setup profile yet. Include the authenticated company so FP&A scope
       // can activate fail-closed against that membership (needed for M02.1 E2E).
-      if (
-        user?.company_id &&
-        !companies.some((c) => c.id === user.company_id)
-      ) {
+      // Only as a fallback: a workspace that has its own company must use it. The auth company
+      // does not belong to other workspaces, so the API refuses it ("No access to this company").
+      if (user?.company_id && companies.length === 0) {
         const authCompany: CompanyProfile = {
           id: user.company_id,
           workspace_id: activeWorkspace.id,

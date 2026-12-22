@@ -113,13 +113,13 @@ export default function CFOFinancialStatements() {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-xl font-bold text-white">Financial Statements</h1>
-          <p className="text-sm text-gray-400">
+          <h1 className="text-xl font-bold text-gray-900">Financial Statements</h1>
+          <p className="text-sm text-gray-600">
             Live GL · {data ? `P&L: ${data.period} · BS: cumulative · as of ${data.as_of}` : 'P&L period-scoped · BS cumulative'}
           </p>
         </div>
         <div className="flex items-center gap-3">
-        <label className="text-xs text-gray-400 flex items-center gap-2">Period
+        <label className="text-xs text-gray-600 flex items-center gap-2">Period
           <input type="month" value={period || (data?.period ?? '')} onChange={e => setPeriod(e.target.value)}
             className="bg-gray-800 border border-gray-600 text-white rounded px-2 py-1 text-sm" />
         </label>

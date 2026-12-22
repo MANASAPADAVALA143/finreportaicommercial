@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useAuth } from './AuthContext';
 import { useClient } from './ClientContext';
@@ -27,6 +27,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [activeWorkspace, setActiveWorkspace] = useState<Workspace | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // The blocking "Loading workspace…" screen is for the FIRST load only. Showing it on later
+  // refreshes unmounts the current page, which remounts and refreshes again — an endless loop.
+  const hasLoadedRef = useRef(false);
 
   const applyWorkspace = useCallback((ws: Workspace) => {
     setActiveWorkspace(ws);
@@ -40,10 +43,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   const refreshWorkspaces = useCallback(async () => {
     if (!isAuthenticated || !accessToken) {
+      hasLoadedRef.current = false;
       setLoading(false);
       return;
     }
-    setLoading(true);
+    if (!hasLoadedRef.current) setLoading(true);
     setError(null);
     try {
       const list = await listWorkspaces(accessToken);
@@ -54,6 +58,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      hasLoadedRef.current = true;
       setLoading(false);
     }
   }, [accessToken, isAuthenticated, applyWorkspace]);

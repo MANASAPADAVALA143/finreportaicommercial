@@ -163,7 +163,7 @@ def get_workspace_dashboard(db: Session, workspace_id: str) -> dict[str, Any]:
 
     open_ar = (
         db.query(func.coalesce(func.sum(UAESalesInvoice.outstanding), 0))
-        .filter(UAESalesInvoice.tenant_id == tid, UAESalesInvoice.status.in_(["sent", "partial", "overdue"]))
+        .filter(UAESalesInvoice.tenant_id == tid, UAESalesInvoice.status.in_(["sent", "posted", "partial", "overdue"]))
         .scalar()
     )
 

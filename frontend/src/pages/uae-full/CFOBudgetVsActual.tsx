@@ -69,7 +69,7 @@ function isCostLabel(label: string) {
 
 function fmtAED(n: number, showSign = false) {
   const abs = `AED ${Math.abs(n).toLocaleString('en-AE', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
-  if (!showSign) return abs;
+  if (!showSign) return n < 0 ? `−${abs}` : abs;   // losses must keep their minus sign
   return n >= 0 ? `+${abs}` : `−${abs}`;
 }
 
