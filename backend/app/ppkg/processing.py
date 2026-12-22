@@ -31,7 +31,7 @@ from app.ppkg.models import (
     ProcessingStage,
     StageStatus,
 )
-from app.ppkg import excel_inspection
+from app.ppkg import excel_inspection, tb_accounts, tb_approvals
 from app.ppkg.storage import nav_document_storage
 from app.ppkg.workflow import fingerprint
 
@@ -82,7 +82,7 @@ def _upsert_stage(
     return record
 
 
-def run_processing(db: Session, nav_task_id: str) -> dict:
+def run_processing(db: Session, nav_task_id: str, workspace_id: str) -> dict:
     current_fingerprint = fingerprint(db, nav_task_id)
     documents = list(
         db.execute(select(NavDocument).where(NavDocument.nav_task_id == nav_task_id)).scalars()
@@ -252,6 +252,23 @@ def run_processing(db: Session, nav_task_id: str) -> dict:
     tb_mapped: list[dict] = []
     dpr_mapped: list[dict] = []
 
+    master = tb_approvals.master_for(db, workspace_id)
+    trial_balance = None
+    tb_category = DocumentCategory.CURRENT_TRIAL_BALANCE
+    if tb_category in content_by_category:
+        tb_version = version_by_category[tb_category]
+        try:
+            trial_balance = tb_accounts.parse(content_by_category[tb_category])
+            issues = tb_accounts.validate(trial_balance, master)
+        except ValueError as exc:
+            issues = [("ERROR", str(exc), None)]
+        for severity, message, cell in issues:
+            db.add(NavValidationException(
+                nav_task_id=nav_task_id, source_document_version_id=tb_version.id,
+                workbook_filename=tb_version.original_filename,
+                sheet_name=trial_balance.sheet if trial_balance else None, cell_reference=cell,
+                description=message, severity=ExceptionSeverity(severity)))
+
     for mapping in NOVEMBER_2026_MAPPING:
         category = mapping["sheet_role"]
         content = content_by_category.get(category)
@@ -278,6 +295,31 @@ def run_processing(db: Session, nav_task_id: str) -> dict:
             (tb_mapped if category == DocumentCategory.CURRENT_TRIAL_BALANCE else dpr_mapped).append(
                 mapped_entry
             )
+            continue
+
+        if category == tb_category:
+            rejected = [a["account"] for a in master["accounts"]
+                        if a["field_key"] == mapping["field_key"] and a["approval_status"] == "REJECTED"]
+            value, cells, accounts, problem = (
+                tb_accounts.field_value(trial_balance, master, mapping["field_key"], mapping["sign"])
+                if trial_balance else (None, [], [], "the Trial Balance could not be read"))
+            sheet_name = trial_balance.sheet if trial_balance else None
+            if rejected:
+                value, problem = None, f"a partner rejected the mapping of account {', '.join(rejected)}"
+            status = MappedValueStatus.PENDING_VALIDATION if problem else MappedValueStatus.EXTRACTED
+            if problem:
+                db.add(NavValidationException(
+                    nav_task_id=nav_task_id, source_document_version_id=version.id,
+                    workbook_filename=version.original_filename, sheet_name=sheet_name,
+                    description=f"Field '{mapping['field_label']}' cannot be used: {problem}.",
+                    severity=ExceptionSeverity.ERROR))
+            db.add(NavMappedValue(
+                nav_task_id=nav_task_id, field_key=mapping["field_key"], field_label=mapping["field_label"],
+                source_document_version_id=version.id, sheet_name=sheet_name,
+                cell_reference="+".join(cells)[:50] or None, raw_value=None if problem else str(value),
+                sign=mapping["sign"], status=status,
+                note=f"Accounts {', '.join(accounts)}; master version {master['version']}"))
+            tb_mapped.append({**mapped_entry, "status": status.value, "value": value})
             continue
 
         sheet_name = inspection.sheets[0].sheet_name
@@ -346,9 +388,7 @@ def run_processing(db: Session, nav_task_id: str) -> dict:
         )
         mapped_entry["status"] = status.value
         mapped_entry["value"] = total if status == MappedValueStatus.EXTRACTED else None
-        (tb_mapped if category == DocumentCategory.CURRENT_TRIAL_BALANCE else dpr_mapped).append(
-            mapped_entry
-        )
+        dpr_mapped.append(mapped_entry)
 
     tb_ok = all(e["status"] == MappedValueStatus.EXTRACTED.value for e in tb_mapped) if tb_mapped else False
     dpr_ok = all(e["status"] == MappedValueStatus.EXTRACTED.value for e in dpr_mapped) if dpr_mapped else False

@@ -31,6 +31,7 @@ from app.ppkg.models import (
     NavValidationException,
     OutputStatus,
 )
+from app.ppkg import tb_accounts
 from app.ppkg.storage import make_storage_key, nav_document_storage, uses_supabase
 
 TEMPLATE_SHEET_BY_CATEGORY = {
@@ -76,6 +77,49 @@ def _replace_sheet_data(template_ws, content: bytes) -> int:
                 target.data_type = "s"  # uploaded text must never become a live formula
             written += 1
     return written
+
+
+def _replace_trial_balance(template_ws, content: bytes) -> int:
+    """The reference formulas point at fixed rows, so each account is written to the row the
+    template holds for that account number, however the upload is ordered."""
+    try:
+        parsed = tb_accounts.parse(content)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if parsed.duplicates:
+        raise HTTPException(422, f"Duplicate account numbers: {', '.join(parsed.duplicates)}")
+    source = openpyxl.load_workbook(io.BytesIO(content), data_only=True)[parsed.sheet]
+    rows = {tb_accounts.account_number(template_ws.cell(r, 1).value): r
+            for r in range(1, template_ws.max_row + 1)}
+    rows.pop(None, None)
+    if not rows:
+        raise HTTPException(503, "The reference Trial Balance sheet has no account numbers.")
+    account_cells = {(r, 1) for r in rows.values()}
+    for row in template_ws.iter_rows():  # no reference figure survives; formulas and account numbers do
+        for cell in row:
+            is_formula = isinstance(cell.value, str) and cell.value.startswith("=")
+            if not isinstance(cell, MergedCell) and not is_formula and (cell.row, cell.column) not in account_cells:
+                cell.value = None
+
+    ledger_rows = {x.row: x.account for x in parsed.ledgers}
+    first = min(ledger_rows, default=1)
+    last = max(template_ws.max_row, max(rows.values()))
+    for row in source.iter_rows():
+        number = row[0].row
+        target_row = number if number < first else rows.get(ledger_rows.get(number))
+        if target_row is None:  # new account or total line: kept for audit, outside every formula
+            if all(c.value is None for c in row):
+                continue
+            last += 1
+            target_row = last
+        for cell in row:
+            target = template_ws.cell(target_row, cell.column)
+            if cell.value is None or isinstance(target, MergedCell):
+                continue
+            target.value = cell.value
+            if isinstance(cell.value, str) and cell.value.startswith("="):
+                target.data_type = "s"
+    return len(parsed.ledgers)
 
 
 def _audit_sheet(wb, task: NavTask, exceptions, written: dict[str, int], approval_status: str) -> None:
@@ -134,7 +178,9 @@ def generate_output(db: Session, task: NavTask, user_id: str) -> NavOutputGenera
         if sheet not in wb.sheetnames:
             raise HTTPException(503, f"The reference workbook has no sheet '{sheet}'.")
         content = nav_document_storage.read(workflow.latest_version(documents[category]).storage_key)
-        written[sheet] = _replace_sheet_data(wb[sheet], content)
+        replace = _replace_trial_balance if category == DocumentCategory.CURRENT_TRIAL_BALANCE \
+            else _replace_sheet_data
+        written[sheet] = replace(wb[sheet], content)
     wb.calculation.fullCalcOnLoad = True
     _audit_sheet(wb, task, exceptions, written, label)
 

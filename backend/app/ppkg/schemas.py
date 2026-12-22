@@ -6,6 +6,8 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.ppkg.models import (
@@ -254,3 +256,14 @@ class AuditOut(Read):
     entity_type: str
     entity_id: str | None
     details: dict | None
+
+
+class TbDecisionItem(BaseModel):
+    account: str
+    signature: str
+
+
+class TbDecisionIn(BaseModel):
+    items: list[TbDecisionItem] = Field(min_length=1)
+    decision: Literal["APPROVED", "REJECTED"]
+    note: str | None = None

@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from app.models.users import User
 from app.models.workspace import WorkspaceMember
 from app.ppkg import schemas as s
+from app.ppkg import tb_accounts, tb_approvals
 from app.ppkg import workflow
 from app.ppkg.auth import Ctx, membership, nav_member
 from app.ppkg.fund_analytics import compute_fund_overview
@@ -23,6 +24,7 @@ from app.ppkg.models import (
     NavApproval, NavDocument, NavDocumentAccessLog, NavMappedValue, NavOutputGeneration, NavPeriod,
     NavProcessingStageRecord, NavRejectionReason, NavReview, NavTask, NavTaskAssignment,
     NavTaskComment, NavTaskStatus, NavTaskStatusHistory, NavValidationException, PpkgRole,
+    TbMappingDecision,
     ReviewOutcome,
 )
 from app.ppkg.output import generate_output
@@ -370,13 +372,33 @@ def process(task_id: uuid.UUID, ctx: Ctx = Depends(nav_member)):
         raise HTTPException(409, f"A {task.status.value} task cannot be reprocessed")
     workflow.require_supported(task)
     workflow.audit(ctx.db, ctx.workspace_id, ctx.user_id, "PROCESSED", "nav_task", task.id)
-    return run_processing(ctx.db, task.id)
+    return run_processing(ctx.db, task.id, ctx.workspace_id)
 
 
 @router.get("/nav-tasks/{task_id}/processing-stages", response_model=list[s.StageOut])
 def stages(task_id: uuid.UUID, ctx: Ctx = Depends(nav_member)):
     task = _task(ctx, task_id)
     return _all(ctx, select(NavProcessingStageRecord).where(NavProcessingStageRecord.nav_task_id == task.id))
+
+
+@router.get("/nav-tasks/{task_id}/tb-comparison")
+def tb_comparison(task_id: uuid.UUID, ctx: Ctx = Depends(nav_member)):
+    """Latest Trial Balance against the version before it (or the previous-period TB), by account."""
+    task = _task(ctx, task_id)
+    documents = workflow.documents_by_category(ctx.db, task.id)
+    current = documents.get(DocumentCategory.CURRENT_TRIAL_BALANCE)
+    versions = sorted(current.versions, key=lambda v: v.version_number) if current else []
+    previous_document = documents.get(DocumentCategory.PREVIOUS_TRIAL_BALANCE)
+    previous = versions[-2] if len(versions) > 1 else (
+        workflow.latest_version(previous_document) if previous_document else None)
+    if not versions or previous is None:
+        return {"previous": None, "current": None, "rows": []}
+    try:
+        rows = tb_accounts.compare(tb_accounts.parse(nav_document_storage.read(previous.storage_key)),
+                                   tb_accounts.parse(nav_document_storage.read(versions[-1].storage_key)))
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(422, f"Could not compare the Trial Balance files: {exc}") from exc
+    return {"previous": previous.original_filename, "current": versions[-1].original_filename, "rows": rows}
 
 
 @router.get("/nav-tasks/{task_id}/mapped-values", response_model=list[s.MappedOut])
@@ -494,10 +516,43 @@ def approve(body: s.ApprovalIn, ctx: Ctx = Depends(nav_member)):
         raise HTTPException(403, "You reviewed this; a different partner must approve it")
     if ctx.user_id in workflow.uploader_ids(ctx.db, task_id):
         raise HTTPException(403, "You uploaded these documents; someone else must approve them")
+    pending = tb_approvals.unapproved(tb_approvals.master_for(ctx.db, ctx.workspace_id))
+    if pending:
+        raise HTTPException(409, f"{len(pending)} TB account mappings are not approved yet. "
+                                 "Approve them under TB mappings first.")
     task = _task(ctx, task_id, lock=True)
     workflow.set_status(ctx.db, task, NavTaskStatus.APPROVED, ctx.user_id)
     return _save(ctx, NavApproval(nav_review_id=rid, approver_user_id=ctx.user_id, notes=body.notes),
                  "PARTNER_APPROVED", "nav_approval")
+
+
+@router.get("/tb-mappings")
+def tb_mappings(ctx: Ctx = Depends(nav_member)):
+    return tb_approvals.master_for(ctx.db, ctx.workspace_id)
+
+
+@router.post("/tb-mappings/decisions")
+def decide_tb_mappings(body: s.TbDecisionIn, ctx: Ctx = Depends(nav_member)):
+    """Only accounts that have a NAV line can be decided; a rejection needs a reason."""
+    ctx.require(PpkgRole.PARTNER)
+    note = (body.note or "").strip() or None
+    if body.decision == "REJECTED" and not note:
+        raise HTTPException(422, "Give a reason for rejecting a mapping.")
+    master = tb_approvals.master_for(ctx.db, ctx.workspace_id)
+    mapped = {a["account"]: a for a in master["accounts"] if a["field_key"]}
+    for item in body.items:
+        entry = mapped.get(item.account)
+        if entry is None or entry["signature"] != item.signature:
+            raise HTTPException(409, f"The mapping for account {item.account} has changed or does not exist. "
+                                     "Reload and review it again.")
+    for item in body.items:
+        ctx.db.add(TbMappingDecision(
+            workspace_id=ctx.workspace_id, account=item.account, signature=item.signature,
+            master_version=master["version"], decision=body.decision, note=note, decided_by_user_id=ctx.user_id))
+        workflow.audit(ctx.db, ctx.workspace_id, ctx.user_id, f"TB_MAPPING_{body.decision}", "tb_mapping", None,
+                       {"account": item.account, "master_version": master["version"], "note": note})
+    ctx.db.commit()
+    return tb_approvals.master_for(ctx.db, ctx.workspace_id)
 
 
 @router.get("/nav-rejection-reasons", response_model=list[s.ReasonOut])

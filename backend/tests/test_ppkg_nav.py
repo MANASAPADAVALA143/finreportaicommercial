@@ -32,6 +32,7 @@ from sqlalchemy import text
 from app.core.database import Base, SessionLocal, engine
 from app.models.users import Company, RbacUser, UserRole
 from app.models.workspace import Workspace, WorkspaceMember, WorkspaceRole
+from app.ppkg import tb_accounts
 from app.ppkg.routes import router
 from app.services.auth_service import create_access_token
 
@@ -72,9 +73,11 @@ def _xlsx(cells: dict, sheet: str = "Sheet1") -> bytes:
 
 
 def tb_file(dividend=100, extra=None):
-    cells = {"A1": "Account No.", "B1": "Name", "K1": "Closing Balance"}
-    cells.update({f"K{r}": 10 for r in range(23, 41)})
-    cells["K26"] = dividend
+    """Every account of the mapping master, one per row from row 2; `extra` overrides cells."""
+    cells = {"A1": "Account No.", "B1": "Fund Accounting Type", "E1": "Account Name", "K1": "Closing Balance"}
+    for r, a in enumerate(tb_accounts.load_master()["accounts"], start=2):
+        cells.update({f"A{r}": a["account"], f"B{r}": a["type"], f"E{r}": a["name"],
+                      f"K{r}": dividend if a["account"] == "310600" else 10, f"L{r}": a["side"] or "Dr"})
     return _xlsx({**cells, **(extra or {})})
 
 
@@ -112,6 +115,7 @@ class World:
         for who, role in [("employee", "EMPLOYEE"), ("manager", "MANAGER"),
                           ("partner", "PARTNER"), ("partner2", "PARTNER")]:
             self.call("owner", "put", "/members", json={"user_id": self.ids[who], "role": role}, expect=200)
+        self.decide()   # approval tests start from approved mappings
 
     def call(self, who, method, path, expect=None, ws=None, **kw):
         headers = {"Authorization": f"Bearer {self.tokens[who]}", "X-Workspace-ID": ws or self.ws}
@@ -126,6 +130,13 @@ class World:
             "fund_id": fund["id"], "period_start_date": "2026-11-01", "period_end_date": "2026-11-30"}).json()
         return self.call("employee", "post", "/nav-tasks", expect=201, json={
             "fund_id": fund["id"], "nav_period_id": period["id"], "title": "November NAV"}).json()["id"]
+
+    def decide(self, decision="APPROVED", who="partner", accounts=None, note=None, expect=200):
+        entries = self.call("partner", "get", "/tb-mappings", expect=200).json()["accounts"]
+        items = [{"account": a["account"], "signature": a["signature"]} for a in entries
+                 if a["field_key"] and (accounts is None or a["account"] in accounts)]
+        return self.call(who, "post", "/tb-mappings/decisions", expect=expect,
+                         json={"items": items, "decision": decision, "note": note})
 
     def upload(self, task, category, content, who="employee", expect=201):
         return self.call(who, "post", "/documents/upload", expect=expect,
@@ -156,7 +167,9 @@ def world(tmp_path, monkeypatch):
     reference = openpyxl.Workbook()
     tb = reference.active
     tb.title = "Nov26 TB"
-    tb["K26"], tb["Z99"], tb["M1"] = 555555, "STALE-REFERENCE-VALUE", "=K26*2"
+    for r, a in enumerate(reversed(tb_accounts.load_master()["accounts"]), start=7):
+        tb[f"A{r}"], tb[f"K{r}"] = a["account"], 555555   # reference holds accounts in another order
+    tb["Z99"], tb["M1"] = "STALE-REFERENCE-VALUE", "=K26*2"
     reference.create_sheet("Nov26 DPR")
     reference.create_sheet("Nov26 Pre fee NAV")
     path = tmp_path / "reference.xlsx"
@@ -269,7 +282,9 @@ def test_output_needs_all_inputs_and_drops_reference_figures(world):
     out = world.call("employee", "post", f"/nav-tasks/{task}/generate-output", expect=201).json()
     assert out["status"] == "DRAFT" and "DRAFT" in out["filename"]
     tb = _workbook(world, out["id"])["Nov26 TB"]
-    assert tb["K26"].value == 100
+    by_account = {str(tb[f"A{r}"].value): tb[f"K{r}"].value for r in range(7, 43)}
+    assert by_account["310600"] == 100          # written to that account's reference row
+    assert by_account["400700"] == 10 and 555555 not in by_account.values()
     assert tb["Z99"].value is None              # old reference figure is gone
     assert tb["M1"].value == "=K26*2"           # reference formula kept
 
@@ -324,3 +339,32 @@ def test_me_and_member_names(world):
     world.call("manager", "get", "/members/candidates", expect=403)
     names = {m["name"] for m in world.call("employee", "get", "/members", expect=200).json()}
     assert names == {"employee", "manager", "partner", "partner2"}
+
+
+def test_tb_mappings_need_partner_approval(world):
+    task = world.task()
+    world.upload_all(task)
+    world.submit(task)
+    world.decide("REJECTED", note="start again")
+    rid = world.call("manager", "post", "/nav-reviews", json={"nav_task_id": task}, expect=201).json()["id"]
+    world.call("manager", "patch", f"/nav-reviews/{rid}", json={"outcome": "APPROVED"}, expect=200)
+    world.call("partner", "post", "/nav-approvals", json={"nav_review_id": rid}, expect=409)
+    world.decide(who="manager", expect=403)
+    world.decide("REJECTED", accounts=["310600"], expect=422)   # no reason given
+    world.decide()
+    world.call("partner", "post", "/nav-approvals", json={"nav_review_id": rid}, expect=201)
+    statuses = {a["approval_status"] for a in
+                world.call("employee", "get", "/tb-mappings", expect=200).json()["accounts"] if a["field_key"]}
+    assert statuses == {"APPROVED"}
+    logs = world.call("manager", "get", "/audit-logs?limit=300", expect=200).json()
+    assert {"TB_MAPPING_APPROVED", "TB_MAPPING_REJECTED"} <= {x["action"] for x in logs}
+
+
+def test_rejected_mapping_is_not_used(world):
+    world.decide("REJECTED", accounts=["310600"], note="wrong line")
+    task = world.task()
+    world.upload_all(task)
+    world.call("employee", "post", f"/nav-tasks/{task}/process", expect=200)
+    values = {v["field_key"]: v for v in
+              world.call("employee", "get", f"/nav-tasks/{task}/mapped-values", expect=200).json()}
+    assert values["dividend"]["status"] == "PENDING_VALIDATION" and values["dividend"]["raw_value"] is None

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { INPUTS, Mapped, NavDocument, NavException, Output, Stage, latestVersion } from './api';
+import { INPUTS, Mapped, NavDocument, NavException, Output, Stage, latestVersion, TbComparison } from './api';
 import { Card, Empty, ErrorNote, Pill, Table, button, buttonPlain, input, useAction, useLoad, usePpkg, useTaskChoice } from './shared';
 
 const EDITABLE = ['NOT_STARTED', 'IN_PROGRESS', 'REJECTED'];
@@ -15,8 +15,9 @@ export default function ProcessingPage() {
   const mapped = useLoad(id ? () => api.get<Mapped[]>(`/nav-tasks/${id}/mapped-values`) : null, id);
   const exceptions = useLoad(id ? () => api.get<NavException[]>(`/nav-tasks/${id}/validation-exceptions`) : null, id);
   const outputs = useLoad(id ? () => api.get<Output[]>(`/nav-tasks/${id}/output-generations`) : null, id);
+  const comparison = useLoad(id ? () => api.get<TbComparison>(`/nav-tasks/${id}/tb-comparison`) : null, id);
   const action = useAction(() => {
-    tasks.reload(); documents.reload(); stages.reload(); mapped.reload(); exceptions.reload(); outputs.reload();
+    comparison.reload(); tasks.reload(); documents.reload(); stages.reload(); mapped.reload(); exceptions.reload(); outputs.reload();
   });
   const [comments, setComments] = useState<Record<string, string>>({});
 
@@ -92,6 +93,19 @@ export default function ProcessingPage() {
                 m.field_label, <Pill value={m.status} />, m.raw_value ?? '—', m.sheet_name ?? '—', m.cell_reference ?? '—',
               ])} />
               <p className="mt-2 text-xs text-gray-500">Only these mapped cells are verified. NAV roll-up, tax and performance fee are not calculated here.</p>
+            </Card>
+          )}
+
+          {comparison.data?.previous && (
+            <Card title="Trial Balance changes by account">
+              <p className="mb-2 text-xs text-gray-500">{comparison.data.current} compared with {comparison.data.previous}</p>
+              {comparison.data.rows.length ? (
+                <Table head={['Account', 'Name', 'Change', 'Previous closing', 'Current closing', 'Row']}
+                  rows={comparison.data.rows.map((r) => [
+                    r.account, r.name, <Pill value={r.status} />,
+                    r.amounts.closing.previous || '—', r.amounts.closing.current || '—', r.current_row ?? '—',
+                  ])} />
+              ) : <Empty>No account differences.</Empty>}
             </Card>
           )}
 

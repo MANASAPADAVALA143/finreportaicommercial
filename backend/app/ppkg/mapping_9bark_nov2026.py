@@ -15,10 +15,10 @@ including a tax-calculation block whose business rules have not been
 confirmed by PPKG — see report 05, outstanding question 2). Do not add fields
 here without a corresponding verified formula citation.
 
-`cells` lists one or more cell references on the named source sheet role.
-Where more than one cell is given, the mapped value is their sum (this
-matches the one multi-cell formula in the source: row 29, Other Expenses).
-`sign` is applied after summing (the source formulas negate TB K23/K24/K35).
+Trial Balance lines are read by account number: which accounts feed each field
+is defined in `tb_account_master_9bark.json`, never by row position. DPR lines
+still use `cells`. `sign` is applied after summing (the source formulas negate
+accounts 300200, 300300 and 400853).
 
 `sheet_role` is CURRENT_TRIAL_BALANCE or DPR_HOLDINGS — the DocumentCategory
 of the uploaded document the cells are read from. The embedded workbook sheet
@@ -35,27 +35,21 @@ NOVEMBER_2026_MAPPING = [
         "field_label": "Dividend",
         "november26_row": "17",
         "sheet_role": DocumentCategory.CURRENT_TRIAL_BALANCE,
-        "cells": ["K26"],
         "sign": 1,
-        "source_note": "TB row 26 — account 310600 Dividend Income",
     },
     {
         "field_key": "capital_gains_equity_stcg",
         "field_label": "Capital Gains - Equity STCG",
         "november26_row": "18",
         "sheet_role": DocumentCategory.CURRENT_TRIAL_BALANCE,
-        "cells": ["K23"],
         "sign": -1,
-        "source_note": "TB row 23 — account 300200 Short Term Market Gain",
     },
     {
         "field_key": "capital_gains_equity_ltcg",
         "field_label": "Capital Gains - Equity LTCG",
         "november26_row": "19",
         "sheet_role": DocumentCategory.CURRENT_TRIAL_BALANCE,
-        "cells": ["K24"],
         "sign": -1,
-        "source_note": "TB row 24 — account 300300 Long Term Market Gain",
     },
     {
         "field_key": "unrealised_gain_mf",
@@ -80,66 +74,49 @@ NOVEMBER_2026_MAPPING = [
         "field_label": "Miscellaneous income (Interest from Income Tax Refund)",
         "november26_row": "25",
         "sheet_role": DocumentCategory.CURRENT_TRIAL_BALANCE,
-        "cells": ["K25"],
         "sign": 1,
-        "source_note": "TB row 25 — account 310500 Interest Income on TDS Refund",
     },
     {
         "field_key": "other_expenses",
         "field_label": "Other Expenses",
         "november26_row": "29",
         "sheet_role": DocumentCategory.CURRENT_TRIAL_BALANCE,
-        "cells": ["K29", "K30", "K31", "K32", "K37", "K38", "K39", "K40"],
         "sign": 1,
-        "source_note": (
-            "TB rows 29-40 — STT, Other Expenses, Operating Expenses, Demat Charges, "
-            "Stamp Duty, Depository expenses, Valuation Fee, Corporate Action Charges"
-        ),
     },
     {
         "field_key": "custodian",
         "field_label": "Custodian",
         "november26_row": "30",
         "sheet_role": DocumentCategory.CURRENT_TRIAL_BALANCE,
-        "cells": ["K33"],
         "sign": 1,
-        "source_note": "TB row 33 — account 400700 Custody Fee",
     },
     {
         "field_key": "auditor_and_others",
         "field_label": "Auditor & Others",
         "november26_row": "31",
         "sheet_role": DocumentCategory.CURRENT_TRIAL_BALANCE,
-        "cells": ["K35"],
         "sign": -1,
-        "source_note": "TB row 35 — account 400853 Consultancy & Professional Fees",
     },
     {
         "field_key": "trustee",
         "field_label": "Trustee",
         "november26_row": "32",
         "sheet_role": DocumentCategory.CURRENT_TRIAL_BALANCE,
-        "cells": ["K34"],
         "sign": 1,
-        "source_note": "TB row 34 — account 400801 Trusteeship Expenses",
     },
     {
         "field_key": "broker",
         "field_label": "Broker",
         "november26_row": "33",
         "sheet_role": DocumentCategory.CURRENT_TRIAL_BALANCE,
-        "cells": ["K28"],
         "sign": 1,
-        "source_note": "TB row 28 — account 400200 Broking Fee",
     },
     {
         "field_key": "performance_fees",
         "field_label": "Performance fees",
         "november26_row": "40",
         "sheet_role": DocumentCategory.CURRENT_TRIAL_BALANCE,
-        "cells": ["K27"],
         "sign": 1,
-        "source_note": "TB row 27 — account 400110 Performance Fee",
         # Documented historical discrepancy (Phase 1B decision log, 2026-12-21):
         # v2's embedded TB shows a different performance-fee figure from the
         # earlier standalone AIF workbook. This mapping reads whatever value

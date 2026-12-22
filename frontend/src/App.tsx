@@ -18,6 +18,7 @@ import PpkgLayout from './pages/ppkg/PpkgLayout';
 import PpkgFunds from './pages/ppkg/FundsPage';
 import PpkgProcessing from './pages/ppkg/ProcessingPage';
 import PpkgReview from './pages/ppkg/ReviewPage';
+import PpkgMappings from './pages/ppkg/MappingsPage';
 import {
   DocumentsPage as PpkgDocuments, HistoryPage as PpkgHistory,
   OverviewPage as PpkgOverview, ReconciliationPage as PpkgReconciliation,
@@ -848,6 +849,7 @@ function App() {
                     <Route path="funds"          element={<PpkgFunds />} />
                     <Route path="processing"     element={<PpkgProcessing />} />
                     <Route path="review"         element={<PpkgReview />} />
+                    <Route path="mappings"       element={<PpkgMappings />} />
                     <Route path="overview"       element={<PpkgOverview />} />
                     <Route path="reconciliation" element={<PpkgReconciliation />} />
                     <Route path="documents"      element={<PpkgDocuments />} />

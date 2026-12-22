@@ -12,6 +12,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (Boolean, Date, DateTime, Enum, ForeignKey, Integer, MetaData, Numeric,
+    BigInteger, Identity,
                         String, Text, UniqueConstraint, func)
 from sqlalchemy.dialects.postgresql import INET, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -603,3 +604,18 @@ class AuditLog(Base, UUIDPKMixin, TimestampMixin):
     details: Mapped[dict | None] = mapped_column(JSONB)
     ip_address: Mapped[str | None] = mapped_column(INET)
 
+
+
+class TbMappingDecision(Base, UUIDPKMixin, TimestampMixin):
+    """One partner decision on one TB account mapping. Append-only history."""
+
+    __tablename__ = "tb_mapping_decisions"
+
+    sequence: Mapped[int] = mapped_column(BigInteger, Identity(), nullable=False)
+    workspace_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    account: Mapped[str] = mapped_column(String(20), nullable=False)
+    signature: Mapped[str] = mapped_column(String(64), nullable=False)
+    master_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    decision: Mapped[str] = mapped_column(String(10), nullable=False)
+    note: Mapped[str | None] = mapped_column(Text)
+    decided_by_user_id: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False)

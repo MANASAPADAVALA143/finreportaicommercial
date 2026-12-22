@@ -53,6 +53,24 @@ export interface Overview {
   pre_fee_nav_columns: { field_key: string; label: string; total: number | null; row_count: number }[];
 }
 
+export interface TbMappingMaster {
+  version: number;
+  accounts: {
+    account: string; name: string; type: string; side: string; field_key: string | null; signature: string;
+    nav_line: string; tax_treatment: string; investor_allocation: string; source: string;
+    approval_status: 'PENDING' | 'APPROVED' | 'REJECTED';
+    decided_by: string | null; decided_at: string | null; note: string | null;
+  }[];
+}
+
+export interface TbComparison {
+  previous: string | null; current: string | null;
+  rows: {
+    account: string; name: string; status: string; current_row: number | null;
+    amounts: Record<'opening' | 'debit' | 'credit' | 'closing', { previous: string; current: string }>;
+  }[];
+}
+
 export const latestVersion = (d?: NavDocument): Version | undefined =>
   d?.versions.reduce<Version | undefined>((a, b) => (!a || b.version_number > a.version_number ? b : a), undefined);
 

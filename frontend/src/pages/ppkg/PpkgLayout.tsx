@@ -9,6 +9,7 @@ const TABS = [
   { to: 'funds', label: 'Funds & periods' },
   { to: 'processing', label: 'NAV processing' },
   { to: 'review', label: 'Review & approval' },
+  { to: 'mappings', label: 'TB mappings' },
   { to: 'overview', label: 'Fund overview' },
   { to: 'reconciliation', label: 'Exceptions' },
   { to: 'documents', label: 'Documents' },
