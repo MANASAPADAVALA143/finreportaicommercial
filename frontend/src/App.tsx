@@ -14,6 +14,14 @@ import { MarketProvider } from './contexts/MarketContext';
 import { MarketToggle } from './components/MarketToggle';
 import PrivateRoute from './components/PrivateRoute';
 import WorkspaceGuard from './components/WorkspaceGuard';
+import PpkgLayout from './pages/ppkg/PpkgLayout';
+import PpkgFunds from './pages/ppkg/FundsPage';
+import PpkgProcessing from './pages/ppkg/ProcessingPage';
+import PpkgReview from './pages/ppkg/ReviewPage';
+import {
+  DocumentsPage as PpkgDocuments, HistoryPage as PpkgHistory,
+  OverviewPage as PpkgOverview, ReconciliationPage as PpkgReconciliation,
+} from './pages/ppkg/OtherPages';
 import RoleRoute from './components/RoleRoute';
 import { useAuth } from './context/AuthContext';
 import { canAccessPath } from './config/productRole';
@@ -834,6 +842,18 @@ function App() {
                 <Route path="/tb-variance"             element={<TBVariancePage />} />
                 <Route path="/audit"                   element={<AuditIntelligencePage />} />
                 <Route path="/audit/command-center"    element={<AuditCommandCenterPage />} />
+                {import.meta.env.VITE_PPKG_ENABLED === 'true' && (
+                  <Route path="/ppkg" element={<PpkgLayout />}>
+                    <Route index element={<Navigate to="funds" replace />} />
+                    <Route path="funds"          element={<PpkgFunds />} />
+                    <Route path="processing"     element={<PpkgProcessing />} />
+                    <Route path="review"         element={<PpkgReview />} />
+                    <Route path="overview"       element={<PpkgOverview />} />
+                    <Route path="reconciliation" element={<PpkgReconciliation />} />
+                    <Route path="documents"      element={<PpkgDocuments />} />
+                    <Route path="history"        element={<PpkgHistory />} />
+                  </Route>
+                )}
                 <Route path="/internal-audit" element={<InternalAuditLayout />}>
                   <Route index element={<AuditCommitteeDashboard />} />
                   <Route path="dashboard" element={<AuditCommitteeDashboard />} />

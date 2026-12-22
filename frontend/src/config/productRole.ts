@@ -191,6 +191,8 @@ export function canAccessPath(
   if (pathname === '/unauthorized') return true;
   if (internalRole === 'super_admin') return true;
   if (productRole === 'full_access') return true;
+  // PPKG NAV has its own per-workspace roles, enforced by the API.
+  if (pathname === '/ppkg' || pathname.startsWith('/ppkg/')) return true;
 
   if (pathname.startsWith('/users') || pathname.startsWith('/workspaces')) {
     return internalRole === 'super_admin';

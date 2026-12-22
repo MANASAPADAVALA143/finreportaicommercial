@@ -106,11 +106,28 @@ def _data(body) -> dict:
 
 # ---- members -------------------------------------------------------------
 
+@router.get("/me", response_model=s.Me)
+def me(ctx: Ctx = Depends(membership)):
+    return s.Me(user_id=ctx.user_id, role=ctx.role, is_owner=ctx.workspace_role == "owner")
+
+
+@router.get("/members/candidates", response_model=list[s.Person])
+def candidates(ctx: Ctx = Depends(membership)):
+    if ctx.workspace_role != "owner":
+        raise HTTPException(403, "Only the workspace owner can assign PPKG roles")
+    ids = [str(m.user_id) for m in ctx.db.query(WorkspaceMember).filter_by(workspace_id=ctx.workspace_id)]
+    return [s.Person(user_id=str(u.id), name=u.name, email=u.email)
+            for u in ctx.db.query(User).filter(User.id.in_(ids)).order_by(User.name)]
+
 @router.get("/members", response_model=list[s.MemberOut])
 def list_members(ctx: Ctx = Depends(membership)):
     if ctx.workspace_role != "owner" and ctx.role is None:
         raise HTTPException(403, "No access to PPKG")
-    return _all(ctx, select(MemberRole).where(MemberRole.workspace_id == ctx.workspace_id))
+    rows = _all(ctx, select(MemberRole).where(MemberRole.workspace_id == ctx.workspace_id))
+    users = {str(u.id): u for u in ctx.db.query(User).filter(User.id.in_([str(r.user_id) for r in rows]))}
+    return [s.MemberOut(user_id=str(r.user_id), role=r.role,
+                        name=getattr(users.get(str(r.user_id)), "name", ""),
+                        email=getattr(users.get(str(r.user_id)), "email", "")) for r in rows]
 
 
 @router.put("/members", response_model=s.MemberOut)

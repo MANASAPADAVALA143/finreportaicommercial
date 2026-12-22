@@ -314,3 +314,13 @@ def test_audit_trail_records_the_signed_in_user(world):
 def test_migration_downgrades_cleanly():
     _alembic("downgrade", "base")
     _alembic("upgrade", "head")
+
+
+def test_me_and_member_names(world):
+    assert world.call("owner", "get", "/me", expect=200).json() == {
+        "user_id": world.ids["owner"], "role": None, "is_owner": True}
+    people = world.call("owner", "get", "/members/candidates", expect=200).json()
+    assert {p["name"] for p in people} >= {"employee", "partner", "finance"}
+    world.call("manager", "get", "/members/candidates", expect=403)
+    names = {m["name"] for m in world.call("employee", "get", "/members", expect=200).json()}
+    assert names == {"employee", "manager", "partner", "partner2"}

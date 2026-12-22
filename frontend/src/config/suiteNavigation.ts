@@ -145,6 +145,9 @@ export const INDIA_NAV: NavEntry[] = [
 // ── UAE Suite ─────────────────────────────────────────────────────────────────
 export const UAE_NAV: NavEntry[] = [
   { label: 'Workspaces',         path: '/workspaces',            icon: 'building-2' },
+  ...(import.meta.env.VITE_PPKG_ENABLED === 'true'
+    ? [{ label: 'PPKG NAV', path: '/ppkg', icon: 'landmark', badge: 'NAV' }]
+    : []),
   { label: 'Company Setup',      path: '/company-setup',         icon: 'sliders', badge: 'Setup' },
   { label: 'UAE Taxation',       path: '/uae-suite',             icon: 'shield', badge: 'AP+Tax' },
   { label: 'Dashboard',          path: '/uae-full',              icon: 'layout-dashboard' },
@@ -374,6 +377,9 @@ export const CFO_INTELLIGENCE_NAV: NavEntry[] = [
 
 // full_access accounts work in both markets, so they also keep the India entries.
 export const CFO_INTELLIGENCE_TWO_MARKET_NAV: NavEntry[] = [
+  ...(import.meta.env.VITE_PPKG_ENABLED === 'true'
+    ? [{ label: 'PPKG NAV', path: '/ppkg', icon: 'landmark', badge: 'NAV' }]
+    : []),
   ...CFO_INTELLIGENCE_NAV,
   ...TWO_MARKET_NAV.filter((e) => isSection(e) && e.section === '🇮🇳 India'),
 ];

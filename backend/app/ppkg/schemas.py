@@ -40,6 +40,20 @@ class MemberOut(BaseModel):
 
     user_id: str
     role: PpkgRole
+    name: str = ""
+    email: str = ""
+
+
+class Me(BaseModel):
+    user_id: str
+    role: PpkgRole | None
+    is_owner: bool
+
+
+class Person(BaseModel):
+    user_id: str
+    name: str
+    email: str
 
 
 class ClientIn(BaseModel):
