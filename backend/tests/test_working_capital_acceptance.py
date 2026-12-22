@@ -169,4 +169,12 @@ def test_w13_company_and_tenant_isolation(db, sc):
 def test_w14_no_data_reports_no_live_data(db, sc):
     r = wc(db, sc)
     assert r["data_quality"]["has_live_data"] is False
-    assert r["net_working_capital"] == 0.0 and r["cash_runway_weeks"] == 13
+    assert r["net_working_capital"] == 0.0 and r["cash_runway_weeks"] is None
+
+
+def test_w15_negative_cash_today_means_no_runway(db, sc):
+    fund_bank(db, sc, -500.0)
+    r = wc(db, sc)
+    assert r["cash_runway_weeks"] == 0
+    message = next(a["message"] for a in r["alerts"] if a["code"] == "LOW_RUNWAY")
+    assert message.startswith("No cash runway")

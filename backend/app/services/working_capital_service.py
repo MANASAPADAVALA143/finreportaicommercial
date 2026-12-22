@@ -292,7 +292,9 @@ def build_working_capital(
         unapplied=ar["unapplied_receipts"],
     )
 
-    runway_weeks = _runway_weeks(forecast) if forecast else 0
+    has_data = gl_cash["line_count"] > 0 or ap["invoice_count"] > 0 or ar["invoice_count"] > 0
+    # No records means no runway to report, not 13 healthy weeks.
+    runway_weeks = _runway_weeks(forecast, cash_balance) if has_data else None
 
     scenarios = _scenario_forecast(forecast, opening_cash=cash_balance)
 
@@ -301,7 +303,7 @@ def build_working_capital(
         "bank_statements_found": len(stmt_cash["accounts"]),
         "ap_invoices": ap["invoice_count"],
         "ar_invoices": ar["invoice_count"],
-        "has_live_data": gl_cash["line_count"] > 0 or ap["invoice_count"] > 0 or ar["invoice_count"] > 0,
+        "has_live_data": has_data,
     }
 
     return {
@@ -324,12 +326,12 @@ def build_working_capital(
             "base": scenarios["base"],
             "optimistic": {
                 "weeks": scenarios["optimistic"],
-                "runway_weeks": _runway_weeks(scenarios["optimistic"]),
+                "runway_weeks": _runway_weeks(scenarios["optimistic"], cash_balance) if has_data else None,
                 "assumption": "AR collections +20%, AP payments −15% vs invoice schedule",
             },
             "conservative": {
                 "weeks": scenarios["conservative"],
-                "runway_weeks": _runway_weeks(scenarios["conservative"]),
+                "runway_weeks": _runway_weeks(scenarios["conservative"], cash_balance) if has_data else None,
                 "assumption": "AR collections −25%, AP payments +15% vs invoice schedule",
             },
         },
@@ -353,7 +355,8 @@ def _build_alerts(
                         "message": f"GL cash balance is negative (AED {cash:,.2f})"})
     if runway is not None and runway < 4:
         alerts.append({"code": "LOW_RUNWAY", "severity": "high",
-                        "message": f"Cash runway less than {runway} weeks at current AP run-rate"})
+                        "message": ("No cash runway: cash is negative now or turns negative in week 1" if runway == 0
+                                    else f"Cash runway is {runway} week{'' if runway == 1 else 's'}")})
     if nwc < 0:
         alerts.append({"code": "NEGATIVE_NWC", "severity": "high",
                         "message": f"Negative net working capital (AED {nwc:,.2f}) — current liabilities exceed current assets"})
@@ -406,7 +409,10 @@ def _scenario_forecast(
     }
 
 
-def _runway_weeks(forecast: list[dict[str, Any]]) -> int:
+def _runway_weeks(forecast: list[dict[str, Any]], opening_cash: float) -> int:
+    """Whole weeks before cash goes negative; 13 means the whole forecast. 0 if it is negative today."""
+    if opening_cash < 0:
+        return 0
     for row in forecast:
         if row["closing_cash"] < 0:
             return row["week"] - 1
