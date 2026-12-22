@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.routes import cfo_dashboard
+from app.core.database import get_db
 from app.core.tenant_scope import workspace_reader
 from app.middleware.workspace import WorkspaceContext
 from app.models.workspace import WorkspaceRole
@@ -43,9 +44,11 @@ def _client(monkeypatch, *, tb_exists: bool = False, je_exists: bool = False) ->
 
     monkeypatch.setattr(cfo_dashboard.os.path, "exists", _exists)
 
+    monkeypatch.setattr(cfo_dashboard, "_live_dashboard", lambda *_a: None)  # empty ledger
     app = FastAPI()
     app.include_router(cfo_dashboard.router)
     app.dependency_overrides[workspace_reader] = _ctx
+    app.dependency_overrides[get_db] = lambda: None
     return TestClient(app, raise_server_exceptions=False)
 
 
@@ -126,3 +129,9 @@ def test_load_dashboard_data_raises_501_without_files(monkeypatch):
 
 def test_get_mock_data_helper_removed():
     assert not hasattr(cfo_dashboard, "_get_mock_data")
+
+
+def test_sample_files_on_disk_are_never_served(monkeypatch):
+    client = _client(monkeypatch, tb_exists=True, je_exists=True)
+    assert client.get("/api/cfo/dashboard").status_code == 501
+    assert client.post("/api/cfo/export?format=csv").status_code == 501

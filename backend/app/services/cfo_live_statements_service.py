@@ -358,6 +358,28 @@ def build_live_financial_statements(
     }
 
 
+# ── Headline figures for dashboards ───────────────────────────────────────────
+
+def build_cfo_kpis(db: Session, *, tenant_id: str, company_id: str | None, period: str | None = None) -> dict[str, Any]:
+    """Dashboard figures taken from the statements themselves, so the two cannot disagree."""
+    live = build_live_financial_statements(db, tenant_id=tenant_id, company_id=company_id, period=period)
+    pnl, bs = live["income_statement"], live["balance_sheet"]
+    revenue = round(pnl["revenue"] + pnl["other_income"], 2)
+    margin = pnl["gross_margin_pct"]
+    return {
+        "period": live["period"],
+        "has_data": live["has_data"],
+        "scope": live["scope"],
+        "revenue": revenue,
+        "expenses": round(revenue - pnl["pat"], 2),
+        "net_profit": pnl["pat"],
+        "gross_margin_pct": None if margin is None else round(margin, 1),
+        "total_assets": bs["total_assets"],
+        "total_liabilities": bs["total_liabilities"],
+        "total_equity": bs["total_equity"],
+    }
+
+
 # ── Budget vs Actual ──────────────────────────────────────────────────────────
 
 def build_budget_vs_actual(
@@ -397,7 +419,8 @@ def build_budget_vs_actual(
     q = db.query(FpaMasterRow).filter(FpaMasterRow.section == "PL")
     if company_id:
         q = q.filter(FpaMasterRow.company_id == company_id)
-    latest = q.order_by(FpaMasterRow.uploaded_at.desc(), FpaMasterRow.id.desc()).first()
+    # Budget rows carry no workspace, so without a company there is nothing safe to show.
+    latest = q.order_by(FpaMasterRow.uploaded_at.desc(), FpaMasterRow.id.desc()).first() if company_id else None
     fpa_rows = q.filter(FpaMasterRow.upload_id == latest.upload_id).order_by(FpaMasterRow.id).all() if latest else []
 
     # Actuals: live GL per account code. Month = this period; YTD = Jan..period.
@@ -451,6 +474,14 @@ def build_budget_vs_actual(
 
     has_budget = len(budget_lines) > 0
 
+    # Accounts with actuals but no budget line, so they are not silently left out.
+    budgeted = {line["account_code"] for line in budget_lines}
+    unbudgeted = [
+        {"account_code": code, "label": accounts[code]["name"],
+         "actual": round(month_gl.get(code, 0.0), 2), "ytd_actual": round(ytd_gl[code], 2)}
+        for code in sorted(ytd_gl) if has_budget and code not in budgeted and round(ytd_gl[code], 2) != 0
+    ]
+
     return {
         "period": period,
         "as_of": date.today().isoformat(),
@@ -460,6 +491,7 @@ def build_budget_vs_actual(
         "has_live_data": live["has_data"],
         "gl_actuals_summary": gl_actuals,
         "budget_lines": budget_lines,
+        "unbudgeted_actuals": unbudgeted,
         "source": {
             "actuals": "LIVE_GL",
             "budget": "FPA_UPLOAD" if has_budget else "NONE",
@@ -470,5 +502,6 @@ def build_budget_vs_actual(
             "Variance = Actual − Budget."
             if has_budget
             else "No FP&A budget data found for this company/period. Upload budget via FP&A module."
+            if company_id else "Select a company to see its budget."
         ),
     }

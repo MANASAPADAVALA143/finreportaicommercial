@@ -178,3 +178,9 @@ def test_w15_negative_cash_today_means_no_runway(db, sc):
     assert r["cash_runway_weeks"] == 0
     message = next(a["message"] for a in r["alerts"] if a["code"] == "LOW_RUNWAY")
     assert message.startswith("No cash runway")
+
+
+def test_w16_future_month_entries_are_not_cash_today(db, sc):
+    fund_bank(db, sc, 1000.0)
+    post_je(db, sc, [("1002", 777.0, 0.0), ("5001", 0.0, 777.0)], on=TODAY + timedelta(days=62))
+    assert wc(db, sc)["cash_position"]["gl_balance"] == 1000.0

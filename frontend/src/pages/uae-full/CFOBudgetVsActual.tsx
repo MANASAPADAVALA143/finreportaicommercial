@@ -54,6 +54,7 @@ interface BvaResponse {
   has_live_data: boolean;
   gl_actuals_summary: GlActualsSummary;
   budget_lines: BudgetLine[];
+  unbudgeted_actuals?: { account_code: string; label: string; actual: number; ytd_actual: number }[];
   source: { actuals: string; budget: string };
   note: string;
 }
@@ -90,7 +91,7 @@ function money(n: number | null, showSign = false) {
 }
 
 function favColor(fav: boolean | null) {
-  return fav === true ? 'text-emerald-600' : fav === false ? 'text-red-500' : 'text-gray-500';
+  return fav === true ? 'text-emerald-600' : fav === false ? 'text-rose-500' : 'text-gray-500';
 }
 
 function VarianceBadge({ line }: { line: BudgetLine }) {
@@ -108,13 +109,13 @@ function VarianceBadge({ line }: { line: BudgetLine }) {
 
 function FavTag({ line }: { line: BudgetLine }) {
   if (!line.gl_matched)
-    return <span className="text-xs bg-amber-50 text-amber-700 px-1.5 py-0.5 rounded">No GL account</span>;
+    return <span className="text-xs bg-yellow-50 text-yellow-700 px-1.5 py-0.5 rounded">No GL account</span>;
   if (!line.budget_set)
     return <span className="text-xs bg-gray-100 text-gray-500 px-1.5 py-0.5 rounded">No budget</span>;
   if (line.favourable === null) return <span className="text-gray-400 text-xs">On budget</span>;
   return line.favourable
     ? <span className="text-xs bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded font-medium">Favourable</span>
-    : <span className="text-xs bg-red-50 text-red-600 px-1.5 py-0.5 rounded font-medium">Unfavourable</span>;
+    : <span className="text-xs bg-rose-50 text-rose-600 px-1.5 py-0.5 rounded font-medium">Unfavourable</span>;
 }
 
 function SummaryKpi({ label, actual, budget }: { label: string; actual: number; budget: number | null }) {
@@ -126,9 +127,9 @@ function SummaryKpi({ label, actual, budget }: { label: string; actual: number; 
     <div className="bg-white rounded-lg border border-gray-200 p-4 flex flex-col gap-1 min-w-[140px]">
       <span className="text-xs text-gray-500 font-medium uppercase tracking-wide">{label}</span>
       <span className="text-lg font-semibold text-gray-900">{fmtAED(actual)}</span>
-      <span className="text-xs text-gray-400">Budget {hasBudget ? fmtAED(budget as number) : '—'}</span>
+      {hasBudget && <span className="text-xs text-gray-400">Budget {fmtAED(budget as number)}</span>}
       {hasBudget && budget !== 0 && (
-        <span className={`text-xs font-medium ${fav === true ? 'text-emerald-600' : fav === false ? 'text-red-500' : 'text-gray-400'}`}>
+        <span className={`text-xs font-medium ${fav === true ? 'text-emerald-600' : fav === false ? 'text-rose-500' : 'text-gray-400'}`}>
           {fmtAED(variance, true)} ({fmtPct((variance / (budget as number)) * 100, true)})
         </span>
       )}
@@ -177,13 +178,13 @@ export default function CFOBudgetVsActual() {
 
   function renderNoBudget() {
     return (
-      <div className="mt-6 rounded-lg border border-amber-200 bg-amber-50 p-6 flex items-start gap-3">
-        <Info className="text-amber-500 mt-0.5 shrink-0" size={18} />
+      <div className="mt-6 rounded-lg border border-yellow-200 bg-yellow-50 p-6 flex items-start gap-3">
+        <Info className="text-yellow-500 mt-0.5 shrink-0" size={18} />
         <div>
-          <p className="text-sm font-semibold text-amber-800">No budget data loaded</p>
-          <p className="text-sm text-amber-700 mt-1">{data?.note}</p>
+          <p className="text-sm font-semibold text-yellow-800">No budget data loaded</p>
+          <p className="text-sm text-yellow-700 mt-1">{data?.note}</p>
           {data?.has_live_data && (
-            <p className="text-xs text-amber-600 mt-2">
+            <p className="text-xs text-yellow-600 mt-2">
               Live GL actuals are available. Upload a budget via the FP&A module to see variance analysis.
             </p>
           )}
@@ -271,12 +272,12 @@ export default function CFOBudgetVsActual() {
             type="month"
             value={period}
             onChange={e => setPeriod(e.target.value)}
-            className="border border-gray-200 rounded-md px-2 py-1.5 text-sm text-gray-800 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+            className="border border-gray-200 rounded-md px-2 py-1.5 text-sm text-gray-800 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
           />
           <button
             onClick={load}
             disabled={loading}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-sm bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50 transition-colors"
+            className="flex items-center gap-1.5 px-3 py-1.5 text-sm bg-indigo-600 text-white rounded-md hover:bg-indigo-700 disabled:opacity-50 transition-colors"
           >
             <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
             Refresh
@@ -286,7 +287,7 @@ export default function CFOBudgetVsActual() {
 
       {/* Error */}
       {error && (
-        <div className="rounded-lg border border-red-200 bg-red-50 p-4 flex items-start gap-2 text-sm text-red-700">
+        <div className="rounded-lg border border-rose-200 bg-rose-50 p-4 flex items-start gap-2 text-sm text-rose-700">
           <AlertCircle size={16} className="mt-0.5 shrink-0" />
           {error}
         </div>
@@ -309,7 +310,7 @@ export default function CFOBudgetVsActual() {
             <span className="flex items-center gap-1">
               {data.has_live_data
                 ? <CheckCircle2 size={12} className="text-emerald-500" />
-                : <AlertCircle size={12} className="text-amber-400" />}
+                : <AlertCircle size={12} className="text-yellow-400" />}
               Actuals: <strong className="text-gray-700">{data.source.actuals}</strong>
             </span>
             <span>·</span>
@@ -356,6 +357,18 @@ export default function CFOBudgetVsActual() {
             </div>
           )}
 
+
+          {(data.unbudgeted_actuals?.length ?? 0) > 0 && (
+            <div className="rounded-lg border border-gray-200 bg-white p-4">
+              <h2 className="text-sm font-semibold text-gray-700 mb-2">Actuals with no budget line</h2>
+              {data.unbudgeted_actuals!.map(u => (
+                <div key={u.account_code} className="flex justify-between gap-4 py-1 text-sm border-b border-gray-100">
+                  <span className="text-gray-700">{u.label} <span className="text-xs text-gray-400">{u.account_code}</span></span>
+                  <span className="tabular-nums text-gray-900">{fmtAED(u.actual)} <span className="text-xs text-gray-400">YTD {fmtAED(u.ytd_actual)}</span></span>
+                </div>
+              ))}
+            </div>
+          )}
         </>
       )}
     </div>

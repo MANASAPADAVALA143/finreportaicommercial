@@ -1,6 +1,5 @@
 // CFO Dashboard - Strategic Command Center
 import { useState, useEffect } from 'react';
-import { DemoDataBanner } from '../components/DemoDataBanner';
 import { motion } from 'framer-motion';
 import axios from 'axios';
 import { joinApiUrl, isBackendConfigured } from '../utils/backendOrigin';
@@ -83,6 +82,70 @@ interface DashboardData {
 }
 
 
+interface LiveDashboard {
+  source: 'LIVE_GL'; period: string;
+  revenue: number; expenses: number; net_profit: number; gross_margin: number | null;
+  total_assets: number; total_liabilities: number; total_equity: number;
+  cash_position: number; ar_outstanding: number; ap_outstanding: number; net_working_capital: number;
+  cash_runway_weeks: number | null; alerts: { code: string; message: string }[];
+}
+
+const money = (n: number) => (n < 0 ? '-' : '') + 'AED ' + Math.abs(n).toLocaleString('en-AE', { maximumFractionDigits: 0 });
+
+function LiveLedgerDashboard({ data, onRefresh, onExport }: {
+  data: LiveDashboard; onRefresh: () => void; onExport: (format: 'pdf' | 'excel' | 'csv') => void;
+}) {
+  const groups: [string, [string, string][]][] = [
+    [`Profit and loss, ${data.period}`, [
+      ['Revenue', money(data.revenue)], ['Expenses', money(data.expenses)], ['Net profit', money(data.net_profit)],
+      ['Gross margin', data.gross_margin == null ? '—' : `${data.gross_margin}%`],
+    ]],
+    ['Balance sheet', [
+      ['Total assets', money(data.total_assets)], ['Total liabilities', money(data.total_liabilities)],
+      ['Total equity', money(data.total_equity)],
+    ]],
+    ['Cash and working capital', [
+      ['Cash', money(data.cash_position)], ['Receivables', money(data.ar_outstanding)],
+      ['Payables', money(data.ap_outstanding)], ['Net working capital', money(data.net_working_capital)],
+      ['Cash runway', data.cash_runway_weeks == null ? '—' : data.cash_runway_weeks >= 13 ? '13+ weeks' : `${data.cash_runway_weeks} weeks`],
+    ]],
+  ];
+  return (
+    <div className="max-w-6xl mx-auto p-6 space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-gray-900">CFO Dashboard</h1>
+          <p className="text-sm text-gray-600">From the posted ledger</p>
+        </div>
+        <div className="flex gap-2">
+          {(['csv', 'excel', 'pdf'] as const).map(f => (
+            <button key={f} onClick={() => onExport(f)} className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg bg-white text-gray-700">
+              {f === 'pdf' ? 'Text' : f.toUpperCase()}
+            </button>
+          ))}
+          <button onClick={onRefresh} className="px-3 py-1.5 text-sm rounded-lg bg-indigo-600 text-white">Refresh</button>
+        </div>
+      </div>
+      {data.alerts.map(a => (
+        <div key={a.code} className="rounded-lg border border-yellow-300 bg-yellow-50 px-4 py-3 text-sm text-yellow-800">{a.message}</div>
+      ))}
+      {groups.map(([title, items]) => (
+        <section key={title}>
+          <h2 className="text-sm font-semibold text-gray-700 mb-2">{title}</h2>
+          <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+            {items.map(([label, value]) => (
+              <div key={label} className="bg-white border border-gray-200 rounded-xl p-4">
+                <div className="text-xs text-gray-500">{label}</div>
+                <div className="text-lg font-bold text-gray-900">{value}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}
+
 export const CFODashboard = () => {
   const navigate = useNavigate();
   const [timeRange, setTimeRange] = useState<'week' | 'month' | 'quarter' | 'year'>('month');
@@ -155,11 +218,13 @@ export const CFODashboard = () => {
     return <LoadingSkeleton />;
   }
 
+  const live = data as unknown as LiveDashboard | null;
+  if (live?.source === 'LIVE_GL') {
+    return <LiveLedgerDashboard data={live} onRefresh={fetchDashboardData} onExport={handleExport} />;
+  }
+
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 via-blue-50 to-slate-50 pb-12">
-      <div className="px-6 pt-4">
-        <DemoDataBanner what="The dashboard figures and forecasts" />
-      </div>
       {fetchError && (
         <div className="max-w-7xl mx-auto px-6 pt-4">
           <div className="flex items-start gap-3 p-4 bg-amber-50 border border-amber-300 rounded-xl text-sm text-amber-900">
@@ -192,7 +257,7 @@ export const CFODashboard = () => {
                   CFO Dashboard - Strategic Command Center
                 </h1>
                 <p className="text-sm text-gray-600">
-                  AI-powered insights by Amazon Nova
+                  Figures come from the posted ledger
                 </p>
               </div>
             </div>

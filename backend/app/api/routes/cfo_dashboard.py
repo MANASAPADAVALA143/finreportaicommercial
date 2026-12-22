@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy.orm import Session
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta
@@ -9,7 +9,7 @@ import pandas as pd
 import json
 import tempfile
 from pathlib import Path
-from app.core.company_access import require_workspace_level
+from app.core.company_access import require_company_access, require_workspace_level
 from app.core.database import get_db
 from app.core.tenant_scope import platform_admin, workspace_reader
 from app.middleware.workspace import WorkspaceContext, validate_workspace
@@ -41,303 +41,92 @@ _NO_LIVE_DATA_DETAIL = (
 
 
 def _load_dashboard_data(time_range: str) -> Dict[str, Any]:
-    """Load dashboard metrics from an on-disk sample file, or raise 501.
-
-    Never returns hard-coded financial figures. Sample CSV/XLS paths are a legacy
-    bridge only; the posted UAE ledger is the intended future authority.
-    """
-    try:
-        if os.path.exists(TRIAL_BALANCE_PATH):
-            parser = TrialBalanceParser(TRIAL_BALANCE_PATH)
-            return parser.calculate_dashboard_metrics()
-        if os.path.exists(JOURNAL_ENTRIES_PATH):
-            calculator = CFOMetricsCalculator(JOURNAL_ENTRIES_PATH)
-            return calculator.calculate_all_metrics(time_range)
-    except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail=f"CFO dashboard data source failed: {e}",
-        ) from e
+    """There is no file-based source: sample files on disk are never served as company figures."""
     raise HTTPException(status_code=501, detail=_NO_LIVE_DATA_DETAIL)
+
+
+def _live_dashboard(db: Session, ctx: WorkspaceContext, company_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Posted-ledger dashboard for this workspace, or None when it has no records."""
+    from app.services.cfo_live_statements_service import build_cfo_kpis
+    from app.services.working_capital_service import build_working_capital
+
+    cid = (company_id or "").strip() or None
+    if cid:
+        cid = require_company_access(db, ctx, cid, "read")
+    wc = build_working_capital(db, tenant_id=ctx.workspace_id, company_id=cid)
+    if not wc["data_quality"]["has_live_data"]:
+        return None
+    k = build_cfo_kpis(db, tenant_id=ctx.workspace_id, company_id=cid)
+    return {
+        "source": "LIVE_GL",
+        "period": k["period"],
+        **{key: k[key] for key in ("revenue", "expenses", "net_profit", "total_assets",
+                                   "total_liabilities", "total_equity")},
+        "gross_margin": k["gross_margin_pct"],
+        "cash_position": wc["cash_position"]["gl_balance"],
+        "ar_outstanding": wc["ar"]["total"],
+        "ap_outstanding": wc["ap"]["total"],
+        "net_working_capital": wc["net_working_capital"],
+        "nwc_ratio": wc["nwc_ratio"],
+        "cash_runway_weeks": wc["cash_runway_weeks"],
+        "alerts": wc["alerts"],
+        "data_quality": wc["data_quality"],
+    }
 
 
 @router.get("/dashboard")
 async def get_dashboard_data(
     time_range: str = Query("month", json_schema_extra={"enum": ["week", "month", "quarter", "year"]}),
     company_id: Optional[str] = Query(None),
-    workspace_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     ctx: WorkspaceContext = Depends(workspace_reader),
 ):
-    """CFO dashboard — live GL when available, falls back to uploaded file."""
-    from app.services.working_capital_service import build_working_capital
-    from app.services.uae_journal_service import get_trial_balance
-    from datetime import date
+    """CFO dashboard from the posted ledger. 501 when there is nothing to show."""
+    return _live_dashboard(db, ctx, company_id) or _load_dashboard_data(time_range)
 
-    tenant_id = ctx.workspace_id
-    cid = company_id
-    period = date.today().strftime("%Y-%m")
 
-    try:
-        from app.services.uae_journal_service import get_cumulative_balances
-        cb = get_cumulative_balances(tenant_id, period, db, company_id=cid)
-        totals = cb["totals"]
-        wc = build_working_capital(db, tenant_id=tenant_id, company_id=cid)
-        if wc["data_quality"]["has_live_data"]:
-            revenue = abs(totals.get("revenue", 0))
-            expenses = abs(totals.get("expense", 0))
-            return {
-                "source": "LIVE_GL",
-                "period": period,
-                "revenue": revenue,
-                "expenses": expenses,
-                "net_profit": round(revenue - expenses, 2),
-                "gross_margin": round((revenue - expenses) / revenue * 100, 1) if revenue else 0,
-                "total_assets": abs(totals.get("asset", 0)),
-                "total_liabilities": abs(totals.get("liability", 0)),
-                "total_equity": abs(totals.get("equity", 0)),
-                "cash_position": wc["cash_position"]["gl_balance"],
-                "ar_outstanding": wc["ar"]["total"],
-                "ap_outstanding": wc["ap"]["total"],
-                "net_working_capital": wc["net_working_capital"],
-                "nwc_ratio": wc["nwc_ratio"],
-                "cash_runway_weeks": wc["cash_runway_weeks"],
-                "alerts": wc["alerts"],
-                "data_quality": wc["data_quality"],
-            }
-    except Exception:
-        pass  # fall through to file-based path
+_EXPORT_FIELDS = (
+    ("Revenue", "revenue"), ("Expenses", "expenses"), ("Net profit", "net_profit"),
+    ("Total assets", "total_assets"), ("Total liabilities", "total_liabilities"),
+    ("Total equity", "total_equity"), ("Cash", "cash_position"), ("Receivables", "ar_outstanding"),
+    ("Payables", "ap_outstanding"), ("Net working capital", "net_working_capital"),
+)
 
-    return _load_dashboard_data(time_range)
 
 @router.post("/export")
 async def export_dashboard(
     format: str = Query(..., json_schema_extra={"enum": ["pdf", "excel", "csv"]}),
-    time_range: str = Query("month")
+    time_range: str = Query("month"),
+    company_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    ctx: WorkspaceContext = Depends(workspace_reader),
 ):
-    """Export dashboard data in specified format. Fails closed when no live source exists."""
-    dashboard_data = _load_dashboard_data(time_range)
-    filename = f"cfo-dashboard-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-    try:
-        if format == "csv":
-            return _export_csv(dashboard_data, filename)
-        if format == "excel":
-            return _export_excel(dashboard_data, filename)
-        if format == "pdf":
-            return _export_pdf(dashboard_data, filename)
+    """Export the posted-ledger dashboard. Fails closed when there is nothing to export."""
+    if format not in ("csv", "excel", "pdf"):
         raise HTTPException(status_code=400, detail=f"Unsupported export format: {format}")
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Export failed: {str(e)}") from e
+    data = _live_dashboard(db, ctx, company_id) or _load_dashboard_data(time_range)
+    rows = [("Period", data["period"]), ("Source", "Posted ledger (AED)")]
+    rows += [(label, data[key]) for label, key in _EXPORT_FIELDS]
+    name = f"cfo-dashboard-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
 
-def _export_csv(data: Dict[str, Any], filename: str):
-    """Export dashboard data as CSV"""
-    from fastapi.responses import StreamingResponse
-    import io
-    
-    # Create CSV content
-    output = io.StringIO()
-    output.write("CFO Dashboard Export\n")
-    output.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-    
-    # Health Score
-    output.write("Financial Health Score\n")
-    output.write(f"Overall Score,{data['healthScore']['overall']}\n")
-    output.write(f"Liquidity,{data['healthScore']['breakdown']['liquidity']}\n")
-    output.write(f"Profitability,{data['healthScore']['breakdown']['profitability']}\n")
-    output.write(f"Efficiency,{data['healthScore']['breakdown']['efficiency']}\n")
-    output.write(f"Stability,{data['healthScore']['breakdown']['stability']}\n\n")
-    
-    # Cash
-    output.write("Cash Position\n")
-    output.write(f"Current Balance,${data['cash']['current']:,}\n")
-    output.write(f"Runway (months),{data['cash']['runway']}\n")
-    output.write(f"Trend,{data['cash']['trend']}%\n\n")
-    
-    # Revenue
-    output.write("Revenue\n")
-    output.write(f"Monthly Revenue,${data['revenue']['monthly']:,}\n")
-    output.write(f"Annual Run Rate,${data['revenue']['arr']:,}\n")
-    output.write(f"Growth,{data['revenue']['growth']}%\n\n")
-    
-    # Expenses
-    output.write("Expenses\n")
-    output.write(f"Monthly Expenses,${data['expenses']['monthly']:,}\n")
-    output.write(f"Trend,{data['expenses']['trend']}%\n\n")
-    
-    output.write("Expense Categories\n")
-    for cat in data['expenses']['categories']:
-        output.write(f"{cat['name']},${cat['value']:,},{cat['percentage']}%\n")
-    
-    output.write("\n")
-    
-    # Financial Ratios
-    output.write("Financial Ratios\n")
-    output.write(f"Current Ratio,{data['ratios']['currentRatio']}\n")
-    output.write(f"Quick Ratio,{data['ratios']['quickRatio']}\n")
-    output.write(f"Debt-to-Equity,{data['ratios']['debtToEquity']}\n")
-    output.write(f"ROE,{data['ratios']['roe']}%\n")
-    output.write(f"Operating Margin,{data['ratios']['operatingMargin']}%\n")
-    
-    # Create response
-    output.seek(0)
-    return StreamingResponse(
-        io.BytesIO(output.getvalue().encode('utf-8')),
-        media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={filename}.csv"}
-    )
+    if format == "excel":
+        import io
+        from openpyxl import Workbook
+        book = Workbook()
+        for row in rows:
+            book.active.append(list(row))
+        book.active.column_dimensions["A"].width = 24
+        book.active.column_dimensions["B"].width = 20
+        buf = io.BytesIO()
+        book.save(buf)
+        body, ext = buf.getvalue(), "xlsx"
+        media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    else:
+        sep, ext, media = (",", "csv", "text/csv") if format == "csv" else (": ", "txt", "text/plain")
+        body = "\n".join(f"{label}{sep}{value}" for label, value in rows)
+    return Response(content=body, media_type=media,
+                    headers={"Content-Disposition": f'attachment; filename="{name}.{ext}"'})
 
-def _export_excel(data: Dict[str, Any], filename: str):
-    """Export dashboard data as Excel"""
-    from fastapi.responses import StreamingResponse
-    import io
-    
-    try:
-        import openpyxl
-        from openpyxl.styles import Font, Alignment, PatternFill
-        
-        # Create workbook
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "CFO Dashboard"
-        
-        # Title
-        ws['A1'] = "CFO Dashboard Export"
-        ws['A1'].font = Font(bold=True, size=16)
-        ws['A2'] = f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-        
-        row = 4
-        
-        # Health Score
-        ws[f'A{row}'] = "Financial Health Score"
-        ws[f'A{row}'].font = Font(bold=True, size=14)
-        row += 1
-        ws[f'A{row}'] = "Overall Score"
-        ws[f'B{row}'] = data['healthScore']['overall']
-        row += 1
-        ws[f'A{row}'] = "Liquidity"
-        ws[f'B{row}'] = data['healthScore']['breakdown']['liquidity']
-        row += 1
-        ws[f'A{row}'] = "Profitability"
-        ws[f'B{row}'] = data['healthScore']['breakdown']['profitability']
-        row += 1
-        ws[f'A{row}'] = "Efficiency"
-        ws[f'B{row}'] = data['healthScore']['breakdown']['efficiency']
-        row += 1
-        ws[f'A{row}'] = "Stability"
-        ws[f'B{row}'] = data['healthScore']['breakdown']['stability']
-        row += 2
-        
-        # Cash
-        ws[f'A{row}'] = "Cash Position"
-        ws[f'A{row}'].font = Font(bold=True, size=14)
-        row += 1
-        ws[f'A{row}'] = "Current Balance"
-        ws[f'B{row}'] = f"${data['cash']['current']:,}"
-        row += 1
-        ws[f'A{row}'] = "Runway (months)"
-        ws[f'B{row}'] = data['cash']['runway']
-        row += 2
-        
-        # Revenue
-        ws[f'A{row}'] = "Revenue"
-        ws[f'A{row}'].font = Font(bold=True, size=14)
-        row += 1
-        ws[f'A{row}'] = "Monthly Revenue"
-        ws[f'B{row}'] = f"${data['revenue']['monthly']:,}"
-        row += 1
-        ws[f'A{row}'] = "Annual Run Rate"
-        ws[f'B{row}'] = f"${data['revenue']['arr']:,}"
-        row += 1
-        ws[f'A{row}'] = "Growth"
-        ws[f'B{row}'] = f"{data['revenue']['growth']}%"
-        row += 2
-        
-        # Expenses
-        ws[f'A{row}'] = "Expenses"
-        ws[f'A{row}'].font = Font(bold=True, size=14)
-        row += 1
-        ws[f'A{row}'] = "Monthly Expenses"
-        ws[f'B{row}'] = f"${data['expenses']['monthly']:,}"
-        row += 2
-        
-        ws[f'A{row}'] = "Category"
-        ws[f'B{row}'] = "Amount"
-        ws[f'C{row}'] = "Percentage"
-        ws[f'A{row}'].font = Font(bold=True)
-        ws[f'B{row}'].font = Font(bold=True)
-        ws[f'C{row}'].font = Font(bold=True)
-        row += 1
-        
-        for cat in data['expenses']['categories']:
-            ws[f'A{row}'] = cat['name']
-            ws[f'B{row}'] = f"${cat['value']:,}"
-            ws[f'C{row}'] = f"{cat['percentage']}%"
-            row += 1
-        
-        # Save to bytes
-        output = io.BytesIO()
-        wb.save(output)
-        output.seek(0)
-        
-        return StreamingResponse(
-            output,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f"attachment; filename={filename}.xlsx"}
-        )
-    
-    except ImportError:
-        # Fallback to CSV if openpyxl not installed
-        raise HTTPException(status_code=500, detail="Excel export requires openpyxl library. Please install: pip install openpyxl")
-
-def _export_pdf(data: Dict[str, Any], filename: str):
-    """Export dashboard data as PDF (simplified text-based)"""
-    from fastapi.responses import Response
-    
-    # Simple text-based PDF alternative (plain text)
-    content = f"""CFO DASHBOARD EXPORT
-Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-
-FINANCIAL HEALTH SCORE: {data['healthScore']['overall']}/100
-  - Liquidity: {data['healthScore']['breakdown']['liquidity']}
-  - Profitability: {data['healthScore']['breakdown']['profitability']}
-  - Efficiency: {data['healthScore']['breakdown']['efficiency']}
-  - Stability: {data['healthScore']['breakdown']['stability']}
-
-CASH POSITION: ${data['cash']['current']:,}
-  - Runway: {data['cash']['runway']} months
-  - Trend: {data['cash']['trend']}%
-
-REVENUE
-  - Monthly: ${data['revenue']['monthly']:,}
-  - Annual Run Rate: ${data['revenue']['arr']:,}
-  - Growth: {data['revenue']['growth']}% YoY
-
-EXPENSES
-  - Monthly: ${data['expenses']['monthly']:,}
-  - Trend: {data['expenses']['trend']}%
-
-EXPENSE CATEGORIES:
-"""
-    
-    for cat in data['expenses']['categories']:
-        content += f"  - {cat['name']}: ${cat['value']:,} ({cat['percentage']}%)\n"
-    
-    content += f"""
-FINANCIAL RATIOS
-  - Current Ratio: {data['ratios']['currentRatio']}
-  - Quick Ratio: {data['ratios']['quickRatio']}
-  - Debt-to-Equity: {data['ratios']['debtToEquity']}
-  - ROE: {data['ratios']['roe']}%
-  - Operating Margin: {data['ratios']['operatingMargin']}%
-"""
-    
-    return Response(
-        content=content.encode('utf-8'),
-        media_type="text/plain",
-        headers={"Content-Disposition": f"attachment; filename={filename}.txt"}
-    )
 
 @router.get("/insights")
 async def get_ai_insights():

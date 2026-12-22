@@ -10,7 +10,7 @@ import pytest
 from tests._staging_pg import SessionFactory, TODAY, new_scope, post_je  # noqa: E402
 from app.models.fpa_master import FpaMasterRow  # noqa: E402
 from app.services.cfo_live_statements_service import (  # noqa: E402
-    build_budget_vs_actual, build_live_financial_statements,
+    build_budget_vs_actual, build_cfo_kpis, build_live_financial_statements,
 )
 
 P1 = date(2026, 1, 15)
@@ -238,3 +238,29 @@ def test_b07_response_fields_match_frontend_contract(db, sc):
     for k in ("label", "account_code", "account_type", "section", "gl_matched", "budget_set", "actual",
               "budget", "variance", "variance_pct", "favourable", "ytd_actual", "ytd_budget"):
         assert k in r["budget_lines"][0]
+
+
+def test_k01_dashboard_figures_match_the_statements(db, sc):
+    seed_ledger(db, sc)
+    post_je(db, sc, [("1002", 999.0, 0.0), ("5001", 0.0, 999.0)], on=date(2026, 12, 1))  # later period
+    k = build_cfo_kpis(db, tenant_id=sc.tenant, company_id=sc.company, period="2026-01")
+    s = fs(db, sc, "2026-01")
+    assert k["total_assets"] == s["balance_sheet"]["total_assets"] == 107000.0
+    assert k["total_assets"] == round(k["total_liabilities"] + k["total_equity"], 2)
+    assert k["net_profit"] == s["income_statement"]["pat"] == 2500.0
+    assert k["gross_margin_pct"] == 60.0
+
+
+def test_b08_no_company_shows_no_budget(db, sc):
+    seed_ledger(db, sc)
+    add_budget(db, sc, [("6001", "Revenue", "income", [1000] * 12)])
+    other = new_scope(db, with_ap=True)
+    r = build_budget_vs_actual(db, tenant_id=other.tenant, company_id=None, period="2026-02")
+    assert r["has_budget"] is False and r["budget_lines"] == []
+
+
+def test_b09_actuals_without_a_budget_line_are_listed(db, sc):
+    seed_ledger(db, sc)
+    add_budget(db, sc, [("6001", "Revenue", "income", [1000] * 12)])
+    r = bva(db, sc, "2026-02")
+    assert {u["account_code"]: u["actual"] for u in r["unbudgeted_actuals"]}["7140"] == 1200.0

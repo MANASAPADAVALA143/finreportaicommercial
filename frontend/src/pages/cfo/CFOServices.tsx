@@ -66,7 +66,7 @@ function SourceIndicator({ source, warning }: { source: CFODataSource; warning?:
           <span className="font-semibold">Data source: {sourceLabel(source)}.</span>{' '}
           {source === 'demo' && 'Illustrative sample only — not your company books.'}
           {source === 'upload' && 'Figures come from a spreadsheet you uploaded — not the posted ledger.'}
-          {source === 'ledger' && 'Figures come from posted ledger data.'}
+          {source === 'ledger' && 'KPI alerts come from the posted ledger. Insights, health score and chat answers need an upload.'}
           {source === 'unavailable' && 'No financial figures are loaded. Upload a file or load the labelled demo sample.'}
           {' '}For posted-ledger analysis use the{' '}
           <Link to="/ai-cfo" className="font-medium underline underline-offset-2">AI CFO Command Centre</Link>.

@@ -113,6 +113,8 @@ def _bank_cash_gl(db: Session, *, tenant_id: str, company_id: str | None) -> dic
             UAEJournalEntry.tenant_id == tenant_id,
             UAEJournalEntry.status == "posted",
             UAEJournalLine.account_code.like("10%"),
+            # Same cut-off as the balance sheet: later months are not cash yet.
+            UAEJournalEntry.period <= date.today().strftime("%Y-%m"),
         )
     )
     if company_id:

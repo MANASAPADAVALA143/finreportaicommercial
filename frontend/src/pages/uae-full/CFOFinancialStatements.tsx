@@ -11,7 +11,7 @@ import { useWorkspace } from '../../context/WorkspaceContext';
 
 interface PnL {
   revenue: number; cogs: number; gross_profit: number; gross_margin_pct: number | null;
-  opex: number; ebitda: number; ebit: number; finance_costs: number;
+  opex: number; ebitda: number; depreciation: number; other_income: number; ebit: number; finance_costs: number;
   pbt: number; tax_expense: number; pat: number; net_margin_pct: number | null;
 }
 interface BS {
@@ -69,7 +69,7 @@ function StatRow({ label, value, bold, indent, positive, negative }: {
   return (
     <div className={`flex justify-between py-1 text-sm border-b border-gray-700/30 ${indent ? 'pl-6' : ''}`}>
       <span className={bold ? 'font-semibold text-white' : 'text-gray-300'}>{label}</span>
-      <span className={`font-mono ${bold ? 'font-bold text-white' : positive ? 'text-green-400' : negative ? 'text-red-400' : 'text-gray-200'}`}>{value}</span>
+      <span className={`font-mono ${bold ? 'font-bold text-white' : positive ? 'text-emerald-400' : negative ? 'text-rose-400' : 'text-gray-200'}`}>{value}</span>
     </div>
   );
 }
@@ -124,7 +124,7 @@ export default function CFOFinancialStatements() {
             className="bg-gray-800 border border-gray-600 text-white rounded px-2 py-1 text-sm" />
         </label>
         <button onClick={load} disabled={loading}
-          className="flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-medium disabled:opacity-50">
+          className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-sm font-medium disabled:opacity-50">
           <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           {loading ? 'Loading…' : 'Refresh'}
         </button>
@@ -132,7 +132,7 @@ export default function CFOFinancialStatements() {
       </div>
 
       {error && (
-        <div className="flex items-start gap-3 bg-red-900/30 border border-red-700 rounded-xl p-4 text-red-300 text-sm">
+        <div className="flex items-start gap-3 bg-rose-900/30 border border-rose-700 rounded-xl p-4 text-rose-300 text-sm">
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
           {error}
         </div>
@@ -156,7 +156,7 @@ export default function CFOFinancialStatements() {
             ].map(c => (
               <div key={c.label} className="bg-gray-800 border border-gray-700 rounded-xl p-4">
                 <div className="text-xs text-gray-400 mb-1">{c.label}</div>
-                <div className={`text-lg font-bold ${'ok' in c ? (c.ok ? 'text-white' : 'text-red-300') : 'text-white'}`}>{c.value}</div>
+                <div className={`text-lg font-bold ${'ok' in c ? (c.ok ? 'text-white' : 'text-rose-300') : 'text-white'}`}>{c.value}</div>
                 {'sub' in c && c.sub && <div className="text-xs text-gray-500 mt-1">{c.sub}</div>}
               </div>
             ))}
@@ -170,6 +170,8 @@ export default function CFOFinancialStatements() {
             <StatRow label="Gross Margin %" indent value={pct(pnl.gross_margin_pct)} />
             <StatRow label="Operating Expenses" indent value={aed(-pnl.opex)} negative={pnl.opex > 0} />
             <StatRow label="EBITDA" value={aed(pnl.ebitda)} bold positive={pnl.ebitda > 0} negative={pnl.ebitda < 0} />
+            <StatRow label="Depreciation" indent value={aed(-pnl.depreciation)} negative={pnl.depreciation > 0} />
+            <StatRow label="Other Income" indent value={aed(pnl.other_income)} />
             <StatRow label="Finance Costs" indent value={aed(-pnl.finance_costs)} negative={pnl.finance_costs > 0} />
             <StatRow label="Profit Before Tax" value={aed(pnl.pbt)} bold positive={pnl.pbt > 0} negative={pnl.pbt < 0} />
             <StatRow label="Tax Expense" indent value={aed(-pnl.tax_expense)} negative={pnl.tax_expense > 0} />
@@ -212,7 +214,7 @@ export default function CFOFinancialStatements() {
               <StatRow label="Total Equity" value={aed(bs.total_equity)} bold />
               <StatRow label="TOTAL LIABILITIES & EQUITY" value={aed(bs.total_liabilities_and_equity)} bold />
               {!bs.balance_check.balanced && (
-                <div className="mt-2 text-xs text-amber-400 flex items-center gap-1">
+                <div className="mt-2 text-xs text-yellow-400 flex items-center gap-1">
                   <AlertCircle className="w-3 h-3" />
                   Balance difference: {aed(bs.balance_check.difference)} — check for unposted JEs or missing opening balances
                 </div>

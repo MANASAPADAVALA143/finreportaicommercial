@@ -19,7 +19,7 @@ from datetime import date, datetime
 from typing import Any, Optional, Dict, List
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Request
+from fastapi import Query, APIRouter, Depends, HTTPException, UploadFile, File, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import or_
@@ -53,7 +53,11 @@ from app.services.uae_bank_recon_service import (
 from app.services.ar_aging_service import compute_ar_aging
 from app.services.working_capital_service import build_working_capital
 from app.services.ar_control_recon_service import reconcile_ar_control
-from app.services.cfo_live_statements_service import build_budget_vs_actual, build_live_financial_statements
+from app.services.cfo_live_statements_service import (
+    build_budget_vs_actual,
+    build_cfo_kpis,
+    build_live_financial_statements,
+)
 
 router = APIRouter(
     prefix="/api/uae/full",
@@ -64,6 +68,8 @@ router = APIRouter(
 # ===========================================================================
 # UAE FX revaluation (functional currency: AED)
 # ===========================================================================
+
+PERIOD_PATTERN = r"^\d{4}-(0[1-9]|1[0-2])$"
 
 fx_router = APIRouter(
     prefix="/api/uae/fx",
@@ -1710,51 +1716,24 @@ async def get_working_capital(
 async def cfo_live_summary(
     company_id: str | None = None,
     workspace_id: str | None = None,
-    period: str | None = None,
+    period: str | None = Query(None, pattern=PERIOD_PATTERN),
     request: Request = None,
     db: Session = Depends(get_db),
 ):
-    """Trial-balance-driven KPIs for the CFO dashboard.
-
-    Returns revenue, expenses, net profit, total assets, AR outstanding, AP
-    outstanding, GL cash, and working capital — all from posted GL entries.
-    No file upload required.
-    """
-    from app.services.uae_journal_service import get_cumulative_balances
-
+    """CFO headline figures from posted GL entries, matching the financial statements."""
     tenant_id = request_workspace(request, workspace_id)
     cid = company_id or (request.headers.get("x-company-id") if request else None)
 
-    from datetime import date as _date
-    period = period or _date.today().strftime("%Y-%m")
-
-    # Cumulative BS + period P&L (fixes period-only understatement of BS)
-    cb = get_cumulative_balances(tenant_id, period, db, company_id=cid)
-    totals = cb["totals"]
-
+    k = build_cfo_kpis(db, tenant_id=tenant_id, company_id=cid, period=period)
     wc = build_working_capital(db, tenant_id=tenant_id, company_id=cid)
 
-    revenue = abs(totals.get("revenue", 0))
-    expenses = abs(totals.get("expense", 0))
-    net_profit = round(revenue - expenses, 2)
-    gross_margin_pct = round(net_profit / revenue * 100, 1) if revenue else None
-
     return {
-        "period": period,
-        "as_of": _date.today().isoformat(),
+        "period": k["period"],
+        "as_of": date.today().isoformat(),
         "source": "LIVE_GL",
-        "scope": cb["scope"],
-        "income_statement": {
-            "revenue": revenue,
-            "expenses": expenses,
-            "net_profit": net_profit,
-            "gross_margin_pct": gross_margin_pct,
-        },
-        "balance_sheet": {
-            "total_assets": abs(totals.get("asset", 0)),
-            "total_liabilities": abs(totals.get("liability", 0)),
-            "total_equity": abs(totals.get("equity", 0)),
-        },
+        "scope": k["scope"],
+        "income_statement": {key: k[key] for key in ("revenue", "expenses", "net_profit", "gross_margin_pct")},
+        "balance_sheet": {key: k[key] for key in ("total_assets", "total_liabilities", "total_equity")},
         "working_capital": {
             "net_working_capital": wc["net_working_capital"],
             "nwc_ratio": wc["nwc_ratio"],
@@ -1776,7 +1755,7 @@ async def cfo_live_summary(
 async def live_financial_statements(
     company_id: str | None = None,
     workspace_id: str | None = None,
-    period: str | None = None,
+    period: str | None = Query(None, pattern=PERIOD_PATTERN),
     request: Request = None,
     db: Session = Depends(get_db),
 ):
@@ -1795,7 +1774,7 @@ async def live_financial_statements(
 async def budget_vs_actual(
     company_id: str | None = None,
     workspace_id: str | None = None,
-    period: str | None = None,
+    period: str | None = Query(None, pattern=PERIOD_PATTERN),
     request: Request = None,
     db: Session = Depends(get_db),
 ):
