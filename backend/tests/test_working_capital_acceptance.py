@@ -184,3 +184,17 @@ def test_w16_future_month_entries_are_not_cash_today(db, sc):
     fund_bank(db, sc, 1000.0)
     post_je(db, sc, [("1002", 777.0, 0.0), ("5001", 0.0, 777.0)], on=TODAY + timedelta(days=62))
     assert wc(db, sc)["cash_position"]["gl_balance"] == 1000.0
+
+
+def test_w17_works_without_cash_allocation_table_when_no_receipts(db, sc, monkeypatch):
+    """Production has no uae_cash_allocations until migration 038."""
+    sales_invoice(db, sc, total=1050.0)
+    real_query = db.query
+
+    def query(*entities, **kw):
+        assert "uae_cash_allocations" not in " ".join(str(e) for e in entities), "allocation table queried"
+        return real_query(*entities, **kw)
+
+    monkeypatch.setattr(db, "query", query)
+    r = wc(db, sc)
+    assert r["ar"]["total"] == 1050.0 and r["ar"]["unapplied_cash"] == 0.0

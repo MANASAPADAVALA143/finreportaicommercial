@@ -258,14 +258,6 @@ def _unapplied_receipts(
     DR bank / CR 1100 entries that have reduced GL 1100 but not yet any invoice outstanding.
     Direct single-invoice receipts (AR_RECEIPT) reduce the invoice immediately and are never unapplied.
     """
-    # Sum allocated amounts per receipt JE
-    alloc_sums = dict(
-        db.query(UAECashAllocation.receipt_je_id, func.sum(UAECashAllocation.allocated_amount))
-        .filter(UAECashAllocation.tenant_id == tenant_id)
-        .group_by(UAECashAllocation.receipt_je_id)
-        .all()
-    )
-
     # Get all posted AR receipt JEs
     je_q = db.query(UAEJournalEntry).filter(
         UAEJournalEntry.tenant_id == tenant_id,
@@ -275,6 +267,18 @@ def _unapplied_receipts(
     if company_id:
         je_q = je_q.filter(UAEJournalEntry.company_id == company_id)
     receipt_jes = je_q.all()
+
+    if not receipt_jes:
+        # Nothing to allocate, so do not touch uae_cash_allocations (absent until migration 038).
+        return {"count": 0, "total_unapplied": 0.0, "items": []}
+
+    # Sum allocated amounts per receipt JE
+    alloc_sums = dict(
+        db.query(UAECashAllocation.receipt_je_id, func.sum(UAECashAllocation.allocated_amount))
+        .filter(UAECashAllocation.tenant_id == tenant_id)
+        .group_by(UAECashAllocation.receipt_je_id)
+        .all()
+    )
 
     unapplied = []
     total_unapplied = 0.0
