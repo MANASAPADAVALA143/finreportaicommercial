@@ -100,6 +100,40 @@ def create_new_workspace(
     return payload
 
 
+@router.post("/demo/gnanova-finance")
+def create_demo_company(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Create (once) the caller's own labelled demo workspace, "Gnanova Finance Demo LLC (DEMO)".
+
+    Always a NEW workspace owned by the caller — never writes into an existing one, so it does not
+    relax the production demo-seed guard (which protects pre-existing/real workspaces).
+    Idempotent: calling again returns the existing demo without writing.
+    """
+    from app.services.demo_company_seed_service import DemoSeedError, seed_demo_company
+
+    try:
+        result = seed_demo_company(db, owner_user_id=str(user.id))
+    except DemoSeedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return result
+
+
+@router.delete("/demo/gnanova-finance")
+def delete_demo_company(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Delete the caller's own demo workspace (only a workspace carrying the DEMO label)."""
+    from app.services.demo_company_seed_service import DemoSeedError, delete_demo_workspace
+
+    try:
+        return delete_demo_workspace(db, owner_user_id=str(user.id))
+    except DemoSeedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.get("/{workspace_id}")
 def get_workspace(
     workspace_id: str,

@@ -4,7 +4,7 @@ import { Building2, Plus, Settings, Users, BarChart3 } from 'lucide-react';
 
 import { useAuth } from '../../context/AuthContext';
 import { useWorkspace } from '../../context/WorkspaceContext';
-import { seedAbcTrading } from '../../services/workspaceService';
+import { createDemoCompany } from '../../services/workspaceService';
 
 export default function WorkspaceList() {
   const { accessToken, isAuthenticated, bootstrapping } = useAuth();
@@ -27,7 +27,7 @@ export default function WorkspaceList() {
   const handleSeed = async () => {
     setSeeding(true);
     try {
-      const result = await seedAbcTrading(accessToken);
+      const result = await createDemoCompany(accessToken);
       await refreshWorkspaces();
       navigate(`/workspaces/${result.workspace_id}/dashboard`);
     } catch (e) {
@@ -56,7 +56,7 @@ export default function WorkspaceList() {
               disabled={seeding}
               className="px-4 py-2 bg-slate-700 hover:bg-slate-600 rounded-lg text-sm disabled:opacity-50"
             >
-              {seeding ? 'Seeding…' : 'Seed ABC Trading LLC'}
+              {seeding ? 'Creating demo…' : 'Create Demo Company (Gnanova Finance Demo LLC)'}
             </button>
             <Link
               to="/workspaces/create"
@@ -123,7 +123,7 @@ export default function WorkspaceList() {
           ))}
           {workspaces.length === 0 && (
             <div className="text-center py-16 text-slate-500">
-              No workspaces yet. Create one or seed the ABC Trading LLC demo.
+              No workspaces yet. Create one, or create the labelled Gnanova Finance Demo company.
             </div>
           )}
         </div>

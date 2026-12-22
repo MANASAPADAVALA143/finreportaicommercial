@@ -167,6 +167,15 @@ export async function addWorkspaceMember(
   if (!res.ok) throw new Error(await res.text());
 }
 
+/** Create (once) the caller's own labelled demo workspace "Gnanova Finance Demo LLC (DEMO)". */
+export async function createDemoCompany(
+  token: string | null,
+): Promise<{ workspace_id: string; company_id: string; created: boolean; message?: string }> {
+  const res = await apiFetch('/api/workspaces/demo/gnanova-finance', token, { method: 'POST' });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
 export async function seedAbcTrading(token: string | null): Promise<{ workspace_id: string; name: string }> {
   const res = await apiFetch('/api/workspaces/seed/abc-trading', token, { method: 'POST' });
   if (!res.ok) throw new Error(await res.text());
