@@ -147,7 +147,7 @@ ROUTES = sorted({
 
 
 def test_every_payment_run_route_is_covered():
-    assert len(ROUTES) == 24
+    assert len(ROUTES) == 26
 
 
 @pytest.mark.parametrize("method,path", ROUTES, ids=[f"{m} {p}" for m, p in ROUTES])

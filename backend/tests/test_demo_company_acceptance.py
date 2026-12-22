@@ -14,6 +14,7 @@ from sqlalchemy import text
 
 from tests._staging_pg import SessionFactory  # noqa: E402  (hard-guards host:port/db)
 from app.models.client_data import ApCompany  # noqa: E402
+from app.models.uae_accounting_full import UAERecurringInvoice  # noqa: E402
 from app.models.users import Company, RbacUser, UserRole  # noqa: E402
 from app.models.workspace import Workspace  # noqa: E402
 from app.services import demo_company_seed_service as demo  # noqa: E402
@@ -282,6 +283,33 @@ def test_d13_delete_removes_everything_and_is_repeatable():
         # and it can be recreated cleanly
         assert demo.seed_demo_company(db, owner_user_id=owner)["created"] is True
     finally:
+        demo.delete_demo_workspace(db, owner_user_id=owner)
+        db.close()
+
+
+def test_d13b_delete_copes_with_what_a_user_added_in_the_demo():
+    from app.services.credit_note_service import issue_credit_note
+
+    db = SessionFactory()
+    owner = _make_owner(db)
+    try:
+        r = demo.seed_demo_company(db, owner_user_id=owner)
+        ws, co = r["workspace_id"], r["company_id"]
+        invoice, customer = db.execute(text(
+            "SELECT id, customer_id FROM uae_sales_invoices WHERE tenant_id=:t AND outstanding >= 10 LIMIT 1"),
+            {"t": ws}).one()
+        with demo._isolated_external_calls(ws, co):
+            note = issue_credit_note(db, invoice, 10, "test", tenant_id=ws, company_id=co)
+        assert note["ok"], note
+        db.add(UAERecurringInvoice(tenant_id=ws, company_id=co, customer_id=customer, description="test",
+                                   amount=10, recurrence_type="monthly", start_date=date(2026, 12, 1),
+                                   next_due_date=date(2027, 1, 1)))
+        db.commit()
+        assert demo.delete_demo_workspace(db, owner_user_id=owner)["deleted"] is True
+        for t in ("uae_credit_notes", "uae_recurring_invoices", "uae_sales_invoices", "uae_customers"):
+            assert q(db, f"SELECT count(*) FROM {t} WHERE tenant_id=:v", v=ws) == 0, t
+    finally:
+        db.rollback()
         demo.delete_demo_workspace(db, owner_user_id=owner)
         db.close()
 

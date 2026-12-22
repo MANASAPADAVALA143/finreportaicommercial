@@ -99,7 +99,7 @@ ROUTES = sorted({
 
 
 def test_every_guarded_route_is_covered():
-    assert len(ROUTES) == 29
+    assert len(ROUTES) == 35
 
 
 @pytest.mark.parametrize("method,path", ROUTES, ids=[f"{m} {p}" for m, p in ROUTES])

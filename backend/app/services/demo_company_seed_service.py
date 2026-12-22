@@ -398,10 +398,12 @@ def _populate(db: Session, *, ws_id: str, cid: str, today: date) -> dict[str, An
 
 # ── safe deletion ───────────────────────────────────────────────────────────
 
-# Exactly the tables the seed writes, children first. Nothing is discovered dynamically.
+# The tables the seed writes, plus what a user can add in the demo that would block deletion,
+# children first. Nothing is discovered dynamically.
 _DELETE_ORDER: tuple[tuple[str, str], ...] = (
     # (table, scope) — scope "ws" = tenant/workspace id, "co" = company id
     ("uae_cash_allocations", "tenant_id"),
+    ("uae_credit_notes", "tenant_id"),
     ("einvoicing_submissions", "tenant_id"),
     ("workspace_audit_log", "workspace_id"),
     ("fpa_master_data", "company_id"),
@@ -445,6 +447,7 @@ def delete_demo_workspace(db: Session, *, owner_user_id: str, _force_cleanup: bo
     run("uae_journal_lines", "DELETE FROM uae_journal_lines WHERE journal_entry_id IN "
         "(SELECT id FROM uae_journal_entries WHERE tenant_id = :v)", v=ws_id)
     run("uae_journal_entries", "DELETE FROM uae_journal_entries WHERE tenant_id = :v", v=ws_id)
+    run("uae_recurring_invoices", "DELETE FROM uae_recurring_invoices WHERE tenant_id = :v", v=ws_id)
     run("uae_customers", "DELETE FROM uae_customers WHERE tenant_id = :v", v=ws_id)
     run("uae_vendors", "DELETE FROM uae_vendors WHERE tenant_id = :v", v=ws_id)
     run("uae_accounts", "DELETE FROM uae_accounts WHERE tenant_id = :v", v=ws_id)
