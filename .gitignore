@@ -101,3 +101,6 @@ backend/board_packs/*.pdf
 # backend/*.xlsx
 # backend/*.csv
 # backend/*.xls
+
+# PPKG local uploads and generated workbooks (client data)
+backend/storage/ppkg/

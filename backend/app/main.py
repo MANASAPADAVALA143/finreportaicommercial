@@ -603,6 +603,10 @@ app.include_router(rbac_auth_router.router)
 app.include_router(rbac_users_router.router)
 app.include_router(gulftax_team_router.router)
 app.include_router(workspaces_router.router)
+# PPKG NAV: off unless PPKG_ENABLED=true. Its tables need ppkg_migrations (schema `ppkg`).
+if os.getenv("PPKG_ENABLED", "").lower() == "true":
+    from app.ppkg.routes import router as ppkg_router
+    app.include_router(ppkg_router)
 app.include_router(company_setup_router.router)
 app.include_router(ap_settings_router.router)
 app.include_router(ap_email_privacy_router.router)
