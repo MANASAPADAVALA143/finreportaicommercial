@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import os
+from pathlib import Path
 from datetime import datetime, timezone
 
 import openpyxl
@@ -30,7 +31,7 @@ from app.ppkg.models import (
     NavValidationException,
     OutputStatus,
 )
-from app.ppkg.storage import make_storage_key, nav_document_storage
+from app.ppkg.storage import make_storage_key, nav_document_storage, uses_supabase
 
 TEMPLATE_SHEET_BY_CATEGORY = {
     DocumentCategory.CURRENT_TRIAL_BALANCE: "Nov26 TB",
@@ -39,14 +40,18 @@ TEMPLATE_SHEET_BY_CATEGORY = {
 }
 
 
-def _reference_path(workspace_id: str) -> str:
+def _reference_workbook(workspace_id: str) -> bytes:
     """The reference workbook holds one client's investor registers: one workspace only."""
     path = os.getenv("PPKG_REFERENCE_WORKBOOK_PATH", "")
-    if not path or not os.path.isfile(path):
+    if not path:
         raise HTTPException(503, "The NAV reference workbook is not configured.")
     if workspace_id != os.getenv("PPKG_REFERENCE_WORKSPACE_ID", ""):
         raise HTTPException(409, "No approved NAV reference workbook exists for this workspace.")
-    return path
+    # With Supabase storage the setting is the object's path in the bucket.
+    try:
+        return nav_document_storage.read(path) if uses_supabase() else Path(path).read_bytes()
+    except FileNotFoundError:
+        raise HTTPException(503, "The NAV reference workbook is not configured.") from None
 
 
 def _replace_sheet_data(template_ws, content: bytes) -> int:
@@ -103,7 +108,7 @@ def _audit_sheet(wb, task: NavTask, exceptions, written: dict[str, int], approva
 
 def generate_output(db: Session, task: NavTask, user_id: str) -> NavOutputGeneration:
     workflow.require_supported(task)
-    path = _reference_path(task.fund.workspace_id)
+    reference = _reference_workbook(task.fund.workspace_id)
     documents = workflow.documents_by_category(db, task.id)
     missing = [c.value for c in TEMPLATE_SHEET_BY_CATEGORY if c not in documents]
     if missing:
@@ -123,7 +128,7 @@ def generate_output(db: Session, task: NavTask, user_id: str) -> NavOutputGenera
     else:
         status, label = OutputStatus.DRAFT, "Draft — not yet reviewed or approved"
 
-    wb = openpyxl.load_workbook(path, data_only=False)
+    wb = openpyxl.load_workbook(io.BytesIO(reference), data_only=False)
     written: dict[str, int] = {}
     for category, sheet in TEMPLATE_SHEET_BY_CATEGORY.items():
         if sheet not in wb.sheetnames:
