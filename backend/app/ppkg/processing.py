@@ -19,7 +19,7 @@ from app.ppkg.mapping_9bark_nov2026 import (
     HISTORICAL_PERFORMANCE_FEE_REFERENCE,
     NOVEMBER_2026_MAPPING,
 )
-from app.ppkg.models import DocumentCategory, NavDocument, NavDocumentVersion
+from app.ppkg.models import DocumentCategory, NavDocument, NavDocumentVersion, NavTask
 from app.ppkg.models import (
     ExceptionSeverity,
     ExceptionStatus,
@@ -31,7 +31,7 @@ from app.ppkg.models import (
     ProcessingStage,
     StageStatus,
 )
-from app.ppkg import excel_inspection, tb_accounts, tb_approvals
+from app.ppkg import excel_inspection, pre_fee_nav, tb_accounts, tb_approvals
 from app.ppkg.storage import nav_document_storage
 from app.ppkg.workflow import fingerprint
 
@@ -251,6 +251,21 @@ def run_processing(db: Session, nav_task_id: str, workspace_id: str) -> dict:
     # --- Stage 5 & 6: TB / DPR mapping ---
     tb_mapped: list[dict] = []
     dpr_mapped: list[dict] = []
+
+    if DocumentCategory.PRE_FEE_NAV in content_by_category:
+        pre_version = version_by_category[DocumentCategory.PRE_FEE_NAV]
+        period = db.get(NavTask, str(nav_task_id)).nav_period
+        try:
+            chosen = pre_fee_nav.select_latest(content_by_category[DocumentCategory.PRE_FEE_NAV],
+                                               period.period_start_date, period.period_end_date)
+            found, sheet = pre_fee_nav.issues(chosen), chosen.sheet
+        except ValueError as exc:
+            found, sheet = [("ERROR", str(exc), None)], None
+        for severity, message, cell in found:
+            db.add(NavValidationException(
+                nav_task_id=nav_task_id, source_document_version_id=pre_version.id,
+                workbook_filename=pre_version.original_filename, sheet_name=sheet, cell_reference=cell,
+                description=message, severity=ExceptionSeverity(severity)))
 
     master = tb_approvals.master_for(db, workspace_id)
     trial_balance = None

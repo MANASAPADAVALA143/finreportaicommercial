@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -86,7 +87,9 @@ def dpr_file():
 
 
 def pre_file():
-    return _xlsx({"A1": "Investor", "B1": "Net Asset Value", "C1": "Performance Fee", "A2": "X", "B2": 1, "C2": 2})
+    return _xlsx({"A1": "Date", "B1": "Investor Code", "C1": "Series Code", "D1": "Series ISIN",
+                  "E1": "Net Asset Value", "F1": "Performance Fee",
+                  "A2": datetime(2026, 11, 30), "B2": "X", "C2": "S1", "D2": "ISIN1", "E2": 1, "F2": 2})
 
 
 class World:
@@ -368,3 +371,16 @@ def test_rejected_mapping_is_not_used(world):
     values = {v["field_key"]: v for v in
               world.call("employee", "get", f"/nav-tasks/{task}/mapped-values", expect=200).json()}
     assert values["dividend"]["status"] == "PENDING_VALIDATION" and values["dividend"]["raw_value"] is None
+
+
+def test_pre_fee_selection_shows_the_source_row(world):
+    task = world.task()
+    world.upload_all(task)
+    body = world.call("employee", "get", f"/nav-tasks/{task}/pre-fee-selection", expect=200).json()
+    assert [(x["row"], x["nav"], x["status"]) for x in body["lines"]] == [(2, 1, "SELECTED")]
+
+
+def test_roll_forward_waits_for_its_inputs(world):
+    task = world.task()
+    body = world.call("employee", "get", f"/nav-tasks/{task}/roll-forward", expect=200).json()
+    assert body["status"] == "NOT_READY" and len(body["problems"]) == 3

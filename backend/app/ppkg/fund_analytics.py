@@ -20,7 +20,8 @@ import openpyxl
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.ppkg.models import DocumentCategory, NavDocument, NavDocumentVersion
+from app.ppkg.models import DocumentCategory, NavDocument, NavDocumentVersion, NavTask
+from app.ppkg.pre_fee_nav import select_latest
 from app.ppkg.models import (
     ExceptionStatus,
     MappedValueStatus,
@@ -163,7 +164,9 @@ def _find_header_row_and_cols(ws) -> tuple[int | None, dict[int, str]]:
     return best_row, headers
 
 
-def _aggregate_pre_fee_nav(content: bytes) -> list[AggregatedColumn]:
+def _aggregate_pre_fee_nav(content: bytes, period) -> list[AggregatedColumn]:
+    """Totals of the latest record per investor and series; earlier days are never added."""
+    selection = select_latest(content, period.period_start_date, period.period_end_date)
     wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True, read_only=True)
     ws = wb[wb.sheetnames[0]]
     header_row, headers = _find_header_row_and_cols(ws)
@@ -204,8 +207,8 @@ def _aggregate_pre_fee_nav(content: bytes) -> list[AggregatedColumn]:
 
         total = 0.0
         row_count = 0
-        for row in ws.iter_rows(min_row=header_row + 1, min_col=matched_col, max_col=matched_col):
-            value = row[0].value
+        for line in selection.lines:
+            value = line.values.get(" ".join(matched_header.split()))
             if isinstance(value, (int, float)):
                 total += float(value)
                 row_count += 1
@@ -339,7 +342,7 @@ def compute_fund_overview(db: Session, nav_task_id) -> FundOverviewResult:
             try:
                 content = nav_document_storage.read(version.storage_key)
                 result.pre_fee_nav_document_found = True
-                result.pre_fee_nav_columns = _aggregate_pre_fee_nav(content)
+                result.pre_fee_nav_columns = _aggregate_pre_fee_nav(content, db.get(NavTask, str(nav_task_id)).nav_period)
             except Exception:  # noqa: BLE001 - surfaced as a warning, not a 500
                 result.warnings.append(
                     "Pre-fee NAV document could not be read for fund-level aggregation."

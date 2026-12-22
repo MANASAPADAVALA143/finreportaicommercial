@@ -6,7 +6,7 @@ import { getStoredAccessToken } from '../../utils/authToken';
 export type Role = 'EMPLOYEE' | 'MANAGER' | 'PARTNER';
 export type TaskStatus =
   | 'NOT_STARTED' | 'IN_PROGRESS' | 'SUBMITTED' | 'UNDER_REVIEW' | 'APPROVED' | 'REJECTED' | 'COMPLETED';
-export type Category = 'CURRENT_TRIAL_BALANCE' | 'DPR_HOLDINGS' | 'PRE_FEE_NAV';
+export type Category = 'CURRENT_TRIAL_BALANCE' | 'DPR_HOLDINGS' | 'PRE_FEE_NAV' | 'PREVIOUS_POST_FEE_NAV';
 
 export const INPUTS: { category: Category; label: string }[] = [
   { category: 'CURRENT_TRIAL_BALANCE', label: 'Current trial balance' },
@@ -61,6 +61,21 @@ export interface TbMappingMaster {
     approval_status: 'PENDING' | 'APPROVED' | 'REJECTED';
     decided_by: string | null; decided_at: string | null; note: string | null;
   }[];
+}
+
+export interface PreFeeSelection {
+  filename: string | null;
+  lines: {
+    investor_code: string; series_code: string; isin: string; date: string; row: number; status: string;
+    aum: number | null; gav_per_unit: number | null; nav: number | null;
+  }[];
+}
+
+export interface RollForward {
+  status: 'NOT_READY' | 'BLOCKED' | 'MATCHED' | 'REVIEW';
+  problems: string[];
+  steps?: { label: string; amount: number }[];
+  calculated?: number; registrar?: number; difference?: number; opening_tax_provision?: number;
 }
 
 export interface TbComparison {

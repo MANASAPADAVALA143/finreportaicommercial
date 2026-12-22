@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from app.models.users import User
 from app.models.workspace import WorkspaceMember
 from app.ppkg import schemas as s
-from app.ppkg import tb_accounts, tb_approvals
+from app.ppkg import nav_rollforward, pre_fee_nav, tb_accounts, tb_approvals
 from app.ppkg import workflow
 from app.ppkg.auth import Ctx, membership, nav_member
 from app.ppkg.fund_analytics import compute_fund_overview
@@ -399,6 +399,52 @@ def tb_comparison(task_id: uuid.UUID, ctx: Ctx = Depends(nav_member)):
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(422, f"Could not compare the Trial Balance files: {exc}") from exc
     return {"previous": previous.original_filename, "current": versions[-1].original_filename, "rows": rows}
+
+
+@router.get("/nav-tasks/{task_id}/pre-fee-selection")
+def pre_fee_selection(task_id: uuid.UUID, ctx: Ctx = Depends(nav_member)):
+    """Which Pre-fee NAV row is used for each investor and series, with its source row."""
+    task = _task(ctx, task_id)
+    document = workflow.documents_by_category(ctx.db, task.id).get(DocumentCategory.PRE_FEE_NAV)
+    if document is None:
+        return {"filename": None, "lines": []}
+    version = workflow.latest_version(document)
+    try:
+        chosen = pre_fee_nav.select_latest(nav_document_storage.read(version.storage_key),
+                                           task.nav_period.period_start_date, task.nav_period.period_end_date)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(422, f"Could not read the Pre-fee NAV: {exc}") from exc
+    return {"filename": version.original_filename, "sheet": chosen.sheet, "lines": [
+        {"investor_code": x.investor_code, "series_code": x.series_code, "isin": x.isin, "date": x.date,
+         "row": x.row, "status": x.status, "aum": x.values.get("AUM / GAV"),
+         "gav_per_unit": x.values.get("GAV Per Unit"), "nav": x.values.get("Net Asset Value")}
+        for x in chosen.lines]}
+
+
+@router.get("/nav-tasks/{task_id}/roll-forward")
+def nav_roll_forward(task_id: uuid.UUID, ctx: Ctx = Depends(nav_member)):
+    """Pre-fee NAV from the opening file and this period's movements, against the registrar's figure."""
+    task = _task(ctx, task_id)
+    documents = workflow.documents_by_category(ctx.db, task.id)
+    needed = {DocumentCategory.PREVIOUS_POST_FEE_NAV: "Opening NAV (previous period)",
+              DocumentCategory.CURRENT_TRIAL_BALANCE: "Trial Balance",
+              DocumentCategory.PRE_FEE_NAV: "Pre-fee NAV"}
+    missing = [label for category, label in needed.items() if category not in documents]
+    if missing:
+        return {"status": "NOT_READY", "problems": [f"{label} not uploaded." for label in missing]}
+    values = _all(ctx, select(NavMappedValue).where(NavMappedValue.nav_task_id == task.id))
+    unrealised = {v.field_key: v for v in values if v.field_key in ("unrealised_gain_equity", "unrealised_gain_mf")}
+    closing = None
+    if len(unrealised) == 2 and all(v.raw_value is not None and v.status.value == "EXTRACTED"
+                                    for v in unrealised.values()):
+        closing = sum(float(v.raw_value) * v.sign for v in unrealised.values())
+    try:
+        files = [nav_document_storage.read(workflow.latest_version(documents[c]).storage_key) for c in needed]
+        return nav_rollforward.roll_forward(
+            *files, closing, tb_approvals.master_for(ctx.db, ctx.workspace_id),
+            task.nav_period.period_start_date, task.nav_period.period_end_date)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(422, f"Could not roll the NAV forward: {exc}") from exc
 
 
 @router.get("/nav-tasks/{task_id}/mapped-values", response_model=list[s.MappedOut])
