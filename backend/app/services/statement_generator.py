@@ -376,6 +376,93 @@ def ensure_prior_tb_column(db: Session) -> None:
         logger.exception("Could not add trial_balances.prior_trial_balance_id")
 
 
+_STATEMENT_VERSION_COLS_READY = False
+
+_STATEMENT_VERSION_COLUMNS = {
+    "version": "INTEGER NOT NULL DEFAULT 1",
+    "is_locked": "BOOLEAN NOT NULL DEFAULT 0",
+    "superseded_at": "DATETIME",
+    "reviewed_by": "VARCHAR(200)",
+    "reviewed_at": "DATETIME",
+    "approved_by": "VARCHAR(200)",
+    "approved_at": "DATETIME",
+}
+
+
+def ensure_statement_version_columns(db: Session) -> None:
+    """Additive schema patch — versioning/approval-lock columns on generated_statements.
+
+    Also covered by Alembic migration 040_statement_versioning for environments
+    that run migrations; this runtime patch keeps SQLite-based tests and ad-hoc
+    environments consistent without requiring a migration run.
+    """
+    global _STATEMENT_VERSION_COLS_READY
+    if _STATEMENT_VERSION_COLS_READY:
+        return
+    from sqlalchemy import inspect, text
+
+    bind = db.get_bind()
+    try:
+        existing = {c["name"] for c in inspect(bind).get_columns("generated_statements")}
+    except Exception:
+        existing = set()
+    missing = {k: v for k, v in _STATEMENT_VERSION_COLUMNS.items() if k not in existing}
+    if not missing:
+        _STATEMENT_VERSION_COLS_READY = True
+        return
+    dialect = getattr(bind.dialect, "name", "")
+    for col_name, col_type in missing.items():
+        pg_type = col_type.replace("BOOLEAN", "BOOLEAN").replace("DEFAULT 0", "DEFAULT FALSE")
+        try:
+            if dialect == "sqlite":
+                db.execute(text(f"ALTER TABLE generated_statements ADD COLUMN {col_name} {col_type}"))
+            else:
+                db.execute(
+                    text(f"ALTER TABLE generated_statements ADD COLUMN IF NOT EXISTS {col_name} {pg_type}")
+                )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Could not add generated_statements.%s", col_name)
+    _STATEMENT_VERSION_COLS_READY = True
+
+
+def next_statement_version(trial_balance_id: int, statement_type: str, db: Session) -> int:
+    """Next version number for a (trial_balance_id, statement_type) lineage."""
+    current_max = (
+        db.query(GeneratedStatement.version)
+        .filter(
+            GeneratedStatement.trial_balance_id == trial_balance_id,
+            GeneratedStatement.statement_type == statement_type,
+        )
+        .order_by(GeneratedStatement.version.desc())
+        .first()
+    )
+    return (current_max[0] + 1) if current_max and current_max[0] else 1
+
+
+def approve_statement(statement_id: int, approved_by: str, db: Session) -> GeneratedStatement:
+    """Mark a statement approved and lock it against future overwrite.
+
+    Approving a statement does not alter financial figures — it only records
+    reviewer/approver identity and timestamps and flips `is_locked`, which
+    `generate_all_statements` honours by versioning forward instead of
+    deleting the locked row.
+    """
+    ensure_statement_version_columns(db)
+    stmt = db.query(GeneratedStatement).filter(GeneratedStatement.id == statement_id).first()
+    if not stmt:
+        raise ValueError(f"Generated statement {statement_id} not found")
+    stmt.status = "approved"
+    stmt.is_locked = True
+    stmt.approved_by = approved_by
+    stmt.approved_at = datetime.utcnow()
+    db.add(stmt)
+    db.commit()
+    db.refresh(stmt)
+    return stmt
+
+
 def _pres_asset(v: Any) -> Decimal:
     return _to_decimal(v)
 
@@ -782,6 +869,7 @@ def generate_all_statements(
     prior_trial_balance_id: int | None = None,
 ) -> dict[str, Any]:
     ensure_prior_tb_column(db)
+    ensure_statement_version_columns(db)
     tb = db.query(TrialBalance).filter(TrialBalance.id == trial_balance_id).first()
     if not tb:
         raise ValueError("Trial balance not found")
@@ -812,17 +900,25 @@ def generate_all_statements(
 
     assert_ready_for_statement_generation(trial_balance_id, db)
 
-    existing_statement_ids = [
-        s.id
-        for s in db.query(GeneratedStatement.id)
+    # Statement versioning / approval protection (Phase 1):
+    # a locked statement (approved or final) is NEVER deleted or mutated here.
+    # Only unlocked draft/in-review statements for this trial balance are
+    # replaced in place; locked ones are superseded (timestamped) and the new
+    # run creates a fresh version row per statement_type, so approved history
+    # is always retrievable.
+    existing_statements = (
+        db.query(GeneratedStatement)
         .filter(GeneratedStatement.trial_balance_id == trial_balance_id)
         .all()
-    ]
-    if existing_statement_ids:
+    )
+    unlocked_ids = [s.id for s in existing_statements if not s.is_locked]
+    locked_statements = [s for s in existing_statements if s.is_locked]
+
+    if unlocked_ids:
         existing_line_ids = [
             li.id
             for li in db.query(StatementLineItem.id)
-            .filter(StatementLineItem.statement_id.in_(existing_statement_ids))
+            .filter(StatementLineItem.statement_id.in_(unlocked_ids))
             .all()
         ]
         if existing_line_ids:
@@ -830,8 +926,13 @@ def generate_all_statements(
                 StatementLineItem.id.in_(existing_line_ids)
             ).delete(synchronize_session=False)
         db.query(GeneratedStatement).filter(
-            GeneratedStatement.id.in_(existing_statement_ids)
+            GeneratedStatement.id.in_(unlocked_ids)
         ).delete(synchronize_session=False)
+
+    now = datetime.utcnow()
+    for locked in locked_statements:
+        locked.superseded_at = now
+        db.add(locked)
     db.commit()
 
     raw_mappings = (
@@ -973,6 +1074,8 @@ def generate_all_statements(
             status="draft",
             generated_by_ai=True,
             reviewed=False,
+            version=next_statement_version(trial_balance_id, stmt_type, db),
+            is_locked=False,
         )
         db.add(stmt)
         db.flush()

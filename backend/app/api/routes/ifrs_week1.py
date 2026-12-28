@@ -1153,11 +1153,53 @@ def get_single_statement(
             "statement_type": stmt.statement_type.value,
             "currency": stmt.currency,
             "status": stmt.status,
+            "version": stmt.version,
+            "is_locked": stmt.is_locked,
+            "approved_by": stmt.approved_by,
+            "approved_at": stmt.approved_at.isoformat() if stmt.approved_at else None,
+            "superseded_at": stmt.superseded_at.isoformat() if stmt.superseded_at else None,
             "period_start": stmt.period_start.isoformat() if stmt.period_start else None,
             "period_end": stmt.period_end.isoformat() if stmt.period_end else None,
             "generated_at": stmt.generated_at.isoformat() if stmt.generated_at else None,
         },
         "sections": by_section,
+    }
+
+
+class StatementApproveBody(BaseModel):
+    approved_by: str
+
+
+@router.post("/statements/{statement_id}/approve")
+def approve_generated_statement(
+    statement_id: int,
+    body: StatementApproveBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Lock a statement as approved. Locked statements are never deleted or
+    overwritten by a later `generate-statements` run — regeneration creates a
+    new version instead. This does not recompute or alter any figures."""
+    from app.services.statement_generator import approve_statement
+
+    stmt = (
+        db.query(GeneratedStatement)
+        .filter(GeneratedStatement.id == statement_id, GeneratedStatement.tenant_id == tenant_id)
+        .first()
+    )
+    if not stmt:
+        raise HTTPException(status_code=404, detail="Statement not found")
+    if stmt.is_locked:
+        raise HTTPException(status_code=409, detail="Statement is already locked/approved")
+
+    updated = approve_statement(statement_id, body.approved_by, db)
+    return {
+        "id": updated.id,
+        "status": updated.status,
+        "version": updated.version,
+        "is_locked": updated.is_locked,
+        "approved_by": updated.approved_by,
+        "approved_at": updated.approved_at.isoformat() if updated.approved_at else None,
     }
 
 
@@ -1180,6 +1222,9 @@ def patch_statement_line_item(
     )
     if not line:
         raise HTTPException(status_code=404, detail="Statement line item not found")
+    stmt = db.query(GeneratedStatement).filter(GeneratedStatement.id == line.statement_id).first()
+    if stmt is not None and stmt.is_locked:
+        raise HTTPException(status_code=409, detail="Statement is approved/locked and cannot be modified")
     line.amount = body.amount
     line.is_manual_override = True
     db.commit()

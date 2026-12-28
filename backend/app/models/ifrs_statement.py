@@ -220,6 +220,19 @@ class GeneratedStatement(Base):
     generated_by_ai = Column(Boolean, nullable=False, default=True)
     reviewed = Column(Boolean, nullable=False, default=False)
 
+    # Versioning / approval protection (Phase 1 — statement integrity).
+    # `version` is scoped to (trial_balance_id, statement_type): 1, 2, 3, ...
+    # `is_locked` is true once a statement reaches "approved" or "final" status;
+    # locked statements are never deleted or mutated by regeneration — a new
+    # version row is created instead.
+    version = Column(Integer, nullable=False, default=1)
+    is_locked = Column(Boolean, nullable=False, default=False)
+    superseded_at = Column(DateTime, nullable=True)
+    reviewed_by = Column(String(200), nullable=True)
+    reviewed_at = Column(DateTime, nullable=True)
+    approved_by = Column(String(200), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+
     trial_balance = relationship("TrialBalance", back_populates="generated_statements")
     line_items = relationship(
         "StatementLineItem",
