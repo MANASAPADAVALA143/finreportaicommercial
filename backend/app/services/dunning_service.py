@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.services.ar_receipt_match import COVERED, REVIEW, open_receipts, reminder_holds
 from app.models.uae_accounting_full import UAESalesInvoice
 from app.services.notification_service import send_notification
 
@@ -157,22 +158,14 @@ class DunningError(ValueError):
     """The reminder cannot be drafted or sent; nothing was sent."""
 
 
-def unallocated_receipts(db: Session, tenant_id: str, company_id: str) -> list[dict[str, Any]]:
-    from app.services.ar_control_recon_service import _unapplied_receipts
-
-    return _unapplied_receipts(db, tenant_id=tenant_id, company_id=company_id)["items"]
-
-
-def possible_payment(inv: UAESalesInvoice, receipts: list[dict[str, Any]]) -> bool:
-    """An unallocated receipt names this invoice or equals its balance, so the customer may already have paid."""
-    number = (inv.invoice_number or "").lower()
-    return any(
-        abs(r["unallocated_balance"] - _f(inv.outstanding)) < 0.01 or (number and number in (r["description"] or "").lower())
-        for r in receipts
-    )
+HOLD_TEXT = {
+    COVERED: "The customer has an unallocated receipt that covers this invoice. Allocate it first",
+    REVIEW: "An unallocated receipt may pay this invoice. A person must check it first",
+}
 
 
-MAY_BE_PAID = "An unallocated receipt may already pay this invoice. Allocate the receipt first"
+def _holds(db: Session, tenant_id: str, company_id: str, today: date) -> dict[str, str]:
+    return reminder_holds(_overdue_query(db, tenant_id, company_id, today), open_receipts(db, tenant_id, company_id))
 
 
 def draft_invoice_reminder(
@@ -190,8 +183,8 @@ def draft_invoice_reminder(
     level = dunning_level(days)
     if recently_reminded(inv, level, today):
         raise DunningError(f"The customer was already reminded in the last {REMINDER_INTERVAL_DAYS} days")
-    if possible_payment(inv, unallocated_receipts(db, tenant_id, company_id)):
-        raise DunningError(MAY_BE_PAID)
+    if hold := _holds(db, tenant_id, company_id, today).get(inv.id):
+        raise DunningError(HOLD_TEXT[hold])
     subject, body = build_dunning_email(
         level, invoice_number=inv.invoice_number, customer_name=inv.customer.name, outstanding=_f(inv.outstanding),
         due_date=inv.due_date, days_overdue=days,
@@ -215,8 +208,8 @@ def send_drafted_reminder(db: Session, *, tenant_id: str, company_id: str, draft
         raise DunningError("The customer's email address has changed since this email was drafted")
     if recently_reminded(inv, draft["level"], today):
         raise DunningError(f"The customer was already reminded in the last {REMINDER_INTERVAL_DAYS} days")
-    if possible_payment(inv, unallocated_receipts(db, tenant_id, company_id)):
-        raise DunningError(MAY_BE_PAID)
+    if hold := _holds(db, tenant_id, company_id, today).get(inv.id):
+        raise DunningError(HOLD_TEXT[hold])
     if not send_notification(draft["to"], draft["subject"], draft["body"]):
         raise DunningError("The email could not be delivered")
     inv.last_dunning_level = draft["level"]
@@ -235,6 +228,7 @@ def run_dunning(
     """Send escalating dunning emails for overdue invoices. Does not handle internal overdue alerts."""
     today = as_of or date.today()
     overdue = _overdue_query(db, tenant_id, company_id, today)
+    holds = reminder_holds(overdue, open_receipts(db, tenant_id, company_id))
 
     sent: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -265,6 +259,18 @@ def run_dunning(
                 "amount": outstanding,
                 "level": level,
                 "reason": "recently_reminded",
+            })
+            continue
+
+        if inv.id in holds:
+            skipped.append({
+                "invoice_id": inv.id,
+                "invoice_number": inv.invoice_number,
+                "customer": cust_name,
+                "amount": outstanding,
+                "level": level,
+                "reason": holds[inv.id],
+                "detail": HOLD_TEXT[holds[inv.id]],
             })
             continue
 
@@ -306,7 +312,10 @@ def run_dunning(
     else:
         summary.append(f"Sent {len(sent)} dunning reminder(s)")
         if skipped:
-            summary.append(f"Skipped {len(skipped)} (already reminded, no email or delivery failed)")
+            summary.append(f"Skipped {len(skipped)} (already reminded, may already be paid, no email or delivery failed)")
+        review = [x for x in skipped if x["reason"] == REVIEW]
+        if review:
+            summary.append(f"{len(review)} need a person to check an unallocated receipt")
 
     return {
         "sent_count": len(sent),

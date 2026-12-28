@@ -38,7 +38,8 @@ joblib>=1.4.0
 xgboost>=2.1.0
 
 # --- AI / LLM ---
-anthropic>=0.94.0
+# Below 1.0 on purpose: later SDKs refuse `temperature`, which several older modules still send.
+anthropic>=0.94.0,<1.0
 openai>=1.40.0
 fastapi-mcp>=0.4.0
 

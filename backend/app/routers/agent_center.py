@@ -228,7 +228,7 @@ def list_approvals(status: str = "pending", limit: int = Query(100, ge=1, le=300
     q = db.query(AgentApproval).filter(*s.filter(AgentApproval))
     if status != "all":
         q = q.filter(AgentApproval.status == status)
-    return [_out(a, ("payload_sha",)) for a in q.order_by(AgentApproval.id.desc()).limit(limit)]
+    return [{**_out(a, ("payload_sha",)), "own_request": approvals.is_own_request(a, user_email=s.user_email, user_id=s.user_id)} for a in q.order_by(AgentApproval.id.desc()).limit(limit)]
 
 
 class DecisionIn(BaseModel):
@@ -317,6 +317,7 @@ def add_trigger(body: TriggerIn, s: Scope = Depends(_manage), db: Session = Depe
 def edit_trigger(tid: int, body: TriggerIn, s: Scope = Depends(_manage), db: Session = Depends(get_db)):
     row = _get(db, AgentTrigger, tid, s)
     _apply(row, body)
+    row.created_by, row.created_by_user_id = s.user_email, s.user_id  # whoever set the current wording is the requester
     engine.audit(db, s.workspace_id, s.company_id, "agent.trigger.changed", "agent_trigger", tid, s.user_email, body.model_dump())
     db.commit()
     return _out(row)

@@ -87,6 +87,7 @@ export default function ARCollectionsLive() {
   useEffect(() => { void load(); }, [load]);
 
   async function loadInsight() {
+    if (!activeCompanyId) return;
     setInsightLoading(true);
     try {
       setInsight(await cfoPost<InsightCard>('/api/ar-collections/ai-insight', { company_id: activeCompanyId }));

@@ -811,7 +811,7 @@ export function InvoiceUpload() {
           vat_amount: values.vat_amount != null ? Number(values.vat_amount) : undefined,
           vat_rate: values.vat_rate != null ? Number(values.vat_rate) : undefined,
           vat_treatment: vatTreatment || values.vat_treatment || undefined,
-          vendor_trn: values.vendor_trn ?? undefined,
+          vendor_trn: values.gstin || undefined, // the extractor returns the supplier's TRN as gstin
           currency: values.currency || 'AED',
           description: values.description ?? undefined,
           source: 'invoice_flow_auto',
@@ -869,6 +869,7 @@ export function InvoiceUpload() {
       tax_type: 'None',
       tax_rate: '',
       po_number: '',
+      cost_center: '',
     });
     setLineItems([{ id: '1', description: '', quantity: 1, unit_price: 0, total: 0 }]);
     setIfrsData({ ifrs_category: null, ifrs_confidence: null, ifrs_explanation: null });
@@ -1270,6 +1271,7 @@ export function InvoiceUpload() {
           tax_type: 'None',
           tax_rate: '',
           po_number: '',
+          cost_center: '',
         });
         setLineItems([{ id: '1', description: '', quantity: 1, unit_price: 0, total: 0 }]);
         setIfrsData({ ifrs_category: null, ifrs_confidence: null, ifrs_explanation: null });
@@ -3057,6 +3059,7 @@ export function InvoiceUpload() {
                       tax_type: 'None',
                       tax_rate: '',
                       po_number: '',
+                      cost_center: '',
                     });
                     setLineItems([
                       { id: '1', description: '', quantity: 1, unit_price: 0, total: 0 },
@@ -3235,7 +3238,7 @@ export function InvoiceUpload() {
             onRetry={() => {
               if (scanPreviewFile) {
                 setScannerData(null);
-                setScannerLineItems([{ id: '1', description: '', quantity: 1, unit_price: 0, total: 0 }]);
+                setScannerLineItems([{ id: '1', description: '', quantity: 1, unit_price: 0, tax: 0, total: 0 }]);
                 void extractInvoiceFromFile(scanPreviewFile);
               }
             }}

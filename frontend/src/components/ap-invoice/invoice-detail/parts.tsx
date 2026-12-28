@@ -109,11 +109,11 @@ export function DetailCard({
   );
 }
 
-export function InfoRow({ label, children }: { label: string; children: React.ReactNode }) {
+export function InfoRow({ label, value, children }: { label: string; value?: React.ReactNode; children?: React.ReactNode }) {
   return (
     <div className="grid grid-cols-[minmax(110px,40%)_1fr] items-start gap-3 py-1.5 text-[13px]">
       <dt className="text-slate-500">{label}</dt>
-      <dd className="min-w-0 break-words text-slate-900">{children}</dd>
+      <dd className="min-w-0 break-words text-slate-900">{children ?? value}</dd>
     </div>
   );
 }

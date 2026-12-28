@@ -34,15 +34,19 @@ def expire_old(db: Session, workspace_id: str, company_id: str) -> None:
     db.commit()
 
 
+def is_own_request(row: AgentApproval, *, user_email: str | None, user_id: str | None) -> bool:
+    return bool(user_id and user_id == row.requested_by_user_id) or close_controls._same_person(user_email, row.requested_by)
+
+
 def check_controls(db: Session, row: AgentApproval, *, user_email: str | None, user_id: str | None, role: str | None) -> None:
-    """The company's existing approval controls (segregation of duties, manager limit) apply here too."""
+    """Segregation of duties always applies to agent actions and cannot be switched off. The company's
+    existing manager limit applies too."""
+    if not (user_email or user_id):
+        raise DecisionError("Sign in to approve requests")
+    if is_own_request(row, user_email=user_email, user_id=user_id):
+        raise DecisionError("Segregation of duties: you requested this, so another approver must decide")
     c = close_controls.get(db, row.workspace_id, row.company_id)
-    if c is None:
-        return
-    same = (user_id and user_id == row.requested_by_user_id) or close_controls._same_person(user_email, row.requested_by)
-    if c.require_segregation and same:
-        raise DecisionError("Segregation of duties: you started this agent run, so another approver must decide")
-    if c.manager_limit is not None and role not in close_controls.OWNER_ROLES and float(row.amount or 0) > c.manager_limit:
+    if c and c.manager_limit is not None and role not in close_controls.OWNER_ROLES and float(row.amount or 0) > c.manager_limit:
         raise DecisionError(f"Above your approval limit of {c.manager_limit:,.2f}: an owner must approve this")
 
 

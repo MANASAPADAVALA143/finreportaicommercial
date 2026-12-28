@@ -381,7 +381,7 @@ def test_d09_a_customer_who_may_have_paid_is_not_chased(db, sc, sb, outbox, monk
     post_unallocated_receipt(db, tenant_id=sc.tenant, company_id=sc.company, customer_id=sc.customer_id, amount=2100,
                              payment_date=TODAY, bank_account_code="1002", reference="TT late")
     out = approve(db, a)
-    assert out["status"] == "failed" and "may already pay" in out["result"]["error"] and outbox == []
+    assert out["status"] == "failed" and "unallocated receipt" in out["result"]["error"] and outbox == []
     assert tool(db, sc, "get_collection_priorities")["suggested_actions"] == []
     play(monkeypatch, Script([("draft_collection_email", {"invoice_id": inv.id, "rationale": "Try to chase again"})]))
     assert calls(db, go(db, sc, "ar_intelligence"))[0].outcome == "error"
@@ -389,7 +389,7 @@ def test_d09_a_customer_who_may_have_paid_is_not_chased(db, sc, sb, outbox, monk
 
 def test_d05_company_segregation_and_limit_controls_apply(db, sc, sb, outbox, monkeypatch):
     _inv, a = email_request(db, sc, monkeypatch)
-    db.add(AiCloseControls(workspace_id=sc.tenant, company_id=sc.company, require_segregation=True, manager_limit=500.0))
+    db.add(AiCloseControls(workspace_id=sc.tenant, company_id=sc.company, require_segregation=False, manager_limit=500.0))
     db.commit()
     with pytest.raises(approvals.DecisionError, match="Segregation"):
         approve(db, a, user_id="maker", user_email="other@test.invalid")
@@ -397,6 +397,16 @@ def test_d05_company_segregation_and_limit_controls_apply(db, sc, sb, outbox, mo
         approve(db, a, user_id=None, user_email="MAKER@test.invalid")
     with pytest.raises(approvals.DecisionError, match="approval limit"):
         approve(db, a, role="finance_manager")
+    assert outbox == [] and approve(db, a)["status"] == "executed"
+
+
+def test_d10_nobody_can_approve_their_own_request_by_default(db, sc, sb, outbox, monkeypatch):
+    _inv, a = email_request(db, sc, monkeypatch)
+    for who in (dict(user_id="maker", user_email=None), dict(user_id="x", user_email=" Maker@Test.invalid ")):
+        with pytest.raises(approvals.DecisionError, match="Segregation"):
+            approve(db, a, **who)
+    with pytest.raises(approvals.DecisionError, match="Sign in"):
+        approve(db, a, user_id=None, user_email=None)
     assert outbox == [] and approve(db, a)["status"] == "executed"
 
 
@@ -640,6 +650,22 @@ def test_g10_audit_trail_covers_the_whole_run(db, sc, sb, monkeypatch):
     acts = [a.action for a in db.query(WorkspaceAuditLog).filter_by(workspace_id=sc.tenant).order_by(WorkspaceAuditLog.created_at)]
     assert acts == ["agent.run.requested", "agent.run.completed"]
     assert ex.instructions_version == "1.0.0" and len(ex.instructions_sha) == 64 and ex.model == "claude-sonnet-4-6"
+
+
+@pytest.mark.parametrize("key", list(AGENTS))
+def test_g11_every_agent_is_audited_scoped_and_structured(db, sc, sb, monkeypatch, key):
+    enable(db, sc, key)
+    foreign = next(n for n in TOOLS if n not in {t.name for t in AGENTS[key].all_tools()})
+    play(monkeypatch, Script([(foreign, {})], [("submit_result", {"summary": "free text only"})], [("submit_result", result())]))
+    ex = go(db, sc, key)
+    rows = calls(db, ex)
+    assert [(c.tool_name, c.outcome) for c in rows] == [(foreign, "denied"), ("submit_result", "error"), ("submit_result", "ok")]
+    assert {(c.workspace_id, c.company_id) for c in rows} == {(sc.tenant, sc.company)}
+    assert set(ex.output_json) == {"summary", "findings", "recommendations", "confidence", "limitations"}
+    log = db.query(WorkspaceAuditLog).filter_by(workspace_id=sc.tenant).all()
+    assert {(a.action, a.entity_id, a.user_email) for a in log} == {
+        (act, str(ex.id), "maker@test.invalid") for act in ("agent.run.requested", "agent.run.completed")}
+    assert ex.input_tokens == 3000 and ex.cost_usd > 0 and ex.instructions_version
 
 
 # ── H. Schedules and events ──────────────────────────────────────────────────

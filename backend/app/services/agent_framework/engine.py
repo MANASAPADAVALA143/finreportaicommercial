@@ -30,12 +30,18 @@ from app.services.llm_service import LLMNotConfiguredError, LLMRateLimitError
 logger = logging.getLogger(__name__)
 
 MAX_TOKENS = 4000
+THINKING_MAX_TOKENS = 8000
 MAX_SECONDS = 420
 MAX_TOOL_CALLS_PER_TURN = 8
 MAX_DELEGATIONS = 4
 STALE_AFTER = timedelta(minutes=30)
 ACTIVE = ("queued", "running")
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-run")
+
+
+def output_limit(model: str) -> int:
+    """Models from Claude 5 think by default, and thinking counts towards the output limit."""
+    return MAX_TOKENS if "-4-" in model or model == "mock" else THINKING_MAX_TOKENS
 
 
 class RunRefused(ValueError):
@@ -329,10 +335,10 @@ def _loop(db: Session, ex: AgentExecution, session_factory, budget: Decimal | No
             raise RunStopped("step_limit", f"The run reached its limit of {max_steps} steps before it finished")
         if provider.name != "mock":
             size = len(system) + len(json.dumps(specs)) + len(json.dumps(messages))
-            if Decimal(str(ex.cost_usd)) + children + pricing.worst_case_turn_usd(model, size, MAX_TOKENS) > limit:
+            if Decimal(str(ex.cost_usd)) + children + pricing.worst_case_turn_usd(model, size, output_limit(model)) > limit:
                 raise RunStopped("cost_limit", f"The next step could exceed the run's cost limit of ${limit:.2f}")
 
-        turn = _provider_turn(provider, messages=messages, tools=specs, system=system, max_tokens=MAX_TOKENS, model=model, timeout=left)
+        turn = _provider_turn(provider, messages=messages, tools=specs, system=system, max_tokens=output_limit(model), model=model, timeout=left)
         ex.turns += 1
         cost, estimated = (Decimal(0), False) if provider.name == "mock" else pricing.cost_usd(model, turn.usage)
         for col, key in (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"),

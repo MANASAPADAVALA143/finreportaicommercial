@@ -194,7 +194,7 @@ export function ApprovalControlsCard({ companyId, currency, onSaved, onError }: 
   }, [companyId]);
 
   const edit = () => {
-    setSod(controls?.require_segregation ?? false);
+    setSod(controls?.require_segregation ?? true);
     setLimit(controls?.manager_limit != null ? String(controls.manager_limit) : '');
     const r = controls?.ecl_rates;
     setEcl(Object.fromEntries(ECL_BUCKETS.map(([k]) => [k, r ? String(+(r[k] * 100).toFixed(2)) : ''])) as Record<keyof EclRates, string>);
@@ -248,7 +248,7 @@ export function ApprovalControlsCard({ companyId, currency, onSaved, onError }: 
       ) : (
         <div className="space-y-3 text-sm">
           <label className="flex items-center gap-2"><input type="checkbox" checked={sod} onChange={(e) => setSod(e.target.checked)} />
-            Segregation of duties (recommended for live companies)</label>
+            Segregation of duties (on by default; keep on for live companies)</label>
           <label className="block text-xs text-slate-600">Finance manager approval limit ({currency}, blank for no limit)
             <input inputMode="decimal" value={limit} onChange={(e) => setLimit(e.target.value)} placeholder="e.g. 100000"
               className="mt-1 block w-48 rounded-md border border-slate-300 px-2 py-1.5 text-sm" />

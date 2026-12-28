@@ -177,8 +177,12 @@ def demo(session_factory, sb):
     db = session_factory()
     a = seed_demo_group(db, WS_A, today=TODAY, scale="compact")
     b = seed_demo_group(db, WS_B, today=TODAY, scale="compact")
-    db.close()
     ids = [e["id"] for e in a["entities"]]
+    # These tests sign in as one person, so the owner has switched segregation off. The default is tested in test_ai_close_controls.
+    for ws, cid in {(WS_A, a["company_id"]), (WS_B, b["company_id"]), *((WS_A, i) for i in ids)}:
+        db.add(AiCloseControls(workspace_id=ws, company_id=cid, require_segregation=False))
+    db.commit()
+    db.close()
     return SimpleNamespace(a=a["company_id"], b=b["company_id"], services=ids[1], logistics=ids[2], group=ids, info=a)
 
 

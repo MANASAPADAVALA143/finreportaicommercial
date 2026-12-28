@@ -61,8 +61,9 @@ function ApprovalItem({ a, companyId, currency, openRun, names, effect, done }: 
         {a.status === 'pending' && (
           <div className="flex flex-wrap items-center gap-2">
             <input aria-label="Note" placeholder="Note (optional)" maxLength={1000} className={`${inputCls} max-w-sm`} value={note} onChange={(e) => setNote(e.target.value)} />
-            <button className={btnPrimary} disabled={busy} onClick={() => void decide('approve')}>Approve</button>
+            <button className={btnPrimary} disabled={busy || a.own_request} onClick={() => void decide('approve')}>Approve</button>
             <button className={btn} disabled={busy} onClick={() => void decide('reject')}>Reject</button>
+            {a.own_request && <span className="text-sm text-slate-600">You requested this, so someone else must approve it.</span>}
           </div>
         )}
       </div>

@@ -69,16 +69,18 @@ def _unmatched_bank(ctx: ToolContext, a: dict) -> dict:
     by_amount: dict[int, list] = defaultdict(list)
     for e in entries:
         by_amount[round(e["amount"] * 100)].append(e)
+    wanted = [(row["amount"], l.transaction_date) for (l, _s, _acc), row in zip(rows, lines) if l.transaction_date]
     for (l, _s, _acc), row in zip(rows, lines):
         near = [e for e in by_amount.get(round(row["amount"] * 100), [])
                 if l.transaction_date and abs((e["entry_date"] - l.transaction_date).days) <= 7]
         row["ledger_candidates"] = len(near)
-        if len(near) == 1:
+        rivals = sum(amount == row["amount"] and abs((near[0]["entry_date"] - day).days) <= 7 for amount, day in wanted) if near else 0
+        if len(near) == 1 and rivals == 1:
             actions.append({"tool": "propose_bank_match", "input": {
                 "statement_line_id": l.id, "journal_line_id": near[0]["line_id"],
                 "rationale": f"The only open ledger line with the same amount within 7 days (ledger date {near[0]['entry_date']})."}})
         else:
-            why = "more than one ledger line fits" if near else "no ledger entry with this amount within 7 days"
+            why = "more than one bank or ledger line fits, so a person must decide" if near else "no ledger entry with this amount within 7 days"
             signals.append(_signal(f"Bank line of {row['date']} is unmatched: {why}", "medium", row["amount"], l.id))
     return {"lines_on_statements": total_lines, "open_lines": len(lines), "open_total": _m(sum(r["amount"] for r in lines)),
             "lines": lines, "signals": signals, "suggested_actions": actions}
@@ -260,23 +262,24 @@ def _behaviour(ctx: ToolContext, a: dict) -> dict:
 
 def _collections(ctx: ToolContext, a: dict) -> dict:
     from app.services.dunning_service import (
-        _overdue_query, dunning_level, possible_payment, recently_reminded, unallocated_receipts,
+        _overdue_query, dunning_level, recently_reminded,
     )
+    from app.services.ar_receipt_match import open_receipts, reminder_holds
 
     today = date.today()
-    rows, actions, receipts = [], [], unallocated_receipts(ctx.db, ctx.ws, ctx.company)
-    for i in _overdue_query(ctx.db, ctx.ws, ctx.company, today):
+    rows, actions, overdue = [], [], _overdue_query(ctx.db, ctx.ws, ctx.company, today)
+    holds = reminder_holds(overdue, open_receipts(ctx.db, ctx.ws, ctx.company))
+    for i in overdue:
         days = (today - i.due_date).days
         level = dunning_level(days)
         # The customer's address stays out of the model's view.
         can = bool(i.customer and (i.customer.email or "").strip()) and not recently_reminded(i, level, today)
-        may_be_paid = possible_payment(i, receipts)
         rows.append({"invoice_id": i.id, "invoice_number": i.invoice_number, "customer": i.customer.name if i.customer else None,
                      "outstanding": _m(i.outstanding), "days_overdue": days, "reminder_level": level,
                      "reminders_sent": i.dunning_count or 0,
                      "last_reminder": str(i.last_dunning_sent_at.date()) if i.last_dunning_sent_at else None,
-                     "has_email": bool(i.customer and (i.customer.email or "").strip()), "can_be_reminded_now": can and not may_be_paid,
-                     "unallocated_receipt_may_pay_this": may_be_paid,
+                     "has_email": bool(i.customer and (i.customer.email or "").strip()), "can_be_reminded_now": can and i.id not in holds,
+                     "held_because": holds.get(i.id),
                      "score": round(_m(i.outstanding) * days)})
     rows.sort(key=lambda r: -r["score"])
     for n, r in enumerate(rows, 1):
@@ -291,31 +294,45 @@ def _collections(ctx: ToolContext, a: dict) -> dict:
             "suggested_actions": actions[:5]}
 
 
-def _receipts(ctx: ToolContext, a: dict) -> dict:
-    from app.services.ar_control_recon_service import _unapplied_receipts
-
-    unapplied = _unapplied_receipts(ctx.db, tenant_id=ctx.ws, company_id=ctx.company)
-    invoices = (ctx.db.query(UAESalesInvoice).filter(
+def _open_sales(ctx: ToolContext) -> list[UAESalesInvoice]:
+    return (ctx.db.query(UAESalesInvoice).filter(
         UAESalesInvoice.tenant_id == ctx.ws, UAESalesInvoice.company_id == ctx.company, UAESalesInvoice.outstanding > 0,
         UAESalesInvoice.status.in_(("sent", "posted", "overdue", "partial"))).order_by(UAESalesInvoice.due_date).all())
-    actions = []
+
+
+def _receipts(ctx: ToolContext, a: dict) -> dict:
+    from app.models.uae_accounting_full import UAECustomer
+    from app.services.ar_control_recon_service import _unapplied_receipts
+    from app.services.ar_receipt_match import allocation_candidates, names_invoice
+
+    unapplied = _unapplied_receipts(ctx.db, tenant_id=ctx.ws, company_id=ctx.company)
+    invoices = _open_sales(ctx)
+    payers = {r["customer_id"] for r in unapplied["items"] if r["customer_id"]}
+    names = dict(ctx.db.query(UAECustomer.id, UAECustomer.name).filter(UAECustomer.tenant_id == ctx.ws, UAECustomer.id.in_(payers)).all())
+    actions, signals = [], []
     for r in unapplied["items"]:
-        text = (r["description"] or "").lower()
-        named = [i for i in invoices if i.invoice_number and i.invoice_number.lower() in text]
-        same = [i for i in invoices if abs(_m(i.outstanding) - r["unallocated_balance"]) < 0.01]
-        best = named if len(named) == 1 else same if len(same) == 1 else []
+        possible, certain = allocation_candidates(r, invoices)
+        r["customer"] = names.get(r["customer_id"])
         r["possible_invoices"] = [{"invoice_id": i.id, "invoice_number": i.invoice_number, "customer": i.customer.name if i.customer else None,
                                    "outstanding": _m(i.outstanding), "due_date": str(i.due_date),
-                                   "why": "named on the receipt" if i in named else "same amount"} for i in dict.fromkeys(named + same)][:10]
-        if best:
-            amount = min(_m(best[0].outstanding), r["unallocated_balance"])
+                                   "why": "named on the receipt" if names_invoice(i.invoice_number, r["description"]) else "same amount"}
+                                  for i in possible][:10]
+        if certain:
+            why = ("named on the receipt" if names_invoice(certain.invoice_number, r["description"])
+                   else "this customer's only open invoice with exactly this amount")
             actions.append({"tool": "propose_receipt_allocation", "input": {
-                "receipt_je_id": r["receipt_je_id"], "allocations": [{"invoice_id": best[0].id, "amount": amount}],
-                "rationale": f"{best[0].invoice_number} is the only open invoice "
-                             + ("named on the receipt." if best is named else "with exactly this amount.")}})
-    return {**unapplied, "suggested_actions": actions,
-            "signals": [_signal(f"Receipt of {r['entry_date']} is not allocated to an invoice", "medium",
-                                r["unallocated_balance"], r["receipt_je_id"]) for r in unapplied["items"][:5]]}
+                "receipt_je_id": r["receipt_je_id"],
+                "allocations": [{"invoice_id": certain.id, "amount": min(_m(certain.outstanding), r["unallocated_balance"])}],
+                "rationale": f"{certain.invoice_number} is {why}."}})
+            title = f"Receipt of {r['entry_date']} is not allocated to an invoice"
+        elif possible:
+            title = f"Receipt of {r['entry_date']} could pay more than one invoice or customer: a person must decide"
+        else:
+            title = f"Receipt of {r['entry_date']} matches no open invoice: a person must review it"
+        r["needs_review"] = certain is None
+        signals.append(_signal(title, "medium", r["unallocated_balance"], r["receipt_je_id"]))
+    return {**unapplied, "suggested_actions": actions, "signals": signals[:8],
+            "rule": "An equal amount is not proof of who paid. Propose only where the customer or invoice is identified."}
 
 
 def _ar_control(ctx: ToolContext, a: dict) -> dict:

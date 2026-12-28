@@ -16,6 +16,7 @@ import io
 import logging
 import re
 import uuid
+from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -329,22 +330,29 @@ def _exact_match(
     return None
 
 
-def _fuzzy_match(
-    bank_line: UAEBankStatementLine,
-    gl_entries: list[dict[str, Any]],
+def _fuzzy_matches(
+    bank_lines: list[UAEBankStatementLine],
+    index: Any,
     matched_gl: set[str],
-) -> dict[str, Any] | None:
-    """Step 2: amount within 0.01 + date ±3 days."""
-    bl_amt  = _bl_amount(bank_line)
-    bl_date = bank_line.transaction_date
-    for entry in gl_entries:
-        if entry["line_id"] in matched_gl:
-            continue
-        amount_ok = abs(bl_amt - entry["amount"]) < 0.01
-        date_diff = abs((bl_date - entry["entry_date"]).days)
-        if amount_ok and date_diff <= 3:
-            return entry
-    return None
+) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """Step 2: amount within 0.01 + date ±3 days, only where exactly one bank line and one ledger line fit.
+
+    Returns ({statement line id: ledger entry}, {ambiguous statement line ids}). Two customers can pay the same
+    amount in the same week, so lines with more than one possible partner are left for a person.
+    """
+    options: dict[str, list[dict[str, Any]]] = {}
+    wanted: dict[str, int] = defaultdict(int)
+    for bl in bank_lines:
+        amount = _bl_amount(bl)
+        options[bl.id] = [
+            e for e in _candidates(index, amount)
+            if e["line_id"] not in matched_gl and abs(amount - e["amount"]) < 0.01
+            and abs((bl.transaction_date - e["entry_date"]).days) <= 3
+        ]
+        for e in options[bl.id]:
+            wanted[e["line_id"]] += 1
+    single = {k: v[0] for k, v in options.items() if len(v) == 1 and wanted[v[0]["line_id"]] == 1}
+    return single, {k for k, v in options.items() if v and k not in single}
 
 
 def _ai_match(
@@ -447,20 +455,29 @@ def run_reconciliation(
     # ledger line that another statement line identifies by its reference.
     remaining = [bl for bl in bank_lines if bl.transaction_date]
     undated = len(bank_lines) - len(remaining)
-    for method, matcher in (("exact", _exact_match), ("fuzzy", _fuzzy_match)):
-        still_open = []
-        for bl in remaining:
-            candidates = sorted(_candidates(index, _bl_amount(bl)), key=lambda e: e["_pos"])
-            match = matcher(bl, candidates, matched_gl)
-            if not match:
-                still_open.append(bl)
-                continue
-            bl.match_status = "matched"
-            bl.matched_journal_line_id = match["line_id"]
-            bl.ai_narration = f"matched:{method}"
-            matched_gl.add(match["line_id"])
-            counts[method] += 1
-        remaining = still_open
+    def _link(bl: UAEBankStatementLine, entry: dict[str, Any], method: str) -> None:
+        bl.match_status = "matched"
+        bl.matched_journal_line_id = entry["line_id"]
+        bl.ai_narration = f"matched:{method}"
+        matched_gl.add(entry["line_id"])
+        counts[method] += 1
+
+    still_open = []
+    for bl in remaining:
+        entry = _exact_match(bl, sorted(_candidates(index, _bl_amount(bl)), key=lambda e: e["_pos"]), matched_gl)
+        if entry:
+            _link(bl, entry, "exact")
+        else:
+            still_open.append(bl)
+    single, ambiguous = _fuzzy_matches(still_open, index, matched_gl)
+    remaining = []
+    for bl in still_open:
+        if bl.id in single:
+            _link(bl, single[bl.id], "fuzzy")
+            continue
+        if bl.id in ambiguous:
+            bl.ai_narration = "review:more than one line has this amount and date"
+        remaining.append(bl)
     for bl in remaining if use_ai else []:
         match = _ai_match(bl, gl_entries, matched_gl)
         if match:

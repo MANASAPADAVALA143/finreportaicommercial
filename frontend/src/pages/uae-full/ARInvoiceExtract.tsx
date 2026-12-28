@@ -62,7 +62,8 @@ type FormState = ReturnType<typeof toFormData>;
 
 export default function ARInvoiceExtract() {
   const { activeCompany } = useCompany();
-  const { workspaceId } = useWorkspace();
+  const { activeWorkspace } = useWorkspace();
+  const workspaceId = activeWorkspace?.id;
   const companyId = activeCompany?.id || localStorage.getItem('active_company_id') || '';
 
   const fileInputRef = useRef<HTMLInputElement>(null);

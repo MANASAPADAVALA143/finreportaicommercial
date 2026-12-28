@@ -84,6 +84,9 @@ def _prepare_bank_match(ctx: ToolContext, a: dict) -> dict:
         raise ToolInputError(f"Amounts differ (bank {bank}, ledger {book}); a match needs equal amounts")
     if ctx.db.query(UAEBankStatementLine.id).filter(UAEBankStatementLine.matched_journal_line_id == gl[0].id).first():
         raise ToolInputError("That ledger line is already matched to another statement line")
+    same_ref = bool((line.reference or "").strip()) and (line.reference or "").strip() == (gl[1].reference or "").strip()
+    if not same_ref and _bank_match_is_ambiguous(ctx, line, bank):
+        raise ToolInputError("More than one bank or ledger line has this amount around this date. Report it for a person to decide")
     payload = {"statement_line_id": line.id, "journal_line_id": gl[0].id, "amount": float(bank),
                "bank_date": str(line.transaction_date), "bank_description": line.description,
                "ledger_entry": gl[1].entry_number, "ledger_date": str(gl[1].entry_date),
@@ -91,6 +94,21 @@ def _prepare_bank_match(ctx: ToolContext, a: dict) -> dict:
     return request_approval(ctx, "confirm_bank_match",
                             f"Match bank line of {line.transaction_date} for {bank:,.2f} to ledger entry {gl[1].entry_number}",
                             a["rationale"], abs(bank), payload)
+
+
+def _bank_match_is_ambiguous(ctx: ToolContext, line: UAEBankStatementLine, amount: Decimal, days: int = 7) -> bool:
+    from app.services.uae_bank_recon_service import _get_unmatched_gl_entries
+
+    if not line.transaction_date:
+        return True
+    lo, hi = line.transaction_date - timedelta(days=days), line.transaction_date + timedelta(days=days)
+    ledger = [e for e in _get_unmatched_gl_entries(ctx.ws, lo, hi, ctx.db, ctx.company) if abs(e["amount"] - float(amount)) < 0.01]
+    bank = (ctx.db.query(UAEBankStatementLine)
+            .join(UAEBankStatement, UAEBankStatementLine.statement_id == UAEBankStatement.id)
+            .join(UAEBankAccount, UAEBankStatement.bank_account_id == UAEBankAccount.id)
+            .filter(UAEBankStatement.tenant_id == ctx.ws, UAEBankAccount.company_id == ctx.company,
+                    UAEBankStatementLine.match_status != "matched", UAEBankStatementLine.transaction_date.between(lo, hi)).all())
+    return len(ledger) > 1 or sum(abs(Decimal(b.credit or 0) - Decimal(b.debit or 0) - amount) < Decimal("0.01") for b in bank) > 1
 
 
 def _run_bank_match(db: Session, ws: str, company: str, p: dict, actor: str) -> dict:
@@ -102,6 +120,21 @@ def _run_bank_match(db: Session, ws: str, company: str, p: dict, actor: str) -> 
 
 # ── Receipt allocation ───────────────────────────────────────────────────────
 
+def _check_payer(db: Session, ws: str, company: str, receipt_je_id: str, invoices: list[UAESalesInvoice]) -> None:
+    """Raise if it is not certain that this receipt pays these invoices. Checked when proposed and again when run."""
+    from app.services.ar_receipt_match import allocation_problem, open_receipts
+
+    receipt = next((r for r in open_receipts(db, ws, company) if r["receipt_je_id"] == receipt_je_id), None)
+    if receipt is None:
+        raise ToolInputError("This receipt has nothing left to allocate")
+    open_invoices = db.query(UAESalesInvoice).filter(
+        UAESalesInvoice.tenant_id == ws, UAESalesInvoice.company_id == company, UAESalesInvoice.outstanding > 0,
+        UAESalesInvoice.status.in_(("sent", "posted", "overdue", "partial"))).all()
+    for inv in invoices:
+        if problem := allocation_problem(receipt, inv, open_invoices):
+            raise ToolInputError(problem)
+
+
 def _prepare_allocation(ctx: ToolContext, a: dict) -> dict:
     from app.services.ar_cash_application_service import CashApplicationError, receipt_summary
 
@@ -109,7 +142,7 @@ def _prepare_allocation(ctx: ToolContext, a: dict) -> dict:
         receipt = receipt_summary(ctx.db, tenant_id=ctx.ws, company_id=ctx.company, receipt_je_id=a["receipt_je_id"])
     except CashApplicationError as exc:
         raise ToolInputError(exc.message) from exc
-    items, total = [], Decimal(0)
+    items, total, chosen = [], Decimal(0), []
     if len({x["invoice_id"] for x in a["allocations"]}) != len(a["allocations"]):
         raise ToolInputError("Each invoice may appear once")
     for x in a["allocations"]:
@@ -122,9 +155,11 @@ def _prepare_allocation(ctx: ToolContext, a: dict) -> dict:
         if amount <= 0 or amount > Decimal(str(inv.outstanding or 0)):
             raise ToolInputError(f"{inv.invoice_number} has {inv.outstanding} outstanding")
         total += amount
+        chosen.append(inv)
         items.append({"invoice_id": inv.id, "invoice_number": inv.invoice_number, "amount": float(amount)})
     if total > Decimal(str(receipt["unallocated"])):
         raise ToolInputError(f"Only {receipt['unallocated']} of this receipt is unallocated")
+    _check_payer(ctx.db, ctx.ws, ctx.company, a["receipt_je_id"], chosen)
     return request_approval(
         ctx, "allocate_receipt", f"Allocate {total:,.2f} of a customer receipt to {', '.join(i['invoice_number'] for i in items)}",
         a["rationale"], total, {"receipt_je_id": a["receipt_je_id"], "allocations": items})
@@ -133,6 +168,9 @@ def _prepare_allocation(ctx: ToolContext, a: dict) -> dict:
 def _run_allocation(db: Session, ws: str, company: str, p: dict, actor: str) -> dict:
     from app.services.ar_cash_application_service import apply_cash
 
+    _check_payer(db, ws, company, p["receipt_je_id"], db.query(UAESalesInvoice).filter(
+        UAESalesInvoice.tenant_id == ws, UAESalesInvoice.company_id == company,
+        UAESalesInvoice.id.in_([i["invoice_id"] for i in p["allocations"]])).all())
     return apply_cash(db, tenant_id=ws, company_id=company, receipt_je_id=p["receipt_je_id"],
                       allocations=[{"invoice_id": i["invoice_id"], "amount": i["amount"]} for i in p["allocations"]],
                       allocation_date=date.today(), actor=actor)

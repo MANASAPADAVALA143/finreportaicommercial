@@ -1,6 +1,7 @@
 # Environment Variables (CRITICAL - Contains AWS credentials!)
 .env
 .env.local
+.env.staging
 .env.*.local
 *.env
 .env.supabase.backup

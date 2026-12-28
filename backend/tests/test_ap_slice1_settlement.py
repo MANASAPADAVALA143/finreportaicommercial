@@ -844,6 +844,8 @@ def test_reconcile_flags_ops_paid_without_settle(monkeypatch):
         def eq(self, *_a, **_k):
             return self
 
+        order = range = eq
+
         def execute(self):
             return SimpleNamespace(
                 data=[

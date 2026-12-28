@@ -98,6 +98,7 @@ export type Approval = {
   payload_json: Record<string, unknown>;
   status: 'pending' | 'approved' | 'rejected' | 'executing' | 'executed' | 'failed' | 'expired';
   requested_by: string | null;
+  own_request?: boolean;
   decided_by: string | null;
   decision_note: string | null;
   result_json: Record<string, unknown> | null;

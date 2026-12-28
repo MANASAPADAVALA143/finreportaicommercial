@@ -1,6 +1,6 @@
 # Core finance completion and finance agents: progress
 
-Last updated 28 December 2026. Branch `feature/agent-framework`, based on `31c393d`. Nothing is committed, pushed or deployed.
+Last updated 28 December 2026. Branch `feature/agent-framework`, based on `31c393d`. The first part is committed locally (`1823bce`). The final acceptance work below is not committed. Nothing is pushed or deployed.
 
 | Phase | Status |
 |---|---|
@@ -10,21 +10,62 @@ Last updated 28 December 2026. Branch `feature/agent-framework`, based on `31c39
 | 4. Agent Management Centre | Built at `/agent-center` and checked in a browser on synthetic data. |
 | 5. Integrated testing | Passes, with the limits listed below. |
 
-## Test results
+## Final acceptance, 28 December 2026
 
-Final run, 28 December 2026:
+| # | Task | Result |
+|---|---|---|
+| 1 | Reminders | **Done.** Invoices covered by the customer's unallocated receipts are not chased |
+| 2 | Ambiguous receipts | **Done.** An equal amount alone is never treated as proof; it goes to a person |
+| 3 | Separation of duties | **Done.** On by default. For agent requests it cannot be switched off |
+| 4 | Six agents on one framework | **Verified** by tests for every agent |
+| 5 | Claude API for staging | **Prepared.** Checked against a local stand-in, not the real API |
+| 6 | Live AI test | **Not run: needs your key.** The suite is ready and was rehearsed with mocked answers |
+| 7 | Supabase invoices | **Partly verified.** Real client and real data API on a local copy. Not a hosted project |
+| 8 | TypeScript errors | **Reviewed.** 223 down to 182; the ones that broke finance screens are fixed |
+| 9 | Plan for 038 and 039 | **Prepared and rehearsed** on a throwaway copy. Not run in production |
+| 10 | Regression | **Passes** (below) |
+
+Guides: [live test setup](live-test-setup.md), [production plan](production-plan-038-039.md).
 
 | Suite | Result |
 |---|---|
-| Backend tests | 2,186 passed, 0 failed |
-| Staging PostgreSQL tests (port 55434, synthetic companies) | 167 passed, 0 failed |
-| Frontend tests | 75 passed, 0 failed |
+| Backend tests, without month-end close | 2139 passed, 0 failed |
+| Month-end close tests | 62 passed, 0 failed |
+| Staging PostgreSQL tests, including 6 on the local Supabase copy | 196 passed, 0 failed |
+| Frontend tests | 76 passed, 0 failed |
 | Frontend production build | Succeeds |
-| TypeScript check | 223 errors, all there before this work; none in the new files |
+| TypeScript check | 182 errors, none in the Agent Management Centre |
 
-New tests: 55 for the framework and agents on staging, 15 for the API, 20 for Phase 1.
-Six scheduler tests that failed before this work were out of date and are repaired.
-Migration 039 was applied, rolled back and re-applied on staging only.
+The 54 live AI checks are skipped in this run.
+
+### Rules now in force
+
+- **Who paid** is taken from the invoice number on the receipt or the customer recorded with it. If a customer's cash could pay some of their invoices but not all, those are held for review. A receipt too small to pay an invoice in full does not stop its reminder.
+- `run_dunning` runs when someone calls it from the app or an outside scheduler. The backend has no built-in schedule for it.
+- **Bank lines** are matched on amount and date only when exactly one bank line and one ledger line fit. Automatic receipt matching needs the invoice number or the customer's name.
+- **Separation of duties for the month-end close** can still be switched off by an owner. Companies that already saved it as off stay off; the production plan lists how to find them. Super admins can no longer approve a close they started.
+
+### Defects found and fixed in this round
+
+| Area | Defect |
+|---|---|
+| Payment runs | Asked the invoice store for four columns that no SQL file in this repository creates, so eligibility failed on a store built from it. **Check whether production has them** |
+| Payment runs | Read at most 1,000 invoices per company |
+| Payment status update | Did not check the workspace when the invoice store has no workspace column |
+| Reminders and forecast | Only the first 20 unallocated receipts were considered |
+| AP invoice detail screen | Tax and file details showed labels without values |
+| AR invoice extraction screen | Never found the workspace, so an invoice could not be saved |
+| Secrets | `.env.staging` was not ignored by git, although its template said so |
+| Claude SDK | The version was open-ended; the next install would have broken older modules that send `temperature`. Now kept below 1.0 |
+
+### TypeScript errors that remain
+
+| Area | Count | Note |
+|---|---|---|
+| GulfTax | 85 | Not part of this work |
+| `ap-invoices/ca-firm` | 38 | Unused files with wrong import paths |
+| AP screens and helpers | 26 | Type definitions only, as far as reviewed |
+| Other modules | 33 | **Three FP&A pages use `workspaceId` without defining it and will fail when that part is shown**: KPIDashboard, ManagementReporting, VarianceAnalysis. Left alone as unrelated |
 
 ## Phase 1: defects found on staging and fixed
 
@@ -63,33 +104,29 @@ Thirteen of the first 20 acceptance tests failed. All 20 pass now (`tests/test_s
 - No agent tool can post, pay, send or approve. Read tools run in a read-only PostgreSQL transaction.
 - An approved action runs once, through the existing service, after the facts are checked again. If they changed, it fails and nothing happens.
 - An approved payment run is still a draft. It needs the normal submit, approve and execute steps.
-- The separation-of-duties and manager-limit settings from AI month-end close also apply here. **Separation of duties is off unless a company turns it on.**
+- The person who requested an action can never approve it. The manager limit from AI month-end close also applies here.
 - Figures and references the tools did not return are sent back once for correction, then marked as unconfirmed.
 - Agents are off until an owner or finance manager enables them for a company. Limits apply per run and per day, for cost and number of runs.
-- A reminder is refused if an unallocated receipt names the invoice or equals its balance, because the customer may have paid.
+- A reminder is refused while an unallocated receipt covers the invoice or may do so.
 - Customer email addresses and bank account numbers are not sent to the model. Names, invoice numbers, amounts and bank descriptions are.
 - The mock model is labelled on every result and refused in production.
 
 ## Limits of the testing
 
 - No AI key was available. Tool choice, wording, speed and real cost with a live model are untested.
-- The invoice store (Supabase) was simulated.
+- The invoice store was simulated in most tests. Six tests used the real client and data API on a local copy, never a hosted project.
 - Windows blocked a scikit-learn file on the test computer, so a stand-in was used. Features that depend on it were not exercised.
 - `test_ap_slice1_pg_concurrency.py` was not run because it drops tables. PPKG tests were left out as instructed.
-- The automatic reminder job (`run_dunning`) does not yet have the "may already have paid" check. Only the agent's emails do.
 
 ## Outstanding
 
-1. A live AI test on staging, with a low cost limit.
-2. A genuine production invoice, payment and AP control reconciliation. No fictitious payments.
-3. Migration 038 in production. Migration 039 needs it first.
+1. The live AI test, once a staging key is available.
+2. The Supabase test on an isolated hosted project.
+3. A genuine production invoice, payment and AP control reconciliation. No fictitious payments.
+4. Migration 038 in production. Migration 039 needs it first.
 
 ## To deploy (needs the founder's approval)
 
-1. Back up the production database, then apply 038 and 039. `deploy/ec2/setup-ec2.sh` runs `alembic upgrade head`, **which applies both without asking**.
-2. Set `ANTHROPIC_API_KEY` on the server only. Optional: `ANTHROPIC_MODEL`, `AR_PAYMENT_LINK_BASE`, `ENABLE_AGENT_SCHEDULER`.
-3. Deploy backend, then frontend. Without migration 039 the centre answers "not installed" and the rest of the app is unaffected.
-4. Turn on separation of duties for each company, then enable one agent for one company.
-5. To undo: disable the agents or set `ENABLE_AGENT_SCHEDULER=false`. Downgrading 039 deletes the agent history.
+Follow the [production plan](production-plan-038-039.md). Do not run `deploy/ec2/setup-ec2.sh`: it applies both migrations without asking.
 
 Screenshots: [agents](evidence/agent-centre/agents.jpg), [run](evidence/agent-centre/run.jpg), [approvals](evidence/agent-centre/approvals.jpg), [configuration](evidence/agent-centre/configure.jpg).

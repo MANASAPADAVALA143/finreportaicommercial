@@ -72,7 +72,7 @@ export default function ARInvoices() {
   const { activeWorkspace } = useWorkspace();
   const { arLabel, costCenterLabel } = useIndustryConfig();
   const companyId = activeCompanyId ?? '';
-  const workspaceId = activeWorkspace?.id ?? localStorage.getItem('gnanova_workspace_id');
+  const workspaceId = activeWorkspace?.id ?? localStorage.getItem('gnanova_workspace_id') ?? undefined;
 
   const [invoices, setInvoices] = useState<ARInvoice[]>([]);
   const [creditNotes, setCreditNotes] = useState<ARCreditNote[]>([]);
@@ -555,7 +555,7 @@ export default function ARInvoices() {
           <p className="text-gray-400 text-sm mt-1">UAE VAT-compliant accounts receivable</p>
         </div>
         <div className="flex items-center gap-3 flex-wrap">
-          <PeriodSelector workspaceId={workspaceId} onPeriodChange={(start, end) => setPeriodRange({ start, end })} />
+          <PeriodSelector workspaceId={workspaceId ?? ''} onPeriodChange={(start, end) => setPeriodRange({ start, end })} />
           <button onClick={() => void load()} className="p-2 bg-gray-800 hover:bg-gray-700 rounded-lg">
             <RefreshCw size={14} />
           </button>

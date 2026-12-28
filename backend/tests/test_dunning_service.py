@@ -11,7 +11,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.core.database import Base
-from app.models.uae_accounting_full import UAECustomer, UAESalesInvoice
+from app.models.uae_accounting_full import UAECashAllocation, UAECustomer, UAEJournalEntry, UAEJournalLine, UAESalesInvoice
 from app.services.dunning_service import (
     build_dunning_email,
     dunning_level,
@@ -27,7 +27,7 @@ class DunningServiceTests(unittest.TestCase):
         cls.engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(
             cls.engine,
-            tables=[UAECustomer.__table__, UAESalesInvoice.__table__],
+            tables=[m.__table__ for m in (UAECustomer, UAESalesInvoice, UAEJournalEntry, UAEJournalLine, UAECashAllocation)],
         )
         cls.Session = sessionmaker(bind=cls.engine)
 
