@@ -1109,9 +1109,16 @@ def get_statements_for_trial_balance(
             "generated_at": stmt.generated_at.isoformat() if stmt.generated_at else None,
             "line_items": [_line_item_to_dict(li) for li in line_items],
         }
-    from app.services.statement_generator import integrity_from_grouped_statements
+    from app.services.statement_generator import (
+        _adjustment_cash_flow_limitations,
+        integrity_from_grouped_statements,
+    )
 
     integrity = integrity_from_grouped_statements(grouped)
+    if "cash_flow_reconciliation" in integrity:
+        integrity["cash_flow_reconciliation"]["limitations"] = _adjustment_cash_flow_limitations(
+            trial_balance_id, db
+        )
     tb_row = (
         db.query(TrialBalance)
         .filter(TrialBalance.id == trial_balance_id, TrialBalance.tenant_id == tenant_id)

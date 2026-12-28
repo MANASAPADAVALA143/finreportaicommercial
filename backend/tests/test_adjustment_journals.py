@@ -512,3 +512,43 @@ def test_excel_export_produces_valid_workbook():
     header_row = [c.value for c in ws[4]]
     assert header_row[0] == "Account Code"
     assert "Adjusted Debit" in header_row
+
+
+def test_refresh_safe_statements_endpoint_also_carries_cash_flow_limitations(monkeypatch):
+    """Regression: GET /trial-balance/{id}/statements (the refresh-safe path used
+    on page reload / tab switch) rebuilds cash_flow_reconciliation from persisted
+    line items via integrity_from_grouped_statements, which has no way to know
+    about approved adjustments on its own -- it must have limitations merged
+    back in, or the frontend's warning banner silently disappears on refresh
+    even though the original generate-statements response had it."""
+    from app.api.routes.ifrs_week1 import get_statements_for_trial_balance
+
+    db = _session()
+    tb = _build_tb(db)
+    lines = [
+        JournalLineInput(
+            gl_code="EXP-ACCR",
+            debit_amount=100,
+            ifrs_statement="profit_loss",
+            ifrs_line_item="Other operating expenses",
+            ifrs_section="Operating Expenses",
+        ),
+        JournalLineInput(
+            gl_code="ACCR-OTH",
+            credit_amount=100,
+            ifrs_statement="financial_position",
+            ifrs_line_item="Accruals and other payables",
+            ifrs_section="Current Liabilities",
+        ),
+    ]
+    j = create_draft_journal(
+        tenant_id="co-1", trial_balance_id=tb.id, reference="ADJ-1", category="accrual",
+        description="Expense accrual", prepared_by="alice", lines=lines, db=db,
+    )
+    submit_journal(j.id, "alice", db)
+    approve_journal(j.id, "bob", db)
+    _generate(tb.id, db, monkeypatch)
+
+    result = get_statements_for_trial_balance(tb.id, "co-1", db)
+    limitations = result["cash_flow_reconciliation"]["limitations"]
+    assert any("Accruals and other payables" in w for w in limitations)
