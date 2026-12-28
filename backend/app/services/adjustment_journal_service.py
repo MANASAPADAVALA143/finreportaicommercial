@@ -29,6 +29,7 @@ from app.models.adjustment_journal import (
     AdjustmentStatus,
 )
 from app.models.ifrs_statement import GLMapping, TrialBalance, TrialBalanceLine
+from app.services.ifrs_module_bridge import ADJ_PREFIXES as _RESERVED_MODULE_PREFIXES
 from app.services.statement_generator import STATEMENT_STRUCTURE, _to_decimal
 
 _BALANCE_TOLERANCE = Decimal("0.01")
@@ -96,8 +97,16 @@ def validate_lines(
     mapped = _existing_mapping_by_code(trial_balance_id, db)
 
     for li in line_inputs:
-        if not (li.gl_code or "").strip():
+        code = (li.gl_code or "").strip()
+        if not code:
             raise AdjustmentValidationError("Every line requires a non-empty account code")
+        if code.startswith(_RESERVED_MODULE_PREFIXES):
+            raise AdjustmentValidationError(
+                f"Line {code}: this account code is reserved for the automatic IFRS 16/15/9 "
+                "module adjustments (see ifrs_module_bridge.ADJ_PREFIXES) and cannot be used "
+                "in a generic adjustment journal — the module already manages it, and doing so "
+                "would risk double-counting the same accounting effect"
+            )
         debit = _to_decimal(li.debit_amount or 0)
         credit = _to_decimal(li.credit_amount or 0)
         if debit < 0 or credit < 0:
@@ -374,6 +383,67 @@ def build_adjustment_overlay(
     return {k: float(v) for k, v in deltas.items()}, list(synthetic.values())
 
 
+# Financial-position line items the existing Cash Flow Statement generator
+# (generate_cash_flow_statement in statement_generator.py) actually reads via
+# its `_amt(cur, "...")` lookups — i.e. the only balance-sheet movements its
+# indirect-method working-capital section currently knows how to turn into a
+# cash effect. Deliberately a literal list, not derived by introspection:
+# keep it in sync by hand if that function's lookups change.
+_CF_RECOGNIZED_FINANCIAL_POSITION_LINE_ITEMS = {
+    "Trade and other receivables (gross)",
+    "Trade receivables",
+    "Inventories",
+    "Trade and other payables",
+    "Trade payables",
+    "Contract assets",
+    "Contract liabilities",
+    "Income tax payable",
+    "Cash and cash equivalents",
+    "Property plant and equipment (gross)",
+    "Property plant and equipment",
+    "Other intangible assets",
+    "Intangible assets",
+    "Borrowings — current",
+    "Borrowings — non-current",
+    # Not tracked via working-capital movement, but their cash effect IS
+    # already handled correctly — the CF generator adds back the matching
+    # P&L depreciation/amortisation expense line directly (_adj_amount /
+    # _amt(cur, "Depreciation — PPE"/"Amortisation of intangibles") — see
+    # statement_generator.generate_cash_flow_statement), so the contra-asset
+    # movement itself is irrelevant to flag.
+    "Accumulated depreciation — PPE",
+    "Accumulated depreciation — ROU",
+    "Accumulated amortisation — intangibles",
+}
+
+
+def cash_flow_limitations(trial_balance_id: int, db: Session) -> list[str]:
+    """Honest gap-flagging, per the explicit instruction not to fabricate
+    cash movements: for every approved adjustment that touches a balance-
+    sheet line item the Cash Flow Statement generator does NOT track as a
+    working-capital movement, say so — don't silently let it affect the
+    Balance Sheet while being invisible to Cash Flow (which would make
+    reported cash flow not reconcile)."""
+    lines = get_approved_adjustment_lines(trial_balance_id, db)
+    warnings: list[str] = []
+    seen: set[str] = set()
+    for line in lines:
+        if line.ifrs_statement != "financial_position":
+            continue
+        item = (line.ifrs_line_item or "").strip()
+        if not item or item in seen:
+            continue
+        if item not in _CF_RECOGNIZED_FINANCIAL_POSITION_LINE_ITEMS:
+            seen.add(item)
+            warnings.append(
+                f"Adjustment affects '{item}', which the Cash Flow Statement does not "
+                "track as a working-capital movement — its cash effect is not reflected "
+                "there; treat the Cash Flow Statement as potentially incomplete for this "
+                "period rather than assuming it reconciles."
+            )
+    return warnings
+
+
 def compute_adjusted_trial_balance(trial_balance_id: int, db: Session) -> dict[str, Any]:
     """Account-code-level Adjusted TB: original vs. approved-adjustment vs.
     adjusted, split back into debit/credit presentation."""
@@ -439,3 +509,108 @@ def compute_adjusted_trial_balance(trial_balance_id: int, db: Session) -> dict[s
         "adjusted_credit": round(sum(r["adjusted_credit"] for r in ordered), 2),
     }
     return {"rows": ordered, "totals": totals}
+
+
+def get_journal_lines_for_account(
+    trial_balance_id: int, gl_code: str, db: Session
+) -> list[dict[str, Any]]:
+    """Drill-down: every approved journal line (across all approved journals,
+    including reversals) touching a given account code, for display under an
+    Adjusted TB row. Includes the parent journal's reference/category/status
+    so the reader can see where each contributing figure came from."""
+    lines = get_approved_adjustment_lines(trial_balance_id, db)
+    code = (gl_code or "").strip()
+    out: list[dict[str, Any]] = []
+    for line in lines:
+        if (line.gl_code or "").strip() != code:
+            continue
+        j = line.journal
+        out.append(
+            {
+                "journal_id": j.id,
+                "reference": j.reference,
+                "category": j.category.value if hasattr(j.category, "value") else j.category,
+                "description": j.description,
+                "status": j.status.value if hasattr(j.status, "value") else j.status,
+                "is_reversed": j.is_reversed,
+                "reversal_of_id": j.reversal_of_id,
+                "approved_by": j.approved_by,
+                "approved_at": j.approved_at.isoformat() if j.approved_at else None,
+                "debit_amount": float(line.debit_amount or 0),
+                "credit_amount": float(line.credit_amount or 0),
+            }
+        )
+    return out
+
+
+def export_adjusted_trial_balance_to_excel(trial_balance_id: int, db: Session) -> bytes:
+    """Single-sheet .xlsx export of the Adjusted Trial Balance."""
+    import io
+
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    tb = db.query(TrialBalance).filter(TrialBalance.id == trial_balance_id).first()
+    if not tb:
+        raise ValueError(f"Trial balance {trial_balance_id} not found")
+
+    atb = compute_adjusted_trial_balance(trial_balance_id, db)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Adjusted Trial Balance"
+
+    title_font = Font(name="Calibri", bold=True, size=13, color="1F3864")
+    header_font = Font(name="Calibri", bold=True, size=10, color="FFFFFF")
+    header_fill = PatternFill("solid", fgColor="1F3864")
+    total_font = Font(name="Calibri", bold=True, size=10)
+    total_fill = PatternFill("solid", fgColor="D9D9D9")
+
+    ws["A1"] = f"{tb.company_name} — Adjusted Trial Balance"
+    ws["A1"].font = title_font
+    ws["A2"] = f"Period end: {tb.period_end} · Currency: {tb.currency} · Source TB: #{tb.id}"
+    ws.merge_cells("A1:I1")
+    ws.merge_cells("A2:I2")
+
+    headers = [
+        "Account Code", "Account Description", "Financial Statement Mapping",
+        "Original Debit", "Original Credit", "Adjustment Debit", "Adjustment Credit",
+        "Adjusted Debit", "Adjusted Credit",
+    ]
+    header_row = 4
+    for col, h in enumerate(headers, start=1):
+        c = ws.cell(row=header_row, column=col, value=h)
+        c.font = header_font
+        c.fill = header_fill
+        c.alignment = Alignment(horizontal="center")
+
+    row = header_row + 1
+    for r in atb["rows"]:
+        ws.cell(row=row, column=1, value=r["account_code"])
+        ws.cell(row=row, column=2, value=r["account_description"])
+        ws.cell(row=row, column=3, value=r["ifrs_line_item"])
+        ws.cell(row=row, column=4, value=r["original_debit"])
+        ws.cell(row=row, column=5, value=r["original_credit"])
+        ws.cell(row=row, column=6, value=r["adjustment_debit"])
+        ws.cell(row=row, column=7, value=r["adjustment_credit"])
+        ws.cell(row=row, column=8, value=r["adjusted_debit"])
+        ws.cell(row=row, column=9, value=r["adjusted_credit"])
+        row += 1
+
+    totals = atb["totals"]
+    ws.cell(row=row, column=1, value="TOTAL").font = total_font
+    for col, key in zip(
+        range(4, 10),
+        ("original_debit", "original_credit", "adjustment_debit", "adjustment_credit", "adjusted_debit", "adjusted_credit"),
+    ):
+        c = ws.cell(row=row, column=col, value=totals[key])
+        c.font = total_font
+        c.fill = total_fill
+
+    for col in range(1, 10):
+        ws.column_dimensions[get_column_letter(col)].width = 22
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()

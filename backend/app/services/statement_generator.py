@@ -451,6 +451,16 @@ def ensure_statement_version_columns(db: Session) -> None:
     _STATEMENT_VERSION_COLS_READY = True
 
 
+def _adjustment_cash_flow_limitations(trial_balance_id: int, db: Session) -> list[str]:
+    try:
+        from app.services.adjustment_journal_service import cash_flow_limitations
+
+        return cash_flow_limitations(trial_balance_id, db)
+    except Exception:
+        logger.exception("Could not compute adjustment cash-flow limitations for tb=%s", trial_balance_id)
+        return []
+
+
 def next_statement_version(trial_balance_id: int, statement_type: str, db: Session) -> int:
     """Next version number for a (trial_balance_id, statement_type) lineage."""
     current_max = (
@@ -1117,6 +1127,7 @@ def generate_all_statements(
                     if has_prior
                     else "Prior period TB not uploaded — opening balances not available"
                 ),
+                "limitations": _adjustment_cash_flow_limitations(trial_balance_id, db),
             }
         elif stmt_type == "equity":
             profit = Decimal("0.00")

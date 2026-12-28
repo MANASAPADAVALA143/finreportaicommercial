@@ -403,3 +403,112 @@ def test_workspace_isolation_not_crossed_by_adjusted_tb(monkeypatch):
     atb2 = compute_adjusted_trial_balance(tb2.id, db)
     assert atb2["rows"] == []
     assert atb2["totals"]["adjustment_debit"] == 0.0
+
+
+def test_reserved_module_prefix_gl_code_is_rejected():
+    db = _session()
+    tb = _build_tb(db)
+    lines = [
+        JournalLineInput(gl_code="IFRS16-DEP", debit_amount=50, ifrs_statement="profit_loss", ifrs_line_item="Depreciation — right-of-use assets", ifrs_section="Operating Expenses"),
+        JournalLineInput(gl_code="2000", credit_amount=50),
+    ]
+    try:
+        create_draft_journal(
+            tenant_id="co-1", trial_balance_id=tb.id, reference="ADJ-1", category="depreciation",
+            description="x", prepared_by="alice", lines=lines, db=db,
+        )
+        assert False, "expected AdjustmentValidationError for reserved module gl_code"
+    except AdjustmentValidationError:
+        pass
+
+
+def test_cash_flow_limitation_flagged_for_untracked_balance_sheet_line(monkeypatch):
+    from app.services.adjustment_journal_service import cash_flow_limitations
+
+    db = _session()
+    tb = _build_tb(db)
+    # Accrual booked to "Accruals and other payables", which the CF engine's
+    # working-capital section does not track (only "Trade and other
+    # payables" is tracked) — this should be flagged, not silently ignored.
+    lines = [
+        JournalLineInput(gl_code="EXP-ACCR", debit_amount=100, ifrs_statement="profit_loss", ifrs_line_item="Other operating expenses", ifrs_section="Operating Expenses"),
+        JournalLineInput(gl_code="ACCR-OTH", credit_amount=100, ifrs_statement="financial_position", ifrs_line_item="Accruals and other payables", ifrs_section="Current Liabilities"),
+    ]
+    j = create_draft_journal(
+        tenant_id="co-1", trial_balance_id=tb.id, reference="ADJ-1", category="accrual",
+        description="Expense accrual", prepared_by="alice", lines=lines, db=db,
+    )
+    submit_journal(j.id, "alice", db)
+    approve_journal(j.id, "bob", db)
+
+    warnings = cash_flow_limitations(tb.id, db)
+    assert any("Accruals and other payables" in w for w in warnings)
+
+    result = _generate(tb.id, db, monkeypatch)
+    assert any("Accruals and other payables" in w for w in result["cash_flow_reconciliation"]["limitations"])
+
+
+def test_cash_flow_limitation_not_flagged_for_tracked_line(monkeypatch):
+    db = _session()
+    tb = _build_tb(db)
+    j = create_draft_journal(
+        tenant_id="co-1", trial_balance_id=tb.id, reference="ADJ-1", category="depreciation",
+        description="Depreciation accrual", prepared_by="alice", lines=_balanced_lines(), db=db,
+    )
+    submit_journal(j.id, "alice", db)
+    approve_journal(j.id, "bob", db)
+
+    result = _generate(tb.id, db, monkeypatch)
+    # Depreciation's cash effect is already handled correctly by the CF
+    # engine's P&L expense add-back, not by tracking the contra-asset's BS
+    # movement — so it must NOT be flagged as a limitation.
+    limitations = result["cash_flow_reconciliation"]["limitations"]
+    assert not any("Accumulated depreciation" in w for w in limitations)
+
+
+def test_drilldown_returns_contributing_journal_lines():
+    from app.services.adjustment_journal_service import get_journal_lines_for_account
+
+    db = _session()
+    tb = _build_tb(db)
+    j = create_draft_journal(
+        tenant_id="co-1", trial_balance_id=tb.id, reference="ADJ-1", category="depreciation",
+        description="Depreciation accrual", prepared_by="alice", lines=_balanced_lines(), db=db,
+    )
+    submit_journal(j.id, "alice", db)
+    approve_journal(j.id, "bob", db)
+
+    lines = get_journal_lines_for_account(tb.id, "ACC-DEP", db)
+    assert len(lines) == 1
+    assert lines[0]["reference"] == "ADJ-1"
+    assert lines[0]["credit_amount"] == 50.0
+    assert lines[0]["status"] == "approved"
+
+    # An account nothing touched returns nothing.
+    assert get_journal_lines_for_account(tb.id, "9999-NOPE", db) == []
+
+
+def test_excel_export_produces_valid_workbook():
+    from app.services.adjustment_journal_service import export_adjusted_trial_balance_to_excel
+
+    db = _session()
+    tb = _build_tb(db)
+    j = create_draft_journal(
+        tenant_id="co-1", trial_balance_id=tb.id, reference="ADJ-1", category="depreciation",
+        description="Depreciation accrual", prepared_by="alice", lines=_balanced_lines(), db=db,
+    )
+    submit_journal(j.id, "alice", db)
+    approve_journal(j.id, "bob", db)
+
+    data = export_adjusted_trial_balance_to_excel(tb.id, db)
+    assert isinstance(data, bytes)
+    assert len(data) > 1000  # non-trivial xlsx
+
+    import io
+    import openpyxl
+
+    wb = openpyxl.load_workbook(io.BytesIO(data))
+    ws = wb.active
+    header_row = [c.value for c in ws[4]]
+    assert header_row[0] == "Account Code"
+    assert "Adjusted Debit" in header_row

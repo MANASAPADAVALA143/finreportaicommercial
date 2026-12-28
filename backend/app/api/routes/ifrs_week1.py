@@ -4,6 +4,7 @@ Mounted at prefix /api/ifrs (see main.py).
 """
 from __future__ import annotations
 
+import io
 import logging
 import re
 import uuid
@@ -23,6 +24,7 @@ from fastapi import (
     HTTPException,
     UploadFile,
 )
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -2035,3 +2037,48 @@ def get_adjusted_trial_balance(
     if not tb:
         raise HTTPException(status_code=404, detail="Trial balance not found")
     return compute_adjusted_trial_balance(trial_balance_id, db)
+
+
+@router.get("/trial-balance/{trial_balance_id}/adjusted-trial-balance/{gl_code}/journal-lines")
+def get_adjusted_tb_account_drilldown(
+    trial_balance_id: int,
+    gl_code: str,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Account-level drill-down: which approved adjustment journal lines
+    contributed to this account's adjustment column in the Adjusted TB."""
+    from app.services.adjustment_journal_service import get_journal_lines_for_account
+
+    tb = (
+        db.query(TrialBalance)
+        .filter(TrialBalance.id == trial_balance_id, TrialBalance.tenant_id == tenant_id)
+        .first()
+    )
+    if not tb:
+        raise HTTPException(status_code=404, detail="Trial balance not found")
+    return {"gl_code": gl_code, "journal_lines": get_journal_lines_for_account(trial_balance_id, gl_code, db)}
+
+
+@router.get("/trial-balance/{trial_balance_id}/adjusted-trial-balance/export/xlsx")
+def export_adjusted_trial_balance_xlsx(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import export_adjusted_trial_balance_to_excel
+
+    tb = (
+        db.query(TrialBalance)
+        .filter(TrialBalance.id == trial_balance_id, TrialBalance.tenant_id == tenant_id)
+        .first()
+    )
+    if not tb:
+        raise HTTPException(status_code=404, detail="Trial balance not found")
+    data = export_adjusted_trial_balance_to_excel(trial_balance_id, db)
+    filename = f"adjusted-trial-balance-{trial_balance_id}.xlsx"
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
