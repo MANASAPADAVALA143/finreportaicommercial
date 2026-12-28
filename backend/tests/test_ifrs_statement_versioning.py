@@ -25,8 +25,11 @@ from app.models.ifrs_statement import (
     TrialBalanceLine,
 )
 from app.services.statement_generator import (
+    SeparationOfDutiesError,
     approve_statement,
+    compute_source_fingerprint,
     generate_all_statements,
+    mark_statement_reviewed,
     next_statement_version,
 )
 
@@ -248,3 +251,117 @@ def test_next_statement_version_increments_per_type():
     assert next_statement_version(tb.id, "financial_position", db) == 2
     # Unrelated statement type is unaffected.
     assert next_statement_version(tb.id, "profit_loss", db) == 1
+
+
+def test_reviewed_statement_is_locked_and_protected(monkeypatch):
+    db = _session()
+    tb = _build_tb(db)
+    _generate(tb.id, db, monkeypatch)
+
+    fp_stmt = (
+        db.query(GeneratedStatement)
+        .filter(
+            GeneratedStatement.trial_balance_id == tb.id,
+            GeneratedStatement.statement_type == IFRSStatementKind.financial_position,
+        )
+        .first()
+    )
+    reviewed = mark_statement_reviewed(fp_stmt.id, "reviewer@example.com", db)
+    assert reviewed.is_locked is True
+    assert reviewed.status == "reviewed"
+
+    # A later regeneration must not delete/mutate the reviewed-but-not-yet-approved row.
+    _generate(tb.id, db, monkeypatch)
+    still_there = db.query(GeneratedStatement).filter(GeneratedStatement.id == reviewed.id).first()
+    assert still_there is not None
+    assert still_there.status == "reviewed"
+    assert still_there.superseded_at is not None
+
+
+def test_cannot_review_an_already_locked_statement(monkeypatch):
+    db = _session()
+    tb = _build_tb(db)
+    _generate(tb.id, db, monkeypatch)
+    fp_stmt = (
+        db.query(GeneratedStatement)
+        .filter(GeneratedStatement.trial_balance_id == tb.id, GeneratedStatement.statement_type == IFRSStatementKind.financial_position)
+        .first()
+    )
+    approve_statement(fp_stmt.id, "cfo@example.com", db)
+    try:
+        mark_statement_reviewed(fp_stmt.id, "someone-else@example.com", db)
+        assert False, "expected ValueError for reviewing an already-locked statement"
+    except ValueError:
+        pass
+
+
+def test_separation_of_duties_blocks_self_approval(monkeypatch):
+    db = _session()
+    tb = _build_tb(db)
+    _generate(tb.id, db, monkeypatch)
+    fp_stmt = (
+        db.query(GeneratedStatement)
+        .filter(GeneratedStatement.trial_balance_id == tb.id, GeneratedStatement.statement_type == IFRSStatementKind.financial_position)
+        .first()
+    )
+    mark_statement_reviewed(fp_stmt.id, "jane@example.com", db)
+    try:
+        approve_statement(fp_stmt.id, "Jane@Example.com", db)  # case-insensitive match
+        assert False, "expected SeparationOfDutiesError when reviewer == approver"
+    except SeparationOfDutiesError:
+        pass
+
+    # A different approver is fine.
+    approved = approve_statement(fp_stmt.id, "john@example.com", db)
+    assert approved.status == "approved"
+    assert approved.approved_by == "john@example.com"
+
+
+def test_unique_constraint_blocks_duplicate_version_row(monkeypatch):
+    from sqlalchemy.exc import IntegrityError
+
+    db = _session()
+    tb = _build_tb(db)
+    _generate(tb.id, db, monkeypatch)
+
+    dup = GeneratedStatement(
+        tenant_id="co-1",
+        trial_balance_id=tb.id,
+        statement_type=IFRSStatementKind.financial_position,
+        currency="AED",
+        status="draft",
+        version=1,  # same (trial_balance_id, statement_type, version) as the existing row
+        is_locked=False,
+    )
+    db.add(dup)
+    try:
+        db.commit()
+        assert False, "expected IntegrityError on duplicate (trial_balance_id, statement_type, version)"
+    except IntegrityError:
+        db.rollback()
+
+
+def test_compute_source_fingerprint_is_order_independent_and_change_sensitive():
+    db = _session()
+    tb = _build_tb(db)
+    lines = db.query(TrialBalanceLine).filter(TrialBalanceLine.trial_balance_id == tb.id).all()
+    mappings = db.query(GLMapping).filter(GLMapping.trial_balance_id == tb.id).all()
+
+    fp1 = compute_source_fingerprint(lines, mappings)
+    fp2 = compute_source_fingerprint(list(reversed(lines)), list(reversed(mappings)))
+    assert fp1 == fp2  # order independent
+
+    # Changing an amount changes the fingerprint.
+    lines[0].net_amount = (lines[0].net_amount or 0) + 1
+    fp3 = compute_source_fingerprint(lines, mappings)
+    assert fp3 != fp1
+
+
+def test_generated_statement_has_source_fingerprint_after_generation(monkeypatch):
+    db = _session()
+    tb = _build_tb(db)
+    _generate(tb.id, db, monkeypatch)
+    rows = db.query(GeneratedStatement).filter(GeneratedStatement.trial_balance_id == tb.id).all()
+    for r in rows:
+        assert r.source_fingerprint
+        assert len(r.source_fingerprint) == 64

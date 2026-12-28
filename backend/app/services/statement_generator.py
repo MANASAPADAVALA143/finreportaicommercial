@@ -386,15 +386,36 @@ _STATEMENT_VERSION_COLUMNS = {
     "reviewed_at": "DATETIME",
     "approved_by": "VARCHAR(200)",
     "approved_at": "DATETIME",
+    "source_fingerprint": "VARCHAR(64)",
 }
+
+
+def compute_source_fingerprint(
+    tb_lines: list[TrialBalanceLine], mappings: list[GLMapping]
+) -> str:
+    """Deterministic fingerprint of the TB lines + confirmed mappings used to
+    generate a statement version — for lineage and later staleness detection
+    (Phase 3). Order-independent; only gl_code/net_amount and
+    gl_code->ifrs_line_item pairs are hashed, not row ids."""
+    import hashlib
+
+    tb_part = sorted(
+        (ln.gl_code or "", str(_to_decimal(ln.net_amount or 0))) for ln in tb_lines
+    )
+    map_part = sorted((m.gl_code or "", m.ifrs_line_item or "") for m in mappings)
+    payload = repr((tb_part, map_part)).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def ensure_statement_version_columns(db: Session) -> None:
     """Additive schema patch — versioning/approval-lock columns on generated_statements.
 
-    Also covered by Alembic migration 040_statement_versioning for environments
-    that run migrations; this runtime patch keeps SQLite-based tests and ad-hoc
-    environments consistent without requiring a migration run.
+    SQLite only (local/dev/test convenience). On any other dialect (Postgres in
+    staging/production) this deliberately does NOT run ALTER TABLE — schema
+    changes there must go through Alembic migration 040_statement_versioning,
+    reviewed and applied by whoever owns that environment. If the columns are
+    missing on a non-SQLite database, callers will get a normal DB error
+    instead of a silent, unreviewed schema change.
     """
     global _STATEMENT_VERSION_COLS_READY
     if _STATEMENT_VERSION_COLS_READY:
@@ -402,6 +423,7 @@ def ensure_statement_version_columns(db: Session) -> None:
     from sqlalchemy import inspect, text
 
     bind = db.get_bind()
+    dialect = getattr(bind.dialect, "name", "")
     try:
         existing = {c["name"] for c in inspect(bind).get_columns("generated_statements")}
     except Exception:
@@ -410,16 +432,18 @@ def ensure_statement_version_columns(db: Session) -> None:
     if not missing:
         _STATEMENT_VERSION_COLS_READY = True
         return
-    dialect = getattr(bind.dialect, "name", "")
+    if dialect != "sqlite":
+        logger.warning(
+            "generated_statements is missing columns %s on dialect=%s — "
+            "run Alembic migration 040_statement_versioning; runtime patch is "
+            "SQLite-only and will not touch this database.",
+            sorted(missing),
+            dialect,
+        )
+        return
     for col_name, col_type in missing.items():
-        pg_type = col_type.replace("BOOLEAN", "BOOLEAN").replace("DEFAULT 0", "DEFAULT FALSE")
         try:
-            if dialect == "sqlite":
-                db.execute(text(f"ALTER TABLE generated_statements ADD COLUMN {col_name} {col_type}"))
-            else:
-                db.execute(
-                    text(f"ALTER TABLE generated_statements ADD COLUMN IF NOT EXISTS {col_name} {pg_type}")
-                )
+            db.execute(text(f"ALTER TABLE generated_statements ADD COLUMN {col_name} {col_type}"))
             db.commit()
         except Exception:
             db.rollback()
@@ -441,6 +465,33 @@ def next_statement_version(trial_balance_id: int, statement_type: str, db: Sessi
     return (current_max[0] + 1) if current_max and current_max[0] else 1
 
 
+class SeparationOfDutiesError(ValueError):
+    """Raised when the same person would both review and approve a statement."""
+
+
+def mark_statement_reviewed(statement_id: int, reviewed_by: str, db: Session) -> GeneratedStatement:
+    """Mark a statement reviewed and lock it against overwrite.
+
+    A reviewed statement is not yet "approved" (final sign-off), but per the
+    integrity requirement it must already be protected from being silently
+    deleted/overwritten by the next regeneration — not just approved ones.
+    """
+    ensure_statement_version_columns(db)
+    stmt = db.query(GeneratedStatement).filter(GeneratedStatement.id == statement_id).first()
+    if not stmt:
+        raise ValueError(f"Generated statement {statement_id} not found")
+    if stmt.is_locked:
+        raise ValueError(f"Statement {statement_id} is already locked ({stmt.status})")
+    stmt.status = "reviewed"
+    stmt.is_locked = True
+    stmt.reviewed_by = reviewed_by
+    stmt.reviewed_at = datetime.utcnow()
+    db.add(stmt)
+    db.commit()
+    db.refresh(stmt)
+    return stmt
+
+
 def approve_statement(statement_id: int, approved_by: str, db: Session) -> GeneratedStatement:
     """Mark a statement approved and lock it against future overwrite.
 
@@ -448,11 +499,18 @@ def approve_statement(statement_id: int, approved_by: str, db: Session) -> Gener
     reviewer/approver identity and timestamps and flips `is_locked`, which
     `generate_all_statements` honours by versioning forward instead of
     deleting the locked row.
+
+    Separation of duties: if the statement was reviewed by a named person,
+    that same person cannot also be the approver.
     """
     ensure_statement_version_columns(db)
     stmt = db.query(GeneratedStatement).filter(GeneratedStatement.id == statement_id).first()
     if not stmt:
         raise ValueError(f"Generated statement {statement_id} not found")
+    if stmt.reviewed_by and approved_by and stmt.reviewed_by.strip().lower() == approved_by.strip().lower():
+        raise SeparationOfDutiesError(
+            f"{approved_by!r} already reviewed statement {statement_id} and cannot also approve it"
+        )
     stmt.status = "approved"
     stmt.is_locked = True
     stmt.approved_by = approved_by
@@ -960,6 +1018,7 @@ def generate_all_statements(
     mappings = list(seen_codes.values())
 
     tb_lines = db.query(TrialBalanceLine).filter(TrialBalanceLine.trial_balance_id == trial_balance_id).all()
+    source_fingerprint = compute_source_fingerprint(tb_lines, mappings)
 
     amounts_by_code = {line.gl_code: float(line.net_amount or 0) for line in tb_lines}
 
@@ -1076,6 +1135,7 @@ def generate_all_statements(
             reviewed=False,
             version=next_statement_version(trial_balance_id, stmt_type, db),
             is_locked=False,
+            source_fingerprint=source_fingerprint,
         )
         db.add(stmt)
         db.flush()

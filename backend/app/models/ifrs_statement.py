@@ -18,6 +18,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects.sqlite import JSON as SQLiteJSON
 from sqlalchemy.orm import relationship
@@ -228,10 +229,20 @@ class GeneratedStatement(Base):
     version = Column(Integer, nullable=False, default=1)
     is_locked = Column(Boolean, nullable=False, default=False)
     superseded_at = Column(DateTime, nullable=True)
+    # SHA-256 over the trial-balance lines + confirmed GL mappings used to
+    # produce this version, for source lineage / staleness detection.
+    source_fingerprint = Column(String(64), nullable=True)
     reviewed_by = Column(String(200), nullable=True)
     reviewed_at = Column(DateTime, nullable=True)
     approved_by = Column(String(200), nullable=True)
     approved_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "trial_balance_id", "statement_type", "version",
+            name="uq_generated_statements_tb_type_version",
+        ),
+    )
 
     trial_balance = relationship("TrialBalance", back_populates="generated_statements")
     line_items = relationship(

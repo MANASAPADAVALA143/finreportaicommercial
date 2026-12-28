@@ -1158,6 +1158,9 @@ def get_single_statement(
             "approved_by": stmt.approved_by,
             "approved_at": stmt.approved_at.isoformat() if stmt.approved_at else None,
             "superseded_at": stmt.superseded_at.isoformat() if stmt.superseded_at else None,
+            "source_fingerprint": stmt.source_fingerprint,
+            "reviewed_by": stmt.reviewed_by,
+            "reviewed_at": stmt.reviewed_at.isoformat() if stmt.reviewed_at else None,
             "period_start": stmt.period_start.isoformat() if stmt.period_start else None,
             "period_end": stmt.period_end.isoformat() if stmt.period_end else None,
             "generated_at": stmt.generated_at.isoformat() if stmt.generated_at else None,
@@ -1170,17 +1173,21 @@ class StatementApproveBody(BaseModel):
     approved_by: str
 
 
-@router.post("/statements/{statement_id}/approve")
-def approve_generated_statement(
+class StatementReviewBody(BaseModel):
+    reviewed_by: str
+
+
+@router.post("/statements/{statement_id}/review")
+def review_generated_statement(
     statement_id: int,
-    body: StatementApproveBody,
+    body: StatementReviewBody,
     tenant_id: str = Depends(tenant_id_header),
     db: Session = Depends(get_db),
 ):
-    """Lock a statement as approved. Locked statements are never deleted or
-    overwritten by a later `generate-statements` run — regeneration creates a
-    new version instead. This does not recompute or alter any figures."""
-    from app.services.statement_generator import approve_statement
+    """Mark a statement reviewed and lock it against overwrite. A reviewed
+    (not-yet-approved) statement must already be protected from being
+    silently deleted/overwritten by the next regeneration."""
+    from app.services.statement_generator import mark_statement_reviewed
 
     stmt = (
         db.query(GeneratedStatement)
@@ -1190,9 +1197,48 @@ def approve_generated_statement(
     if not stmt:
         raise HTTPException(status_code=404, detail="Statement not found")
     if stmt.is_locked:
-        raise HTTPException(status_code=409, detail="Statement is already locked/approved")
+        raise HTTPException(status_code=409, detail="Statement is already locked")
 
-    updated = approve_statement(statement_id, body.approved_by, db)
+    updated = mark_statement_reviewed(statement_id, body.reviewed_by, db)
+    return {
+        "id": updated.id,
+        "status": updated.status,
+        "version": updated.version,
+        "is_locked": updated.is_locked,
+        "reviewed_by": updated.reviewed_by,
+        "reviewed_at": updated.reviewed_at.isoformat() if updated.reviewed_at else None,
+    }
+
+
+@router.post("/statements/{statement_id}/approve")
+def approve_generated_statement(
+    statement_id: int,
+    body: StatementApproveBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Lock a statement as approved. Locked statements are never deleted or
+    overwritten by a later `generate-statements` run — regeneration creates a
+    new version instead. This does not recompute or alter any figures.
+
+    Enforces separation of duties: the reviewer and the approver of the same
+    statement cannot be the same person (409)."""
+    from app.services.statement_generator import SeparationOfDutiesError, approve_statement
+
+    stmt = (
+        db.query(GeneratedStatement)
+        .filter(GeneratedStatement.id == statement_id, GeneratedStatement.tenant_id == tenant_id)
+        .first()
+    )
+    if not stmt:
+        raise HTTPException(status_code=404, detail="Statement not found")
+    if stmt.is_locked and stmt.status == "approved":
+        raise HTTPException(status_code=409, detail="Statement is already approved")
+
+    try:
+        updated = approve_statement(statement_id, body.approved_by, db)
+    except SeparationOfDutiesError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     return {
         "id": updated.id,
         "status": updated.status,

@@ -37,9 +37,25 @@ def upgrade() -> None:
     op.add_column("generated_statements", sa.Column("reviewed_at", sa.DateTime(), nullable=True))
     op.add_column("generated_statements", sa.Column("approved_by", sa.String(200), nullable=True))
     op.add_column("generated_statements", sa.Column("approved_at", sa.DateTime(), nullable=True))
+    op.add_column("generated_statements", sa.Column("source_fingerprint", sa.String(64), nullable=True))
+
+    # Concurrency guard: two simultaneous regenerations racing to create the
+    # same (trial_balance_id, statement_type, version) are resolved by the DB
+    # rejecting the second insert, instead of silently producing duplicate
+    # "version 2" rows. Callers should treat a unique-violation here as a
+    # signal to retry (re-read latest version, recompute next version).
+    op.create_unique_constraint(
+        "uq_generated_statements_tb_type_version",
+        "generated_statements",
+        ["trial_balance_id", "statement_type", "version"],
+    )
 
 
 def downgrade() -> None:
+    op.drop_constraint(
+        "uq_generated_statements_tb_type_version", "generated_statements", type_="unique"
+    )
+    op.drop_column("generated_statements", "source_fingerprint")
     op.drop_column("generated_statements", "approved_at")
     op.drop_column("generated_statements", "approved_by")
     op.drop_column("generated_statements", "reviewed_at")
