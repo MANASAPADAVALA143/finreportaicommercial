@@ -90,6 +90,24 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["ifrs-week1"], dependencies=[Depends(validate_workspace)])
 
 
+def _trigger_recalculation_for_tb(trial_balance_id: int, db: Session, reason: str) -> None:
+    """Phase 3 — fire-and-forget automatic draft recalculation after a GL
+    mapping change. Mirrors adjustment_journal_service._trigger_recalculation:
+    never raises (the mapping change itself already committed successfully),
+    and recalculate_if_stale() is already a no-op unless something is both
+    pre-existing (statements already generated for this trial balance) and
+    actually stale, so this cannot fire spuriously on every mapping edit."""
+    try:
+        from app.services.statement_generator import recalculate_if_stale
+
+        recalculate_if_stale(trial_balance_id, db, reason)
+    except Exception:
+        logger.exception(
+            "Phase 3 auto-recalculation trigger failed for trial_balance_id=%s (%s)",
+            trial_balance_id, reason,
+        )
+
+
 @router.get("/line-item-master")
 def list_line_item_master(
     statement: Optional[str] = None,
@@ -743,6 +761,7 @@ def patch_mapping(
     m.mapping_source = MappingSourceEnum.user_overridden
     db.commit()
     db.refresh(m)
+    _trigger_recalculation_for_tb(m.trial_balance_id, db, f"GL mapping {m.gl_code} changed")
     return {"id": m.id, "ok": True, "mapping": {"is_confirmed": m.is_confirmed}}
 
 
@@ -767,6 +786,8 @@ def bulk_confirm(body: BulkConfirmBody, tenant_id: str = Depends(tenant_id_heade
         m.confirmed_by = "user"
         m.locked = True
     db.commit()
+    for tb_id in {m.trial_balance_id for m in q}:
+        _trigger_recalculation_for_tb(tb_id, db, "GL mappings bulk-confirmed")
     return {"updated": len(q)}
 
 
@@ -821,6 +842,8 @@ def confirm_high_confidence(
         body.threshold,
         trial_balance_id,
     )
+    if confirmed_ids:
+        _trigger_recalculation_for_tb(trial_balance_id, db, "GL mappings confirmed (high-confidence bulk)")
     return {
         "confirmed": len(confirmed_ids),
         "skipped_blocked": skipped,

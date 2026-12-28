@@ -302,3 +302,80 @@ def test_company_isolation_recalculation_does_not_touch_other_tenants_statements
         .first().version
     )
     assert tb2_version_after == tb2_version_before, "approving an adjustment on tb1 must not recalculate tb2"
+
+
+def test_gl_mapping_change_via_patch_mapping_route_triggers_recalculation(monkeypatch):
+    """Phase 3 trigger event: "Approved GL mapping changes". patch_mapping is
+    the route a user hits to reclassify an account after statements already
+    exist; this should refresh the stale draft automatically, same as an
+    adjustment approval does."""
+    from app.api.routes.ifrs_week1 import MappingPatchBody, patch_mapping
+
+    db = _session()
+    tb = _build_tb(db)
+    _generate(tb.id, db, monkeypatch)
+    pl_before = db.query(GeneratedStatement).filter(GeneratedStatement.statement_type == IFRSStatementKind.profit_loss).first()
+    gen_at_before = pl_before.generated_at
+
+    sales_mapping = db.query(GLMapping).filter(GLMapping.gl_code == "4000").first()
+    patch_mapping(
+        sales_mapping.id,
+        MappingPatchBody(ifrs_line_item="Other income"),
+        "co-1",
+        db,
+    )
+
+    status = recalculation_status(tb.id, db)
+    assert status["profit_loss"]["status"] == "up_to_date", "recalculation should have fired automatically"
+    pl_after = db.query(GeneratedStatement).filter(GeneratedStatement.statement_type == IFRSStatementKind.profit_loss).first()
+    assert pl_after.generated_at > gen_at_before
+    line_items = {
+        li.ifrs_line_item
+        for li in db.query(StatementLineItem).filter(StatementLineItem.statement_id == pl_after.id)
+        if li.amount
+    }
+    assert "Other income" in line_items, "the reclassified account should now show under its new line item"
+
+
+def test_gl_mapping_patch_before_any_statement_exists_is_a_no_op(monkeypatch):
+    db = _session()
+    tb = _build_tb(db)
+    from app.api.routes.ifrs_week1 import MappingPatchBody, patch_mapping
+
+    sales_mapping = db.query(GLMapping).filter(GLMapping.gl_code == "4000").first()
+    patch_mapping(sales_mapping.id, MappingPatchBody(ifrs_line_item="Other income"), "co-1", db)
+    assert db.query(GeneratedStatement).count() == 0
+
+
+def test_confirm_high_confidence_route_triggers_recalculation(monkeypatch):
+    from app.api.routes.ifrs_week1 import ConfirmHighConfidenceBody, confirm_high_confidence
+
+    db = _session()
+    tb = _build_tb(db)
+    _generate(tb.id, db, monkeypatch)
+
+    # A brand-new, previously-unconfirmed AI-suggested mapping for an account
+    # not yet on the trial balance's mapped set.
+    ln = TrialBalanceLine(
+        trial_balance_id=tb.id, tenant_id="co-1", gl_code="5000", gl_description="Other income",
+        debit_amount=0, credit_amount=50, net_amount=-50, account_type=AccountTypeEnum.revenue,
+    )
+    db.add(ln)
+    db.flush()
+    db.add(GLMapping(
+        tenant_id="co-1", trial_balance_id=tb.id, trial_balance_line_id=ln.id, gl_code="5000",
+        gl_description="Other income", ifrs_statement=IFRSStatementKind.profit_loss,
+        ifrs_line_item="Other income", ifrs_section="Revenue",
+        mapping_source=MappingSourceEnum.ai_suggested, ai_confidence_score=0.95,
+        is_confirmed=False, locked=False, validator_checked=True, validator_passed=True,
+    ))
+    db.commit()
+
+    pl_before = db.query(GeneratedStatement).filter(GeneratedStatement.statement_type == IFRSStatementKind.profit_loss).first()
+    gen_at_before = pl_before.generated_at
+
+    result = confirm_high_confidence(tb.id, ConfirmHighConfidenceBody(threshold=0.85), "co-1", db)
+    assert result["confirmed"] == 1
+
+    pl_after = db.query(GeneratedStatement).filter(GeneratedStatement.statement_type == IFRSStatementKind.profit_loss).first()
+    assert pl_after.generated_at > gen_at_before, "confirming a new mapping should have triggered a recalculation"
