@@ -5,6 +5,7 @@ import TrialBalanceUpload from "../../components/ifrs/TrialBalanceUpload";
 import GLMappingReview from "../../components/ifrs/GLMappingReview";
 import StatementViewer from "../../components/ifrs/StatementViewer";
 import DisclosureNotesPage from "../../components/ifrs/DisclosureNotesPage";
+import AdjustmentsPanel from "../../components/ifrs/AdjustmentsPanel";
 import {
   GeneratedStatementPayload,
   ifrsService,
@@ -14,12 +15,13 @@ import {
   BalanceCheck,
   CashFlowRecon,
   SoceCheck,
+  StatementVersionInfo,
 } from "../../services/ifrs.service";
 import { formatApiError } from "../../utils/apiError";
 import { validateFS, type FSValidationResult } from "../../services/fsValidation.service";
 import { useSyncIfrsTenant } from "../../hooks/useSyncIfrsTenant";
 
-const steps = ["Upload", "Map GL", "Review", "Generate", "Disclosures"] as const;
+const steps = ["Upload", "Map GL", "Review", "Adjustments", "Generate", "Disclosures"] as const;
 
 export default function IFRSStatementPage() {
   const tenantId = useSyncIfrsTenant();
@@ -57,6 +59,8 @@ export default function IFRSStatementPage() {
   const [balanceCheck, setBalanceCheck] = useState<BalanceCheck | null>(null);
   const [cashRecon, setCashRecon] = useState<CashFlowRecon | null>(null);
   const [soceCheck, setSoceCheck] = useState<SoceCheck | null>(null);
+  const [hasApprovedAdjustments, setHasApprovedAdjustments] = useState(false);
+  const [statementVersions, setStatementVersions] = useState<Record<string, StatementVersionInfo>>({});
   /** Require an explicit harness payload with ready_to_generate true (null harness = not loaded / not ready). */
   const harnessAllowsGenerate = harness?.ready_to_generate === true;
   const canGenerateStatements =
@@ -115,8 +119,35 @@ export default function IFRSStatementPage() {
       if (data.cash_flow_reconciliation) setCashRecon(data.cash_flow_reconciliation);
       if (data.soce_check) setSoceCheck(data.soce_check);
       if (data.prior_trial_balance_id) setPriorTbId(data.prior_trial_balance_id);
+
+      const entries = Object.entries(data.statements || {});
+      const versionPairs = await Promise.all(
+        entries.map(async ([type, s]) => {
+          try {
+            const detail = await ifrsService.getSingleStatement(s.statement_id);
+            return [type, detail.statement] as const;
+          } catch {
+            return null;
+          }
+        })
+      );
+      const versions: Record<string, StatementVersionInfo> = {};
+      for (const pair of versionPairs) {
+        if (pair) versions[pair[0]] = pair[1];
+      }
+      setStatementVersions(versions);
     } catch (e: unknown) {
       toast.error(formatApiError(e) || "Failed to load statements");
+    }
+  };
+
+  const refreshAdjustmentStatus = async () => {
+    if (!tbId) return;
+    try {
+      const data = await ifrsService.getAdjustmentJournals(tbId);
+      setHasApprovedAdjustments(data.journals.some((j) => j.status === "approved" && !j.is_reversed));
+    } catch {
+      /* non-blocking */
     }
   };
 
@@ -130,6 +161,12 @@ export default function IFRSStatementPage() {
   useEffect(() => {
     if (step !== "Generate" || !tbId) return;
     void refreshStatements();
+    void refreshAdjustmentStatus();
+  }, [step, tbId]);
+
+  useEffect(() => {
+    if (step !== "Adjustments" || !tbId) return;
+    void refreshAdjustmentStatus();
   }, [step, tbId]);
 
   useEffect(() => {
@@ -424,8 +461,29 @@ export default function IFRSStatementPage() {
           </div>
         )}
 
+        {step === "Adjustments" && tbId && (
+          <div className="space-y-4">
+            <div className="rounded-lg border border-indigo-100 bg-indigo-50/70 p-3 text-sm text-slate-700">
+              Create, submit, approve and reverse adjustment journals against this trial balance, then review the
+              Adjusted Trial Balance before generating statements.
+            </div>
+            <AdjustmentsPanel trialBalanceId={tbId} />
+          </div>
+        )}
+
         {step === "Generate" && (
           <div className="space-y-4">
+            <div
+              className={`rounded-lg border px-4 py-3 text-sm font-medium ${
+                hasApprovedAdjustments
+                  ? "border-violet-200 bg-violet-50 text-violet-900"
+                  : "border-slate-200 bg-slate-50 text-slate-700"
+              }`}
+            >
+              {hasApprovedAdjustments
+                ? "Generating from the Adjusted Trial Balance — approved adjustment journals are included in these figures."
+                : "Generating from the original Trial Balance — no approved adjustment journals yet for this period."}
+            </div>
             {ifrsAdjBanner && (
               <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900">
                 {ifrsAdjBanner}
@@ -456,6 +514,16 @@ export default function IFRSStatementPage() {
                   ? `Closing cash AED ${cashRecon.closing_cash.toLocaleString(undefined, { minimumFractionDigits: 2 })} ties to Balance Sheet cash AED ${cashRecon.balance_sheet_cash.toLocaleString(undefined, { minimumFractionDigits: 2 })} ✅`
                   : `Closing cash AED ${cashRecon.closing_cash.toLocaleString(undefined, { minimumFractionDigits: 2 })} — Balance Sheet shows AED ${cashRecon.balance_sheet_cash.toLocaleString(undefined, { minimumFractionDigits: 2 })} — Difference AED ${cashRecon.difference.toLocaleString(undefined, { minimumFractionDigits: 2 })} ⚠️`}
                 {cashRecon.note && <p className="mt-1 text-xs font-normal">{cashRecon.note}</p>}
+              </div>
+            )}
+            {cashRecon?.limitations && cashRecon.limitations.length > 0 && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+                <p className="font-semibold">⚠ Cash Flow Statement limitations</p>
+                <ul className="mt-1 list-disc space-y-1 pl-5 text-xs">
+                  {cashRecon.limitations.map((l, i) => (
+                    <li key={i}>{l}</li>
+                  ))}
+                </ul>
               </div>
             )}
             {soceCheck?.opening_note && (
@@ -489,6 +557,32 @@ export default function IFRSStatementPage() {
                 </button>
               </div>
             </div>
+            {Object.keys(statementVersions).length > 0 && (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {Object.entries(statementVersions).map(([type, v]) => (
+                  <div
+                    key={type}
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      v.is_locked ? "border-emerald-200 bg-emerald-50" : "border-slate-200 bg-slate-50"
+                    }`}
+                  >
+                    <p className="font-semibold text-slate-800">{type.replace(/_/g, " ")}</p>
+                    <p className="mt-0.5 text-slate-600">
+                      v{v.version} ·{" "}
+                      {v.is_locked ? (
+                        <span className="font-semibold text-emerald-800">
+                          {v.status === "approved" ? "Approved & locked" : "Reviewed & locked"}
+                        </span>
+                      ) : (
+                        <span className="font-semibold text-slate-600">Draft (editable)</span>
+                      )}
+                    </p>
+                    {v.reviewed_by && <p className="text-[11px] text-slate-500">Reviewed by {v.reviewed_by}</p>}
+                    {v.approved_by && <p className="text-[11px] text-slate-500">Approved by {v.approved_by}</p>}
+                  </div>
+                ))}
+              </div>
+            )}
             <StatementViewer statements={statements} tbId={tbId ?? undefined} />
 
             {hasProfitLossStatement && (

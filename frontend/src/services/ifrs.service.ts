@@ -53,6 +53,96 @@ export type CashFlowRecon = {
   net_movement?: number;
   has_prior_period?: boolean;
   note?: string | null;
+  limitations?: string[];
+};
+
+export type AdjustmentCategory =
+  | "accrual"
+  | "prepayment"
+  | "provision"
+  | "depreciation"
+  | "amortisation"
+  | "reclassification"
+  | "error_correction"
+  | "tax"
+  | "fx"
+  | "other";
+
+export type AdjustmentStatus = "draft" | "submitted" | "approved" | "rejected" | "reversed";
+
+export type AdjustmentJournalLine = {
+  gl_code: string;
+  debit_amount: number;
+  credit_amount: number;
+  ifrs_line_item: string | null;
+};
+
+export type AdjustmentJournalLineInput = {
+  gl_code: string;
+  debit_amount?: number;
+  credit_amount?: number;
+  gl_description?: string | null;
+  ifrs_statement?: string | null;
+  ifrs_line_item?: string | null;
+  ifrs_section?: string | null;
+};
+
+export type AdjustmentJournal = {
+  id: number;
+  trial_balance_id: number;
+  reference: string;
+  category: AdjustmentCategory;
+  description: string;
+  status: AdjustmentStatus;
+  prepared_by: string;
+  submitted_by: string | null;
+  approved_by: string | null;
+  rejected_by: string | null;
+  rejection_reason: string | null;
+  reversed_by: string | null;
+  is_reversed: boolean;
+  reversal_of_id: number | null;
+  lines: AdjustmentJournalLine[];
+};
+
+export type AdjustedTrialBalanceRow = {
+  account_code: string;
+  account_description: string | null;
+  ifrs_line_item: string | null;
+  original_debit: number;
+  original_credit: number;
+  adjustment_debit: number;
+  adjustment_credit: number;
+  adjusted_debit: number;
+  adjusted_credit: number;
+};
+
+export type AdjustedTrialBalanceTotals = {
+  original_debit: number;
+  original_credit: number;
+  adjustment_debit: number;
+  adjustment_credit: number;
+  adjusted_debit: number;
+  adjusted_credit: number;
+};
+
+export type AdjustedTrialBalance = {
+  rows: AdjustedTrialBalanceRow[];
+  totals: AdjustedTrialBalanceTotals;
+};
+
+export type AdjustedTbJournalLine = {
+  journal_id: number;
+  reference: string;
+  category: string;
+  description: string;
+  status: string;
+  is_reversed: boolean;
+  reversal_of_id: number | null;
+  approved_by: string | null;
+  approved_at: string | null;
+  debit_amount: number;
+  credit_amount: number;
 };
 
 export type SoceCheck = {
@@ -143,6 +233,25 @@ export type GeneratedStatementPayload = {
   period_end?: string | null;
   generated_at?: string | null;
   line_items: StatementLineItem[];
+};
+
+export type StatementVersionInfo = {
+  id: number;
+  trial_balance_id: number;
+  statement_type: string;
+  currency: string;
+  status: string;
+  version: number;
+  is_locked: boolean;
+  approved_by: string | null;
+  approved_at: string | null;
+  superseded_at: string | null;
+  source_fingerprint: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  period_start: string | null;
+  period_end: string | null;
+  generated_at: string | null;
 };
 
 export const ifrsService = {
@@ -324,7 +433,39 @@ export const ifrsService = {
 
   async getSingleStatement(statementId: number) {
     const { data } = await axios.get(`${BASE_URL}/statements/${statementId}`, { headers: headers() });
-    return data;
+    return data as { statement: StatementVersionInfo; sections: Record<string, unknown[]> };
+  },
+
+  async reviewStatement(statementId: number, reviewedBy: string) {
+    const { data } = await axios.post(
+      `${BASE_URL}/statements/${statementId}/review`,
+      { reviewed_by: reviewedBy },
+      { headers: headers() }
+    );
+    return data as {
+      id: number;
+      status: string;
+      version: number;
+      is_locked: boolean;
+      reviewed_by: string | null;
+      reviewed_at: string | null;
+    };
+  },
+
+  async approveStatement(statementId: number, approvedBy: string) {
+    const { data } = await axios.post(
+      `${BASE_URL}/statements/${statementId}/approve`,
+      { approved_by: approvedBy },
+      { headers: headers() }
+    );
+    return data as {
+      id: number;
+      status: string;
+      version: number;
+      is_locked: boolean;
+      approved_by: string | null;
+      approved_at: string | null;
+    };
   },
 
   async updateLineItem(lineId: number, amount: number) {
@@ -533,6 +674,105 @@ export const ifrsService = {
     const a = document.createElement("a");
     a.href = url;
     a.download = `IFRS_Statements_${tbId}.${format === "excel" ? "xlsx" : format === "word" ? "docx" : "pdf"}`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  },
+
+  // ── Phase 2: Adjustment journals + Adjusted Trial Balance ──────────────────
+
+  async createAdjustmentJournal(
+    tbId: number,
+    payload: {
+      reference: string;
+      category: AdjustmentCategory;
+      description: string;
+      prepared_by: string;
+      lines: AdjustmentJournalLineInput[];
+      company_id?: string | null;
+      rationale?: string | null;
+      supporting_evidence?: string | null;
+      currency?: string;
+      idempotency_key?: string | null;
+    }
+  ) {
+    const { data } = await axios.post(
+      `${BASE_URL}/trial-balance/${tbId}/adjustments`,
+      payload,
+      { headers: headers() }
+    );
+    return data as AdjustmentJournal;
+  },
+
+  async getAdjustmentJournals(tbId: number) {
+    const { data } = await axios.get(`${BASE_URL}/trial-balance/${tbId}/adjustments`, { headers: headers() });
+    return data as { journals: AdjustmentJournal[] };
+  },
+
+  async submitAdjustmentJournal(journalId: number, submittedBy: string) {
+    const { data } = await axios.post(
+      `${BASE_URL}/adjustments/${journalId}/submit`,
+      { submitted_by: submittedBy },
+      { headers: headers() }
+    );
+    return data as AdjustmentJournal;
+  },
+
+  async approveAdjustmentJournal(journalId: number, approvedBy: string) {
+    const { data } = await axios.post(
+      `${BASE_URL}/adjustments/${journalId}/approve`,
+      { approved_by: approvedBy },
+      { headers: headers() }
+    );
+    return data as AdjustmentJournal;
+  },
+
+  async rejectAdjustmentJournal(journalId: number, rejectedBy: string, reason: string) {
+    const { data } = await axios.post(
+      `${BASE_URL}/adjustments/${journalId}/reject`,
+      { rejected_by: rejectedBy, reason },
+      { headers: headers() }
+    );
+    return data as AdjustmentJournal;
+  },
+
+  async reverseAdjustmentJournal(journalId: number, reversedBy: string, reference: string) {
+    const { data } = await axios.post(
+      `${BASE_URL}/adjustments/${journalId}/reverse`,
+      { reversed_by: reversedBy, reference },
+      { headers: headers() }
+    );
+    return data as AdjustmentJournal;
+  },
+
+  async getAdjustedTrialBalance(tbId: number) {
+    const { data } = await axios.get(`${BASE_URL}/trial-balance/${tbId}/adjusted-trial-balance`, {
+      headers: headers(),
+    });
+    return data as AdjustedTrialBalance;
+  },
+
+  async getAdjustedTbDrilldown(tbId: number, glCode: string) {
+    const { data } = await axios.get(
+      `${BASE_URL}/trial-balance/${tbId}/adjusted-trial-balance/${encodeURIComponent(glCode)}/journal-lines`,
+      { headers: headers() }
+    );
+    return data as { gl_code: string; journal_lines: AdjustedTbJournalLine[] };
+  },
+
+  async downloadAdjustedTrialBalanceExcel(tbId: number): Promise<void> {
+    const res = await axios.get(`${BASE_URL}/trial-balance/${tbId}/adjusted-trial-balance/export/xlsx`, {
+      headers: headers(),
+      responseType: "blob",
+    });
+    const blob = new Blob([res.data], {
+      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `adjusted-trial-balance-${tbId}.xlsx`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
