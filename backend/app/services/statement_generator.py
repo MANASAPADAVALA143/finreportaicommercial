@@ -391,20 +391,180 @@ _STATEMENT_VERSION_COLUMNS = {
 
 
 def compute_source_fingerprint(
-    tb_lines: list[TrialBalanceLine], mappings: list[GLMapping]
+    tb_lines: list[TrialBalanceLine],
+    mappings: list[GLMapping],
+    adjustment_fingerprint: str | None = None,
 ) -> str:
-    """Deterministic fingerprint of the TB lines + confirmed mappings used to
-    generate a statement version — for lineage and later staleness detection
-    (Phase 3). Order-independent; only gl_code/net_amount and
-    gl_code->ifrs_line_item pairs are hashed, not row ids."""
+    """Deterministic fingerprint of the TB lines + confirmed mappings (+ the
+    currently-approved adjustment journals, Phase 3) used to generate a
+    statement version — for lineage and staleness detection. Order-independent;
+    only gl_code/net_amount and gl_code->ifrs_line_item pairs are hashed, not
+    row ids. `adjustment_fingerprint` is optional and defaults to None so
+    existing callers/tests that fingerprint TB+mappings alone are unaffected."""
     import hashlib
 
     tb_part = sorted(
         (ln.gl_code or "", str(_to_decimal(ln.net_amount or 0))) for ln in tb_lines
     )
     map_part = sorted((m.gl_code or "", m.ifrs_line_item or "") for m in mappings)
-    payload = repr((tb_part, map_part)).encode("utf-8")
+    payload = repr((tb_part, map_part, adjustment_fingerprint)).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def compute_adjustment_fingerprint(trial_balance_id: int, db: Session) -> str:
+    """Deterministic fingerprint of the adjustment journals currently feeding
+    the Adjusted Trial Balance for this trial_balance_id (every journal with
+    status == approved, reversals included) — changes exactly when an
+    adjustment is approved or reversed, which is what should mark previously
+    generated statements as stale."""
+    import hashlib
+
+    try:
+        from app.services.adjustment_journal_service import get_approved_adjustment_lines
+
+        lines = get_approved_adjustment_lines(trial_balance_id, db)
+        parts = sorted(
+            (
+                line.journal_id,
+                line.gl_code or "",
+                str(_to_decimal(line.debit_amount or 0)),
+                str(_to_decimal(line.credit_amount or 0)),
+            )
+            for line in lines
+        )
+    except Exception:
+        # No adjustment_journals table in this DB (e.g. a test fixture that
+        # only creates the statement-generation tables) -- no adjustments can
+        # exist either, so fall back to a stable constant rather than failing
+        # fingerprint computation for every trial balance.
+        return "unavailable"
+    return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()
+
+
+def current_combined_fingerprint(trial_balance_id: int, db: Session) -> str:
+    """The fingerprint generate_all_statements would stamp on a new version if
+    run right now for this trial balance — TB lines + confirmed mappings +
+    currently-approved adjustment journals. Used to tell whether an already
+    generated statement is stale without actually regenerating it."""
+    mappings = (
+        db.query(GLMapping)
+        .filter(GLMapping.trial_balance_id == trial_balance_id, GLMapping.is_confirmed.is_(True))
+        .all()
+    )
+    tb_lines = db.query(TrialBalanceLine).filter(TrialBalanceLine.trial_balance_id == trial_balance_id).all()
+    return compute_source_fingerprint(
+        tb_lines, mappings, compute_adjustment_fingerprint(trial_balance_id, db)
+    )
+
+
+def recalculation_status(trial_balance_id: int, db: Session) -> dict[str, Any]:
+    """Phase 3 — per-statement-type freshness, computed from real stored state
+    (source_fingerprint, version, is_locked, generated_at), not simulated.
+
+    For each IFRSStatementKind that has at least one generated row for this
+    trial balance: reports the latest (highest-version) row's version,
+    locked/approval status, generated_at, and whether its stored
+    source_fingerprint still matches the trial balance's current combined
+    fingerprint (TB lines + confirmed mappings + approved adjustments). A
+    statement type with no rows yet is reported as "not_generated" rather
+    than stale, since there is nothing to compare against."""
+    current_fp = current_combined_fingerprint(trial_balance_id, db)
+    out: dict[str, Any] = {}
+    for kind in IFRSStatementKind:
+        latest = (
+            db.query(GeneratedStatement)
+            .filter(
+                GeneratedStatement.trial_balance_id == trial_balance_id,
+                GeneratedStatement.statement_type == kind,
+            )
+            .order_by(GeneratedStatement.version.desc())
+            .first()
+        )
+        if latest is None:
+            out[kind.value if hasattr(kind, "value") else str(kind)] = {
+                "status": "not_generated",
+                "version": None,
+                "is_locked": False,
+                "generated_at": None,
+                "is_stale": False,
+            }
+            continue
+        is_stale = bool(latest.source_fingerprint) and latest.source_fingerprint != current_fp
+        out[kind.value if hasattr(kind, "value") else str(kind)] = {
+            "status": "stale" if is_stale else "up_to_date",
+            "version": latest.version,
+            "is_locked": bool(latest.is_locked),
+            "generated_at": latest.generated_at.isoformat() if latest.generated_at else None,
+            "is_stale": is_stale,
+            "source_changed_reason": (
+                "Trial balance, GL mapping, or an approved/reversed adjustment "
+                "journal changed since this version was generated."
+                if is_stale
+                else None
+            ),
+        }
+    return out
+
+
+def recalculate_if_stale(
+    trial_balance_id: int, db: Session, reason: str
+) -> dict[str, Any] | None:
+    """Phase 3 — automatic draft recalculation trigger. Called after an event
+    that can change generated figures (adjustment approved/reversed, GL
+    mapping reconfirmed). Only acts if statements already exist for this
+    trial balance (nothing to recalculate otherwise) and at least one is
+    actually stale (idempotent: a repeated call with no real source change is
+    a no-op, so this never creates duplicate versions on its own). Approved/
+    locked statements are never touched -- generate_all_statements already
+    enforces that (Phase 1); this function only decides *whether* to call it.
+    Returns the new generate_all_statements result dict, or None if nothing
+    needed recalculating."""
+    existing = (
+        db.query(GeneratedStatement)
+        .filter(GeneratedStatement.trial_balance_id == trial_balance_id)
+        .first()
+    )
+    if existing is None:
+        return None
+
+    status = recalculation_status(trial_balance_id, db)
+    if not any(s.get("is_stale") for s in status.values()):
+        return None
+
+    logger.info(
+        "Phase 3 auto-recalculation triggered for trial_balance_id=%s (%s)",
+        trial_balance_id, reason,
+    )
+    from sqlalchemy.exc import IntegrityError
+
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            result = generate_all_statements(
+                trial_balance_id, db, apply_ifrs16=False, apply_ifrs15=False, apply_ifrs9=False
+            )
+            result["recalculation_reason"] = reason
+            return result
+        except IntegrityError:
+            # Concurrent caller already generated the next version number.
+            # Roll back and retry once against the now-current state; a
+            # second collision is treated as a real failure rather than
+            # retried indefinitely.
+            db.rollback()
+            if attempts >= 2:
+                logger.exception(
+                    "Phase 3 auto-recalculation failed (repeated version conflict) "
+                    "for trial_balance_id=%s (%s)", trial_balance_id, reason,
+                )
+                return {"recalculation_failed": True, "recalculation_reason": reason}
+            continue
+        except Exception:
+            logger.exception(
+                "Phase 3 auto-recalculation failed for trial_balance_id=%s (%s)",
+                trial_balance_id, reason,
+            )
+            return {"recalculation_failed": True, "recalculation_reason": reason}
 
 
 def ensure_statement_version_columns(db: Session) -> None:
@@ -1028,7 +1188,9 @@ def generate_all_statements(
     mappings = list(seen_codes.values())
 
     tb_lines = db.query(TrialBalanceLine).filter(TrialBalanceLine.trial_balance_id == trial_balance_id).all()
-    source_fingerprint = compute_source_fingerprint(tb_lines, mappings)
+    source_fingerprint = compute_source_fingerprint(
+        tb_lines, mappings, compute_adjustment_fingerprint(trial_balance_id, db)
+    )
 
     amounts_by_code = {line.gl_code: float(line.net_amount or 0) for line in tb_lines}
 

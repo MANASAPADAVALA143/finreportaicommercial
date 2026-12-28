@@ -44,6 +44,15 @@ export type BalanceCheck = {
   gap_section?: string | null;
 };
 
+export type RecalculationStatusEntry = {
+  status: "up_to_date" | "stale" | "not_generated";
+  version: number | null;
+  is_locked: boolean;
+  generated_at: string | null;
+  is_stale: boolean;
+  source_changed_reason?: string | null;
+};
+
 export type CashFlowRecon = {
   closing_cash: number;
   balance_sheet_cash: number;
@@ -428,7 +437,25 @@ export const ifrsService = {
       cash_flow_reconciliation?: CashFlowRecon;
       soce_check?: SoceCheck;
       prior_trial_balance_id?: number | null;
+      recalculation_status?: Record<string, RecalculationStatusEntry>;
     };
+  },
+
+  async getRecalculationStatus(tbId: number) {
+    const { data } = await axios.get(
+      `${BASE_URL}/trial-balance/${tbId}/recalculation-status`,
+      { headers: headers() }
+    );
+    return data as { trial_balance_id: number; statements: Record<string, RecalculationStatusEntry> };
+  },
+
+  async triggerRecalculation(tbId: number) {
+    const { data } = await axios.post(
+      `${BASE_URL}/trial-balance/${tbId}/recalculate`,
+      {},
+      { headers: headers() }
+    );
+    return data as { recalculated: boolean; reason?: string } & Record<string, unknown>;
   },
 
   async getSingleStatement(statementId: number) {

@@ -16,6 +16,7 @@ completely independent of this overlay: the two are summed, not merged.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -31,6 +32,8 @@ from app.models.adjustment_journal import (
 from app.models.ifrs_statement import GLMapping, TrialBalance, TrialBalanceLine
 from app.services.ifrs_module_bridge import ADJ_PREFIXES as _RESERVED_MODULE_PREFIXES
 from app.services.statement_generator import STATEMENT_STRUCTURE, _to_decimal
+
+logger = logging.getLogger(__name__)
 
 _BALANCE_TOLERANCE = Decimal("0.01")
 
@@ -240,6 +243,7 @@ def approve_journal(journal_id: int, approved_by: str, db: Session) -> Adjustmen
     db.add(journal)
     db.commit()
     db.refresh(journal)
+    _trigger_recalculation(journal.trial_balance_id, db, f"Adjustment journal {journal.reference} approved")
     return journal
 
 
@@ -314,7 +318,25 @@ def reverse_journal(
     db.add(original)
     db.commit()
     db.refresh(reversal)
+    _trigger_recalculation(original.trial_balance_id, db, f"Adjustment journal {original.reference} reversed")
     return reversal
+
+
+def _trigger_recalculation(trial_balance_id: int, db: Session, reason: str) -> None:
+    """Phase 3 — fire-and-forget automatic draft recalculation after an
+    approval/reversal event. Never raises: a recalculation failure must not
+    fail the approve/reverse action itself (that action already committed
+    successfully); it is surfaced instead via recalculation_status()'s
+    "stale" flag, which stays true until a later successful recalculation."""
+    try:
+        from app.services.statement_generator import recalculate_if_stale
+
+        recalculate_if_stale(trial_balance_id, db, reason)
+    except Exception:
+        logger.exception(
+            "Phase 3 auto-recalculation trigger failed for trial_balance_id=%s (%s)",
+            trial_balance_id, reason,
+        )
 
 
 def get_approved_adjustment_lines(

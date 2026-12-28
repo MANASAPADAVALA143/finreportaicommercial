@@ -1124,12 +1124,59 @@ def get_statements_for_trial_balance(
         .filter(TrialBalance.id == trial_balance_id, TrialBalance.tenant_id == tenant_id)
         .first()
     )
+    from app.services.statement_generator import recalculation_status
+
+    freshness = recalculation_status(trial_balance_id, db)
+    for stmt_type, info in grouped.items():
+        info["freshness"] = freshness.get(stmt_type)
+
     return {
         "trial_balance_id": trial_balance_id,
         "statements": grouped,
         "prior_trial_balance_id": getattr(tb_row, "prior_trial_balance_id", None) if tb_row else None,
+        "recalculation_status": freshness,
         **integrity,
     }
+
+
+@router.get("/trial-balance/{trial_balance_id}/recalculation-status")
+def get_recalculation_status(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 3 — real, computed freshness per statement type: whether the
+    latest generated version still matches the trial balance's current
+    combined source fingerprint (TB lines + confirmed mappings + approved
+    adjustments), its version/lock status, and when it was last generated.
+    Nothing here is simulated; it is read straight off generated_statements
+    plus a live fingerprint comparison."""
+    from app.services.statement_generator import recalculation_status
+
+    return {
+        "trial_balance_id": trial_balance_id,
+        "statements": recalculation_status(trial_balance_id, db),
+    }
+
+
+@router.post("/trial-balance/{trial_balance_id}/recalculate")
+def trigger_manual_recalculation(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 3 — manual retry: force a recalculation check now (used by the
+    frontend's "Recalculate" / retry button after a failure, or if a user
+    doesn't want to wait for the automatic trigger). Still a no-op if nothing
+    is actually stale, and still never touches a locked/approved statement."""
+    from app.services.statement_generator import recalculate_if_stale
+
+    result = recalculate_if_stale(trial_balance_id, db, "Manual recalculation requested")
+    if result is None:
+        return {"recalculated": False, "reason": "Nothing is stale; no statements regenerated."}
+    if result.get("recalculation_failed"):
+        raise HTTPException(status_code=500, detail="Recalculation failed; see server logs.")
+    return {"recalculated": True, **result}
 
 
 @router.get("/statements/{statement_id}")

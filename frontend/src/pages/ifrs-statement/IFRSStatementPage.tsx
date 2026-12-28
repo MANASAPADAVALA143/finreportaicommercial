@@ -16,6 +16,7 @@ import {
   CashFlowRecon,
   SoceCheck,
   StatementVersionInfo,
+  RecalculationStatusEntry,
 } from "../../services/ifrs.service";
 import { formatApiError } from "../../utils/apiError";
 import { validateFS, type FSValidationResult } from "../../services/fsValidation.service";
@@ -61,6 +62,8 @@ export default function IFRSStatementPage() {
   const [soceCheck, setSoceCheck] = useState<SoceCheck | null>(null);
   const [hasApprovedAdjustments, setHasApprovedAdjustments] = useState(false);
   const [statementVersions, setStatementVersions] = useState<Record<string, StatementVersionInfo>>({});
+  const [recalcStatus, setRecalcStatus] = useState<Record<string, RecalculationStatusEntry>>({});
+  const [recalculating, setRecalculating] = useState(false);
   /** Require an explicit harness payload with ready_to_generate true (null harness = not loaded / not ready). */
   const harnessAllowsGenerate = harness?.ready_to_generate === true;
   const canGenerateStatements =
@@ -119,6 +122,7 @@ export default function IFRSStatementPage() {
       if (data.cash_flow_reconciliation) setCashRecon(data.cash_flow_reconciliation);
       if (data.soce_check) setSoceCheck(data.soce_check);
       if (data.prior_trial_balance_id) setPriorTbId(data.prior_trial_balance_id);
+      if (data.recalculation_status) setRecalcStatus(data.recalculation_status);
 
       const entries = Object.entries(data.statements || {});
       const versionPairs = await Promise.all(
@@ -192,6 +196,26 @@ export default function IFRSStatementPage() {
       toast.error(formatApiError(e) || "Export failed");
     } finally {
       setExporting(false);
+    }
+  };
+
+  const anyStatementStale = Object.values(recalcStatus).some((s) => s.is_stale);
+
+  const runRecalculate = async () => {
+    if (!tbId) return;
+    setRecalculating(true);
+    try {
+      const result = await ifrsService.triggerRecalculation(tbId);
+      if (result.recalculated) {
+        toast.success("Statements recalculated");
+      } else {
+        toast(result.reason || "Nothing to recalculate", { icon: "ℹ️" });
+      }
+      await refreshStatements();
+    } catch (e: unknown) {
+      toast.error(formatApiError(e) || "Recalculation failed");
+    } finally {
+      setRecalculating(false);
     }
   };
 
@@ -484,6 +508,45 @@ export default function IFRSStatementPage() {
                 ? "Generating from the Adjusted Trial Balance — approved adjustment journals are included in these figures."
                 : "Generating from the original Trial Balance — no approved adjustment journals yet for this period."}
             </div>
+            {Object.keys(recalcStatus).length > 0 && (
+              <div
+                className={`rounded-lg border px-4 py-3 text-sm ${
+                  anyStatementStale
+                    ? "border-amber-300 bg-amber-50 text-amber-950"
+                    : "border-emerald-200 bg-emerald-50 text-emerald-900"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <span className="font-semibold">
+                    {anyStatementStale
+                      ? "⏳ Source data changed since last generation — statements are stale"
+                      : "✅ Statements are up to date"}
+                  </span>
+                  {anyStatementStale && (
+                    <button
+                      onClick={() => void runRecalculate()}
+                      disabled={recalculating}
+                      className="rounded-md bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                    >
+                      {recalculating ? "Recalculating..." : "Recalculate now"}
+                    </button>
+                  )}
+                </div>
+                {anyStatementStale && (
+                  <ul className="mt-2 list-disc pl-5 text-xs">
+                    {Object.entries(recalcStatus)
+                      .filter(([, s]) => s.is_stale)
+                      .map(([type, s]) => (
+                        <li key={type}>
+                          {type.replace(/_/g, " ")} — v{s.version}
+                          {s.generated_at ? `, last calculated ${new Date(s.generated_at).toLocaleString()}` : ""}
+                          {s.source_changed_reason ? `: ${s.source_changed_reason}` : ""}
+                        </li>
+                      ))}
+                  </ul>
+                )}
+              </div>
+            )}
             {ifrsAdjBanner && (
               <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900">
                 {ifrsAdjBanner}
