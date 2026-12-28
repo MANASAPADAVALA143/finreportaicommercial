@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import date, datetime
 from typing import Any
 
@@ -10,7 +11,9 @@ from sqlalchemy.orm import Session
 from app.models.uae_accounting_full import UAESalesInvoice
 from app.services.notification_service import send_notification
 
-PAYMENT_LINK_BASE = "https://pay.example.com/invoices"
+# The same (or a lower) reminder is not repeated within this many days; an escalation always goes out.
+REMINDER_INTERVAL_DAYS = 7
+OVERDUE_STATUSES = ("sent", "posted", "overdue", "partial")
 
 
 def _f(v: Any) -> float:
@@ -30,8 +33,18 @@ def dunning_level(days_overdue: int) -> int:
     return 4
 
 
-def _payment_link(invoice_number: str) -> str:
-    return f"{PAYMENT_LINK_BASE}/{invoice_number}"
+def _pay_line(invoice_number: str) -> str:
+    """How to pay: the configured payment page, or the bank details on the invoice when there is none."""
+    base = os.getenv("AR_PAYMENT_LINK_BASE", "").strip().rstrip("/")
+    if base:
+        return f"Please pay using this link: {base}/{invoice_number}"
+    return "Please pay to the bank account shown on the invoice."
+
+
+def recently_reminded(inv: UAESalesInvoice, level: int, today: date) -> bool:
+    last = inv.last_dunning_sent_at
+    return bool(last and (inv.last_dunning_level or 0) >= level
+                and (today - last.date()).days < REMINDER_INTERVAL_DAYS)
 
 
 def build_dunning_email(
@@ -45,7 +58,7 @@ def build_dunning_email(
 ) -> tuple[str, str]:
     amt = f"AED {outstanding:,.2f}"
     due_str = due_date.isoformat() if due_date else "N/A"
-    pay_link = _payment_link(invoice_number)
+    pay_line = _pay_line(invoice_number)
 
     if level == 1:
         subject = f"Friendly payment reminder — {invoice_number}"
@@ -63,7 +76,7 @@ def build_dunning_email(
             f"Dear {customer_name},\n\n"
             f"Invoice {invoice_number} for {amt} remains outstanding. "
             f"It was due on {due_str} and is now {days_overdue} day(s) overdue.\n\n"
-            f"Please arrange payment using this link: {pay_link}\n\n"
+            f"{pay_line}\n\n"
             f"If payment has been sent, please share your remittance reference so we can reconcile your account."
         )
     elif level == 3:
@@ -73,7 +86,7 @@ def build_dunning_email(
             f"URGENT: Invoice {invoice_number} for {amt} is {days_overdue} day(s) overdue "
             f"(due date {due_str}).\n\n"
             f"Late payment fees may apply if this balance is not cleared promptly. "
-            f"Pay now: {pay_link}\n\n"
+            f"{pay_line}\n\n"
             f"Contact our accounts receivable team immediately if you need to discuss this invoice."
         )
     else:
@@ -84,7 +97,7 @@ def build_dunning_email(
             f"(due date {due_str}).\n\n"
             f"Unless payment is received within 7 days, we may escalate this matter for further collection action "
             f"and apply applicable late fees.\n\n"
-            f"Pay immediately: {pay_link}\n\n"
+            f"{pay_line}\n\n"
             f"This is our final reminder before escalation."
         )
     return subject, body
@@ -101,7 +114,7 @@ def get_dunning_templates() -> list[dict[str, Any]]:
     }
     labels = {
         1: "L1 — Friendly reminder (≤15 days overdue)",
-        2: "L2 — Firm reminder with payment link (≤30 days)",
+        2: "L2 — Firm reminder with payment instructions (≤30 days)",
         3: "L3 — Urgent notice (≤60 days)",
         4: "L4 — Final notice before escalation (60+ days)",
     }
@@ -132,12 +145,85 @@ def _overdue_query(db: Session, tenant_id: str, company_id: str, as_of: date):
         .filter(
             UAESalesInvoice.tenant_id == tenant_id,
             UAESalesInvoice.company_id == company_id,
-            UAESalesInvoice.status.in_(["sent", "overdue", "partial"]),
+            UAESalesInvoice.status.in_(OVERDUE_STATUSES),
             UAESalesInvoice.due_date < as_of,
             UAESalesInvoice.outstanding > 0,
         )
         .all()
     )
+
+
+class DunningError(ValueError):
+    """The reminder cannot be drafted or sent; nothing was sent."""
+
+
+def unallocated_receipts(db: Session, tenant_id: str, company_id: str) -> list[dict[str, Any]]:
+    from app.services.ar_control_recon_service import _unapplied_receipts
+
+    return _unapplied_receipts(db, tenant_id=tenant_id, company_id=company_id)["items"]
+
+
+def possible_payment(inv: UAESalesInvoice, receipts: list[dict[str, Any]]) -> bool:
+    """An unallocated receipt names this invoice or equals its balance, so the customer may already have paid."""
+    number = (inv.invoice_number or "").lower()
+    return any(
+        abs(r["unallocated_balance"] - _f(inv.outstanding)) < 0.01 or (number and number in (r["description"] or "").lower())
+        for r in receipts
+    )
+
+
+MAY_BE_PAID = "An unallocated receipt may already pay this invoice. Allocate the receipt first"
+
+
+def draft_invoice_reminder(
+    db: Session, *, tenant_id: str, company_id: str, invoice_id: str, note: str = "", as_of: date | None = None
+) -> dict[str, Any]:
+    """The reminder for one overdue invoice, for a person to approve. Nothing is sent."""
+    today = as_of or date.today()
+    inv = next((i for i in _overdue_query(db, tenant_id, company_id, today) if i.id == invoice_id), None)
+    if inv is None:
+        raise DunningError("Invoice is not overdue, or does not belong to this company")
+    email = (inv.customer.email or "").strip() if inv.customer else ""
+    if not email:
+        raise DunningError("The customer has no email address on file")
+    days = (today - inv.due_date).days
+    level = dunning_level(days)
+    if recently_reminded(inv, level, today):
+        raise DunningError(f"The customer was already reminded in the last {REMINDER_INTERVAL_DAYS} days")
+    if possible_payment(inv, unallocated_receipts(db, tenant_id, company_id)):
+        raise DunningError(MAY_BE_PAID)
+    subject, body = build_dunning_email(
+        level, invoice_number=inv.invoice_number, customer_name=inv.customer.name, outstanding=_f(inv.outstanding),
+        due_date=inv.due_date, days_overdue=days,
+    )
+    if note:
+        greeting, rest = body.split("\n\n", 1)
+        body = f"{greeting}\n\n{note}\n\n{rest}"
+    return {"invoice_id": inv.id, "invoice_number": inv.invoice_number, "customer_name": inv.customer.name,
+            "to": email, "subject": subject, "body": body, "level": level, "outstanding": round(_f(inv.outstanding), 2)}
+
+
+def send_drafted_reminder(db: Session, *, tenant_id: str, company_id: str, draft: dict[str, Any]) -> dict[str, Any]:
+    """Send exactly the approved text, after checking that the facts behind it have not changed."""
+    inv = db.query(UAESalesInvoice).filter(
+        UAESalesInvoice.id == draft["invoice_id"], UAESalesInvoice.tenant_id == tenant_id,
+        UAESalesInvoice.company_id == company_id).with_for_update().first()
+    today = date.today()
+    if inv is None or inv.status not in OVERDUE_STATUSES or abs(_f(inv.outstanding) - draft["outstanding"]) >= 0.01:
+        raise DunningError("The invoice balance or status has changed since this email was drafted")
+    if not inv.customer or (inv.customer.email or "").strip() != draft["to"]:
+        raise DunningError("The customer's email address has changed since this email was drafted")
+    if recently_reminded(inv, draft["level"], today):
+        raise DunningError(f"The customer was already reminded in the last {REMINDER_INTERVAL_DAYS} days")
+    if possible_payment(inv, unallocated_receipts(db, tenant_id, company_id)):
+        raise DunningError(MAY_BE_PAID)
+    if not send_notification(draft["to"], draft["subject"], draft["body"]):
+        raise DunningError("The email could not be delivered")
+    inv.last_dunning_level = draft["level"]
+    inv.last_dunning_sent_at = datetime.utcnow()
+    inv.dunning_count = (inv.dunning_count or 0) + 1
+    db.commit()
+    return {"sent": True, "to": draft["to"], "invoice_number": inv.invoice_number}
 
 
 def run_dunning(
@@ -169,6 +255,16 @@ def run_dunning(
                 "amount": outstanding,
                 "level": level,
                 "reason": "no_email",
+            })
+            continue
+
+        if recently_reminded(inv, level, today):
+            skipped.append({
+                "invoice_number": inv.invoice_number,
+                "customer": cust_name,
+                "amount": outstanding,
+                "level": level,
+                "reason": "recently_reminded",
             })
             continue
 
@@ -210,7 +306,7 @@ def run_dunning(
     else:
         summary.append(f"Sent {len(sent)} dunning reminder(s)")
         if skipped:
-            summary.append(f"Skipped {len(skipped)} (no email or delivery failed)")
+            summary.append(f"Skipped {len(skipped)} (already reminded, no email or delivery failed)")
 
     return {
         "sent_count": len(sent),

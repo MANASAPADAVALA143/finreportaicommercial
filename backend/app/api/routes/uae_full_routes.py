@@ -1138,7 +1138,8 @@ async def import_statement(
     db: Session = Depends(get_db),
 ):
     tenant_id = _tenant(request)
-    if not db.query(UAEBankAccount).filter_by(id=account_id, tenant_id=tenant_id).first():
+    account = db.query(UAEBankAccount).filter_by(id=account_id, tenant_id=tenant_id).first()
+    if not account:
         raise HTTPException(status_code=404, detail="Bank account not found")
     _file_bytes = await file.read()
     try:
@@ -1153,6 +1154,8 @@ async def import_statement(
         opening_balance=opening_balance, closing_balance=closing_balance,
         csv_text=csv_text, bank_name=bank_name, db=db,
     )
+    from app.services.agent_framework.triggers import emit
+    emit("bank_statement_imported", workspace_id=tenant_id, company_id=account.company_id, event_key=stmt.id)
     return {"statement_id": stmt.id,
             "lines": db.query(UAEBankStatementLine).filter_by(statement_id=stmt.id).count()}
 

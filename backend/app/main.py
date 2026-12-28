@@ -51,6 +51,7 @@ from app.routers import internal_audit_je as internal_audit_je_router
 from app.routers import accounting_assistant as accounting_assistant_router
 from app.routers import ai_cfo as ai_cfo_router
 from app.routers import ai_close as ai_close_router
+from app.routers import agent_center as agent_center_router
 from app.routers import accounting_memo as accounting_memo_router
 from app.api.routes import gulftax_audit_routes
 from app.api.routes.ar_collections_routes import router as ar_collections_router
@@ -146,7 +147,7 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from app.db import init_db
-from app.scheduler import run_daily_watchdog, scheduler, setup_close_scheduler, setup_scheduler, setup_ses_intake_scheduler
+from app.scheduler import run_daily_watchdog, scheduler, setup_agent_scheduler, setup_close_scheduler, setup_scheduler, setup_ses_intake_scheduler
 # excel_addin loaded lazily inside Excel add-in endpoints to reduce startup memory
 
 _BOARD_PACK_DIR = Path(__file__).resolve().parent.parent / "board_packs"
@@ -292,6 +293,7 @@ def _run_critical_migrations() -> None:
             import app.models.accounting_assistant  # noqa: F401
             import app.models.ai_cfo  # noqa: F401
             import app.models.ai_close  # noqa: F401
+            import app.models.agent_framework  # noqa: F401
             import app.models.investments  # noqa: F401
             import app.models.accounting_memo  # noqa: F401
             import app.modules.gulftax.ported.models  # noqa: F401 - gulftax_invoices etc.
@@ -466,6 +468,10 @@ async def lifespan(app: FastAPI):
         setup_close_scheduler()
     except Exception as exc:
         logger.warning("Month-end close scheduler not started: %s", exc)
+    try:
+        setup_agent_scheduler()
+    except Exception as exc:
+        logger.warning("Agent scheduler not started: %s", exc)
     yield
 
 
@@ -617,6 +623,7 @@ app.include_router(internal_audit_je_router.router)
 app.include_router(accounting_assistant_router.router)
 app.include_router(ai_cfo_router.router)
 app.include_router(ai_close_router.router)
+app.include_router(agent_center_router.router)
 app.include_router(accounting_memo_router.router)
 app.include_router(ap_integrations.router)
 app.include_router(ap_integrations.callback_router)

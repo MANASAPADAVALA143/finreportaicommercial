@@ -459,6 +459,7 @@ def test_f17_alembic_version_037(db):
     assert row[0] in (
         "037_ap_settlement_je_uniqueness",
         "038_ar_cash_allocations",
+        "039_agent_framework",
     ), f"F17: got {row[0]}"
 
 

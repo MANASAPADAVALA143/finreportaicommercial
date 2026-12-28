@@ -14,7 +14,6 @@ from __future__ import annotations
 import csv
 import io
 import logging
-import os
 import re
 import uuid
 from datetime import date, datetime, timedelta
@@ -35,6 +34,8 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Bank format parsers
 # ---------------------------------------------------------------------------
+
+OPEN_LINE_STATUSES = ("unmatched", "suggested")
 
 _DATE_FMTS = ["%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d %b %Y", "%d-%b-%Y", "%d/%m/%y"]
 
@@ -352,11 +353,12 @@ def _ai_match(
     matched_gl: set[str],
 ) -> dict[str, Any] | None:
     """
-    Step 3: Claude AI semantic matching.
-    Skipped if ANTHROPIC_API_KEY not set (returns None).
+    Step 3: Claude AI semantic matching (a suggestion only; a person confirms it).
+    Skipped if the AI provider is not configured (returns None).
     """
-    api_key = os.getenv("ANTHROPIC_API_KEY", "")
-    if not api_key:
+    from app.services import llm_service
+
+    if not llm_service.is_configured():
         return None
 
     # Only try entries within ±7 days and amount within 5%
@@ -376,30 +378,21 @@ def _ai_match(
         return None
 
     try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=api_key)
-
         candidates_text = "\n".join(
-            f'{i+1}. Date:{e["entry_date"]} Amt:{e["amount"]:.2f} Desc:{e["description"][:80]}'
+            f'{i+1}. Date:{e["entry_date"]} Amt:{e["amount"]:.2f} Desc:{(e["description"] or "")[:80]}'
             for i, e in enumerate(candidates)
         )
 
-        msg = client.messages.create(
-            model="claude-3-5-haiku-20241022",
+        reply = llm_service.invoke(
+            f"Bank statement line:\n"
+            f"  Date: {bl_date}  Amount: {bl_amt:.2f}\n"
+            f"  Description: {(bank_line.description or '')[:120]}\n\n"
+            f"GL candidates:\n{candidates_text}\n\n"
+            "Reply with ONLY the candidate number (1,2,3…) that best matches, "
+            "or 0 if none match. No explanation.",
             max_tokens=50,
-            messages=[{
-                "role": "user",
-                "content": (
-                    f"Bank statement line:\n"
-                    f"  Date: {bl_date}  Amount: {bl_amt:.2f}\n"
-                    f"  Description: {bank_line.description[:120]}\n\n"
-                    f"GL candidates:\n{candidates_text}\n\n"
-                    "Reply with ONLY the candidate number (1,2,3…) that best matches, "
-                    "or 0 if none match. No explanation."
-                ),
-            }],
         )
-        choice = int(re.search(r"\d+", msg.content[0].text).group())
+        choice = int(re.search(r"\d+", reply).group())
         if 1 <= choice <= len(candidates):
             return candidates[choice - 1]
     except Exception as exc:
@@ -420,6 +413,8 @@ def run_reconciliation(
 
     `company_id` limits candidate ledger lines to that company (defaults to the bank
     account's company). `use_ai=False` skips the model step so results are repeatable.
+    AI matches are stored as "suggested" for a person to confirm; only the deterministic
+    steps mark a line matched.
     Returns summary: {total, exact, fuzzy, ai, unmatched}
     """
     stmt = db.query(UAEBankStatement).filter_by(id=statement_id, tenant_id=tenant_id).first()
@@ -430,7 +425,8 @@ def run_reconciliation(
 
     bank_lines = (
         db.query(UAEBankStatementLine)
-        .filter_by(statement_id=statement_id, match_status="unmatched")
+        .filter(UAEBankStatementLine.statement_id == statement_id,
+                UAEBankStatementLine.match_status.in_(OPEN_LINE_STATUSES))
         .all()
     )
 
@@ -447,30 +443,38 @@ def run_reconciliation(
     matched_gl: set[str] = set()
     counts = {"exact": 0, "fuzzy": 0, "ai": 0, "unmatched": 0}
 
-    for bl in bank_lines:
-        candidates = sorted(_candidates(index, _bl_amount(bl)), key=lambda e: e["_pos"])
-        match = _exact_match(bl, candidates, matched_gl)
-        method = "exact"
-        if not match:
-            match = _fuzzy_match(bl, candidates, matched_gl)
-            method = "fuzzy"
-        if not match and use_ai:
-            match = _ai_match(bl, gl_entries, matched_gl)
-            method = "ai"
-
-        if match:
-            bl.match_status          = "matched"
+    # Each method runs over every line before the next, so a date-only match cannot take a
+    # ledger line that another statement line identifies by its reference.
+    remaining = [bl for bl in bank_lines if bl.transaction_date]
+    undated = len(bank_lines) - len(remaining)
+    for method, matcher in (("exact", _exact_match), ("fuzzy", _fuzzy_match)):
+        still_open = []
+        for bl in remaining:
+            candidates = sorted(_candidates(index, _bl_amount(bl)), key=lambda e: e["_pos"])
+            match = matcher(bl, candidates, matched_gl)
+            if not match:
+                still_open.append(bl)
+                continue
+            bl.match_status = "matched"
             bl.matched_journal_line_id = match["line_id"]
-            bl.ai_narration          = f"matched:{method}"
+            bl.ai_narration = f"matched:{method}"
             matched_gl.add(match["line_id"])
             counts[method] += 1
-        else:
-            counts["unmatched"] += 1
+        remaining = still_open
+    for bl in remaining if use_ai else []:
+        match = _ai_match(bl, gl_entries, matched_gl)
+        if match:
+            bl.match_status = "suggested"
+            bl.ai_narration = f"suggested:ai:{match['line_id']}"
+            matched_gl.add(match["line_id"])
+            counts["ai"] += 1
+    counts["unmatched"] = undated + len(remaining) - counts["ai"]
 
-    # Update statement status
-    if counts["unmatched"] == 0:
+    # Update statement status (a suggestion is still open until someone confirms it)
+    settled = counts["exact"] + counts["fuzzy"]
+    if settled == len(bank_lines):
         stmt.status = "reconciled"
-    elif counts["unmatched"] < len(bank_lines):
+    elif settled:
         stmt.status = "partial"
 
     db.commit()
@@ -485,6 +489,66 @@ def run_reconciliation(
     }
 
 
+class BankMatchError(ValueError):
+    """The requested bank match is not valid; nothing was changed."""
+
+
+def confirm_bank_match(
+    db: Session,
+    *,
+    tenant_id: str,
+    company_id: str,
+    statement_line_id: str,
+    journal_line_id: str,
+    actor: str | None = None,
+) -> dict[str, Any]:
+    """Link one statement line to one posted bank ledger line after a person has confirmed it.
+
+    Writes only the statement line: the general ledger is never changed. The company, the posted
+    status, the amount and that neither side is already matched are all re-checked here.
+    """
+    row = (
+        db.query(UAEBankStatementLine, UAEBankStatement)
+        .join(UAEBankStatement, UAEBankStatementLine.statement_id == UAEBankStatement.id)
+        .join(UAEBankAccount, UAEBankStatement.bank_account_id == UAEBankAccount.id)
+        .filter(UAEBankStatementLine.id == statement_line_id, UAEBankStatement.tenant_id == tenant_id,
+                UAEBankAccount.company_id == company_id)
+        .with_for_update(of=UAEBankStatementLine)
+        .first()
+    )
+    if row is None:
+        raise BankMatchError("Bank statement line not found for this company")
+    line, stmt = row
+    if line.match_status == "matched":
+        if line.matched_journal_line_id == journal_line_id:
+            return {"statement_line_id": line.id, "journal_line_id": journal_line_id, "already_matched": True}
+        raise BankMatchError("Bank statement line is already matched")
+    gl = (
+        db.query(UAEJournalLine)
+        .join(UAEJournalEntry, UAEJournalLine.journal_entry_id == UAEJournalEntry.id)
+        .filter(UAEJournalLine.id == journal_line_id, UAEJournalEntry.tenant_id == tenant_id,
+                UAEJournalEntry.company_id == company_id, UAEJournalEntry.status == "posted",
+                UAEJournalLine.account_code.like("10%"))
+        .with_for_update(of=UAEJournalLine)
+        .first()
+    )
+    if gl is None:
+        raise BankMatchError("Posted bank ledger line not found for this company")
+    if abs(_bl_amount(line) - (float(gl.debit or 0) - float(gl.credit or 0))) >= 0.01:
+        raise BankMatchError("Amounts differ; post the difference before matching")
+    if db.query(UAEBankStatementLine.id).filter(UAEBankStatementLine.matched_journal_line_id == gl.id).first():
+        raise BankMatchError("Ledger line is already matched to another statement line")
+    line.match_status, line.matched_journal_line_id = "matched", gl.id
+    line.ai_narration = f"matched:confirmed by {actor or 'user'}"[:500]
+    db.flush()
+    still_open = db.query(UAEBankStatementLine.id).filter(
+        UAEBankStatementLine.statement_id == stmt.id, UAEBankStatementLine.match_status != "matched").count()
+    stmt.status = "partial" if still_open else "reconciled"
+    db.commit()
+    return {"statement_line_id": line.id, "journal_line_id": gl.id, "already_matched": False,
+            "statement_status": stmt.status}
+
+
 def get_reconciliation_summary(
     tenant_id: str,
     statement_id: str,
@@ -497,7 +561,7 @@ def get_reconciliation_summary(
 
     lines = db.query(UAEBankStatementLine).filter_by(statement_id=statement_id).all()
     matched   = [l for l in lines if l.match_status == "matched"]
-    unmatched = [l for l in lines if l.match_status == "unmatched"]
+    unmatched = [l for l in lines if l.match_status != "matched"]   # suggestions are still open
 
     return {
         "statement_id":    stmt.id,
@@ -516,6 +580,7 @@ def get_reconciliation_summary(
                 "description": l.description,
                 "amount":      float(l.credit or 0) - float(l.debit or 0),
                 "reference":   l.reference,
+                "status":      l.match_status,
             }
             for l in unmatched
         ],

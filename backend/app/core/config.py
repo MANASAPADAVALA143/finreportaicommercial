@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     ENABLE_CFO_SCHEDULER: bool = False
     # Scheduled month-end closes (AI close command centre) — checks every 15 minutes
     ENABLE_CLOSE_SCHEDULER: bool = True
+    # Finance agents: schedules are checked every 5 minutes. Agents stay off until enabled per company.
+    ENABLE_AGENT_SCHEDULER: bool = True
     # SES email intake — poll S3 every N minutes (independent of CFO scheduler)
     ENABLE_SES_EMAIL_INTAKE: bool = False  # AWS decommissioned; opt in explicitly
     SES_EMAIL_INTAKE_INTERVAL_MINUTES: int = 5

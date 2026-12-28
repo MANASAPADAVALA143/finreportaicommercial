@@ -159,7 +159,9 @@ def _flag_overdue(inv: UAESalesInvoice, today: date, db: Session) -> bool:
             inv.overdue_notified_at = datetime.utcnow()
             db.add(inv)
         return True
-    return inv.status == "overdue"
+    return inv.status == "overdue" or bool(
+        inv.status in ("posted", "partial") and inv.due_date and inv.due_date < today and _f(inv.outstanding) > 0
+    )
 
 
 def _invoice_dict(inv: UAESalesInvoice, today: date, db: Session, einvoicing_status: str | None = None) -> dict[str, Any]:
@@ -905,15 +907,16 @@ def auto_match_payment(body: AutoMatchIn, request: Request, db: Session = Depend
         .filter(
             UAESalesInvoice.tenant_id == ws,
             UAESalesInvoice.company_id == cid,
-            UAESalesInvoice.status.in_(["sent", "overdue", "partial"]),
+            UAESalesInvoice.status.in_(["sent", "posted", "overdue", "partial"]),
             UAESalesInvoice.outstanding > 0,
         )
         .all()
     )
 
-    bank_q = db.query(UAEBankStatementLine).join(UAEBankStatement).filter(
+    bank_q = db.query(UAEBankStatementLine).join(UAEBankStatement).join(UAEBankAccount).filter(
         UAEBankStatement.tenant_id == ws,
-        UAEBankStatementLine.match_status.in_(["unmatched", None, ""]),
+        UAEBankAccount.company_id == cid,
+        UAEBankStatementLine.match_status.in_(["unmatched", "suggested", ""]),
         UAEBankStatementLine.credit > 0,
     )
     if body.bank_account_code:
@@ -959,7 +962,9 @@ def auto_match_payment(body: AutoMatchIn, request: Request, db: Session = Depend
                 "confidence": round(best_score, 2),
             })
             used_invoices.add(best.id)
-            bl.match_status = "matched"
+            # No receipt is posted here, so the line stays open until reconciliation links it to the ledger.
+            bl.match_status = "suggested"
+            bl.ai_narration = f"suggested:invoice:{best.id}"
             bl.match_confidence = best_score
             db.add(bl)
         elif best and best_score >= 0.7:
@@ -1239,6 +1244,8 @@ def post_receipt(body: UnallocatedReceiptIn, request: Request, db: Session = Dep
         raise HTTPException(status_code=400, detail=exc.message) from exc
     except PeriodControlError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    from app.services.agent_framework.triggers import emit
+    emit("customer_receipt_posted", workspace_id=ws, company_id=body.company_id, event_key=result["receipt_je_id"])
     return result
 
 

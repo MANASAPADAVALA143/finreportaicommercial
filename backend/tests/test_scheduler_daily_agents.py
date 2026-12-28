@@ -48,10 +48,10 @@ def calls(monkeypatch):
     async def no_alert(*_a, **_kw):
         raise AssertionError("scheduled agents must not use the shared CFO alert channel")
 
-    monkeypatch.setattr(scheduler, "read_agent_memory", read)
-    monkeypatch.setattr(scheduler, "generate_insight", insight)
-    monkeypatch.setattr(scheduler, "update_agent_memory", update)
-    monkeypatch.setattr(scheduler, "store_agent_run", store)
+    monkeypatch.setattr("app.agents.memory.read_agent_memory", read)
+    monkeypatch.setattr("app.agents.intelligence.generate_insight", insight)
+    monkeypatch.setattr("app.agents.memory.update_agent_memory", update)
+    monkeypatch.setattr("app.agents.memory.store_agent_run", store)
     monkeypatch.setattr("app.notifications.send_whatsapp_alert", no_alert)
     monkeypatch.setattr("app.notifications.send_email_alert", no_alert)
     return recorded

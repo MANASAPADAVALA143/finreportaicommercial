@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.models.uae_accounting_full import UAESalesInvoice
+from app.services.ar_aging_service import NOT_RECEIVABLE_STATUSES
 
 
 def _f(v: Any) -> float:
@@ -96,7 +97,7 @@ def predict_payments(
     q = db.query(UAESalesInvoice).filter(
         UAESalesInvoice.tenant_id == tenant_id,
         UAESalesInvoice.company_id == company_id,
-        UAESalesInvoice.status.notin_(["paid"]),
+        UAESalesInvoice.status.notin_(["paid", *NOT_RECEIVABLE_STATUSES]),
     )
     if invoice_id:
         q = q.filter(UAESalesInvoice.id == invoice_id)

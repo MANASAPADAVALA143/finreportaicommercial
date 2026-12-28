@@ -107,7 +107,7 @@ class DunningServiceTests(unittest.TestCase):
             due_date=date(2026, 6, 1), days_overdue=90,
         )
         self.assertIn("friendly reminder", l1.lower())
-        self.assertIn("pay.example.com", l2)
+        self.assertIn("bank account shown on the invoice", l2)
         self.assertIn("late payment fees", l3.lower())
         self.assertIn("final notice", l4.lower())
 

@@ -9,6 +9,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.database import engine
@@ -383,7 +384,6 @@ def list_eligible_invoices(
     Invoices are then filtered by ``company_id``; optional ``invoices.workspace_id``
     must match when present. Rows missing ``company_id`` are excluded.
     """
-    _ = db
     from app.core.supabase import get_supabase
 
     workspace_id = (workspace_id or "").strip()
@@ -414,6 +414,7 @@ def list_eligible_invoices(
             .execute()
         )
     rows = list(res.data or [])
+    outstanding = _supporting_outstanding(db, workspace_id=workspace_id, company_id=company_id)
     out: list[dict[str, Any]] = []
     today = date.today()
     cat_filter = (category or "").strip().lower()
@@ -467,6 +468,15 @@ def list_eligible_invoices(
         # Exclude fully settled / paid; keep partial (payment_status=partial) eligible.
         if str(row.get("payment_status") or "").strip().lower() == "paid":
             continue
+        # The amount payable is what the subledger still owes, not the invoice total.
+        payable = outstanding.get(str(row.get("invoice_number") or ""))
+        if payable is not None:
+            if payable <= 0.009:
+                continue
+            if gross > 0 and payable < gross:
+                vat = round(vat * payable / gross, 2)
+                net = round(payable - vat, 2)
+                gross = payable
         out.append(
             {
                 "id": row.get("id"),
@@ -492,6 +502,41 @@ def list_eligible_invoices(
         )
     out.sort(key=lambda r: r.get("due_date") or "9999-99-99")
     return out
+
+
+def _supporting_outstanding(db: Session, *, workspace_id: str, company_id: str) -> dict[str, float]:
+    """Outstanding per invoice number from the supporting AP subledger (newest row wins, as settlement does)."""
+    from app.models.uae_ap import UAEPurchaseInvoice
+
+    rows = (
+        db.query(UAEPurchaseInvoice.invoice_number, UAEPurchaseInvoice.outstanding)
+        .filter(UAEPurchaseInvoice.tenant_id == workspace_id, UAEPurchaseInvoice.company_id == company_id)
+        .order_by(UAEPurchaseInvoice.created_at.asc())
+        .all()
+    )
+    return {str(number): round(_f(amount), 2) for number, amount in rows if number}
+
+
+def _invoices_in_open_runs(db: Session, *, workspace_id: str, company_id: str, invoice_ids: list[str]) -> dict[str, str]:
+    """Invoice id -> run number for runs that can still pay it (each approved run exports its own bank file)."""
+    rows = (
+        db.query(ApPaymentRunItem.invoice_id, ApPaymentRun.run_number)
+        .join(ApPaymentRun, ApPaymentRun.id == ApPaymentRunItem.payment_run_id)
+        .filter(
+            ApPaymentRun.workspace_id == workspace_id,
+            ApPaymentRun.company_id == company_id,
+            ApPaymentRun.status.in_(["draft", "pending_approval", "approved"]),
+            ApPaymentRunItem.invoice_id.in_(invoice_ids),
+        )
+        .all()
+    )
+    return {str(iid): str(number) for iid, number in rows}
+
+
+def _lock_company_runs(db: Session, company_id: str) -> None:
+    """Serialise run creation per company so two requests cannot both claim an invoice or run number."""
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"ap_payment_run:{company_id}"})
 
 
 def next_run_number(db: Session, workspace_id: str, company_id: str) -> str:
@@ -522,9 +567,14 @@ def create_payment_run(
 ) -> ApPaymentRun:
     """Create draft run from Supabase invoice ids (authoritative InvoiceFlow store)."""
     ensure_payment_runs_table()
-    ids = [str(i).strip() for i in invoice_ids if str(i).strip()]
+    ids = list(dict.fromkeys(str(i).strip() for i in invoice_ids if str(i).strip()))
     if not ids:
         raise ValueError("invoice_ids required")
+    _lock_company_runs(db, company_id)
+    claimed = _invoices_in_open_runs(db, workspace_id=workspace_id, company_id=company_id, invoice_ids=ids)
+    if claimed:
+        iid, number = next(iter(claimed.items()))
+        raise ValueError(f"Invoice {iid} is already in open payment run {number}")
 
     eligible = {
         str(r["id"]): r
