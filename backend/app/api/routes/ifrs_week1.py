@@ -24,6 +24,7 @@ from fastapi import (
     UploadFile,
 )
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -1786,3 +1787,251 @@ def generate_board_pack(
         "download_url": f"/api/board-pack/download/{token}",
         "pages": pages,
     }
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Phase 2 — Adjustment journals and Adjusted Trial Balance
+# ─────────────────────────────────────────────────────────────────────────
+
+class AdjustmentJournalLineBody(BaseModel):
+    gl_code: str
+    debit_amount: float = 0
+    credit_amount: float = 0
+    gl_description: Optional[str] = None
+    ifrs_statement: Optional[str] = None
+    ifrs_line_item: Optional[str] = None
+    ifrs_section: Optional[str] = None
+
+
+class AdjustmentJournalCreateBody(BaseModel):
+    reference: str
+    category: str
+    description: str
+    prepared_by: str
+    lines: list[AdjustmentJournalLineBody]
+    company_id: Optional[str] = None
+    rationale: Optional[str] = None
+    supporting_evidence: Optional[str] = None
+    currency: str = "USD"
+    idempotency_key: Optional[str] = None
+
+
+def _journal_to_dict(j) -> dict[str, Any]:
+    return {
+        "id": j.id,
+        "trial_balance_id": j.trial_balance_id,
+        "reference": j.reference,
+        "category": j.category.value if hasattr(j.category, "value") else j.category,
+        "description": j.description,
+        "status": j.status.value if hasattr(j.status, "value") else j.status,
+        "prepared_by": j.prepared_by,
+        "submitted_by": j.submitted_by,
+        "approved_by": j.approved_by,
+        "rejected_by": j.rejected_by,
+        "rejection_reason": j.rejection_reason,
+        "reversed_by": j.reversed_by,
+        "is_reversed": j.is_reversed,
+        "reversal_of_id": j.reversal_of_id,
+        "lines": [
+            {
+                "gl_code": li.gl_code,
+                "debit_amount": float(li.debit_amount or 0),
+                "credit_amount": float(li.credit_amount or 0),
+                "ifrs_line_item": li.ifrs_line_item,
+            }
+            for li in j.lines
+        ],
+    }
+
+
+@router.post("/trial-balance/{trial_balance_id}/adjustments")
+def create_adjustment_journal(
+    trial_balance_id: int,
+    body: AdjustmentJournalCreateBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import (
+        AdjustmentValidationError,
+        JournalLineInput,
+        create_draft_journal,
+    )
+
+    tb = (
+        db.query(TrialBalance)
+        .filter(TrialBalance.id == trial_balance_id, TrialBalance.tenant_id == tenant_id)
+        .first()
+    )
+    if not tb:
+        raise HTTPException(status_code=404, detail="Trial balance not found")
+
+    try:
+        journal = create_draft_journal(
+            tenant_id=tenant_id,
+            trial_balance_id=trial_balance_id,
+            reference=body.reference,
+            category=body.category,
+            description=body.description,
+            prepared_by=body.prepared_by,
+            company_id=body.company_id,
+            rationale=body.rationale,
+            supporting_evidence=body.supporting_evidence,
+            currency=body.currency,
+            idempotency_key=body.idempotency_key,
+            lines=[JournalLineInput(**li.dict()) for li in body.lines],
+            db=db,
+        )
+    except AdjustmentValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409, detail="Duplicate adjustment reference/idempotency key for this trial balance"
+        )
+    return _journal_to_dict(journal)
+
+
+@router.get("/trial-balance/{trial_balance_id}/adjustments")
+def list_adjustment_journals(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.models.adjustment_journal import AdjustmentJournal
+
+    rows = (
+        db.query(AdjustmentJournal)
+        .filter(
+            AdjustmentJournal.trial_balance_id == trial_balance_id,
+            AdjustmentJournal.tenant_id == tenant_id,
+        )
+        .order_by(AdjustmentJournal.id.desc())
+        .all()
+    )
+    return {"journals": [_journal_to_dict(j) for j in rows]}
+
+
+def _get_tenant_journal(journal_id: int, tenant_id: str, db: Session):
+    from app.models.adjustment_journal import AdjustmentJournal
+
+    j = (
+        db.query(AdjustmentJournal)
+        .filter(AdjustmentJournal.id == journal_id, AdjustmentJournal.tenant_id == tenant_id)
+        .first()
+    )
+    if not j:
+        raise HTTPException(status_code=404, detail="Adjustment journal not found")
+    return j
+
+
+class SubmittedByBody(BaseModel):
+    submitted_by: str
+
+
+@router.post("/adjustments/{journal_id}/submit")
+def submit_adjustment_journal(
+    journal_id: int,
+    body: SubmittedByBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import AdjustmentStateError, submit_journal
+
+    _get_tenant_journal(journal_id, tenant_id, db)
+    try:
+        j = submit_journal(journal_id, body.submitted_by, db)
+    except AdjustmentStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return _journal_to_dict(j)
+
+
+class ApprovedByBody(BaseModel):
+    approved_by: str
+
+
+@router.post("/adjustments/{journal_id}/approve")
+def approve_adjustment_journal(
+    journal_id: int,
+    body: ApprovedByBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import (
+        AdjustmentSeparationOfDutiesError,
+        AdjustmentStateError,
+        approve_journal,
+    )
+
+    _get_tenant_journal(journal_id, tenant_id, db)
+    try:
+        j = approve_journal(journal_id, body.approved_by, db)
+    except AdjustmentSeparationOfDutiesError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except AdjustmentStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return _journal_to_dict(j)
+
+
+class RejectedByBody(BaseModel):
+    rejected_by: str
+    reason: str
+
+
+@router.post("/adjustments/{journal_id}/reject")
+def reject_adjustment_journal(
+    journal_id: int,
+    body: RejectedByBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import AdjustmentStateError, reject_journal
+
+    _get_tenant_journal(journal_id, tenant_id, db)
+    try:
+        j = reject_journal(journal_id, body.rejected_by, body.reason, db)
+    except AdjustmentStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return _journal_to_dict(j)
+
+
+class ReversalBody(BaseModel):
+    reversed_by: str
+    reference: str
+
+
+@router.post("/adjustments/{journal_id}/reverse")
+def reverse_adjustment_journal(
+    journal_id: int,
+    body: ReversalBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import AdjustmentStateError, reverse_journal
+
+    _get_tenant_journal(journal_id, tenant_id, db)
+    try:
+        j = reverse_journal(journal_id, body.reversed_by, body.reference, db)
+    except AdjustmentStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Duplicate reversal reference for this trial balance")
+    return _journal_to_dict(j)
+
+
+@router.get("/trial-balance/{trial_balance_id}/adjusted-trial-balance")
+def get_adjusted_trial_balance(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import compute_adjusted_trial_balance
+
+    tb = (
+        db.query(TrialBalance)
+        .filter(TrialBalance.id == trial_balance_id, TrialBalance.tenant_id == tenant_id)
+        .first()
+    )
+    if not tb:
+        raise HTTPException(status_code=404, detail="Trial balance not found")
+    return compute_adjusted_trial_balance(trial_balance_id, db)

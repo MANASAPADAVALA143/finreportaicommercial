@@ -1022,6 +1022,19 @@ def generate_all_statements(
 
     amounts_by_code = {line.gl_code: float(line.net_amount or 0) for line in tb_lines}
 
+    # Phase 2 — approved adjustment-journal overlay (never persisted into
+    # trial_balance_lines; recomputed fresh each run, see
+    # app.services.adjustment_journal_service for why this can't double-apply).
+    try:
+        from app.services.adjustment_journal_service import build_adjustment_overlay
+
+        adj_deltas, adj_synthetic_mappings = build_adjustment_overlay(trial_balance_id, db)
+        for code, delta in adj_deltas.items():
+            amounts_by_code[code] = amounts_by_code.get(code, 0.0) + delta
+        mappings = list(mappings) + list(adj_synthetic_mappings)
+    except Exception:
+        logger.exception("Adjustment journal overlay failed for tb=%s", trial_balance_id)
+
     line_totals: dict[str, Decimal] = defaultdict(lambda: Decimal("0.00"))
     line_mapping_refs: dict[str, list[tuple[int, Decimal, IFRSStatementKind]]] = defaultdict(list)
     for mapping in mappings:
@@ -1192,6 +1205,12 @@ def generate_all_statements(
                     refs = _mapping_refs_lookup(line_mapping_refs, name)
                     for trial_balance_line_id, contribution, mapped_stmt in refs:
                         if mapped_stmt != IFRSStatementKind(stmt_type):
+                            continue
+                        if trial_balance_line_id is None:
+                            # Adjustment-journal-only account (no physical TB
+                            # line) — its source is the AdjustmentJournalLine,
+                            # not a trial_balance_lines row; ifrs_links is
+                            # scoped to real TB lines only.
                             continue
                         db.add(
                             IFRSLink(
