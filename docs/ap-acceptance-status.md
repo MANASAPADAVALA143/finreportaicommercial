@@ -10,5 +10,7 @@ Production acceptance is pending.
 ## Remaining items
 1. Genuine production invoice: upload, approval, posting.
 2. Genuine payment confirmation and AP control reconciliation. No fictitious payments.
-3. Payment-run testing.
-4. Bank statement matching.
+
+## Update, 28 December 2026
+Payment runs and bank statement matching pass on staging with synthetic companies and a simulated invoice record,
+after fixes that are not yet deployed. See [agent-framework-progress.md](agent-framework-progress.md).

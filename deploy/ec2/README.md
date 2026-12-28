@@ -1,5 +1,7 @@
 # AWS EC2 + RDS + Vercel — Gnanova production stack
 
+> **Retired.** Production now runs on Render, Supabase and Vercel. Use [the current plan](../../docs/production-plan-038-039.md).
+
 ```
 Vercel   → Frontend (free)
 EC2      → FastAPI backend (~$8/mo t3.micro)

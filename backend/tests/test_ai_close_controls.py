@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from app.models.ai_close import AiCloseControls
 from tests.test_ai_close import (  # noqa: F401 - pytest fixtures
     BASE, PHASE_A, WS_A, _start, client, demo, env, q, sb, session_factory,
 )
@@ -13,9 +14,30 @@ def _decide(client, cid, pid, decision="approved", note=None):
     return client.post(f"{BASE}/journals/{pid}/decision" + q(cid), json={"decision": decision, "note": note})
 
 
-def test_controls_api_owner_only(client, env, demo):
+def _no_saved_controls(session_factory):
+    db = session_factory()
+    db.query(AiCloseControls).delete()
+    db.commit()
+    db.close()
+
+
+@pytest.mark.parametrize("super_admin", [False, True])
+def test_segregation_is_on_unless_an_owner_switched_it_off(client, env, demo, session_factory, monkeypatch, super_admin):
+    _no_saved_controls(session_factory)
+    monkeypatch.setattr("app.routers.ai_close.is_super_admin", lambda _ctx: super_admin)
+    env.roles[WS_A] = "owner"
+    run = _start(client, demo.a, agents=PHASE_A)
+    assert run["controls"]["require_segregation"] is True
+    pid = run["proposals"][0]["id"]
+    assert _decide(client, demo.a, pid).status_code == 403
+    env.email = "cfo@example.com"
+    assert _decide(client, demo.a, pid).status_code == 200
+
+
+def test_controls_api_owner_only(client, env, demo, session_factory):
+    _no_saved_controls(session_factory)
     url = BASE + "/controls" + q(demo.a)
-    assert client.get(url).json() == {"require_segregation": False, "manager_limit": None, "ecl_rates": None, "updated_by": None}
+    assert client.get(url).json() == {"require_segregation": True, "manager_limit": None, "ecl_rates": None, "updated_by": None}
     env.roles[WS_A] = "finance_manager"
     assert client.put(url, json={"require_segregation": True}).status_code == 403
     env.roles[WS_A] = "owner"
@@ -68,7 +90,7 @@ def test_segregation_of_duties_blocks_the_preparer(client, env, demo):
 
 def test_manager_limit_routes_large_journals_to_an_owner(client, env, demo):
     env.roles[WS_A] = "owner"
-    client.put(BASE + "/controls" + q(demo.a), json={"manager_limit": 1000})
+    client.put(BASE + "/controls" + q(demo.a), json={"manager_limit": 1000, "require_segregation": False})
     run = _start(client, demo.a, agents=PHASE_A)
     small = next(p for p in run["proposals"] if p["amount"] == 450)
     large = next(p for p in run["proposals"] if p["amount"] == 1250)

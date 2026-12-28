@@ -356,7 +356,7 @@ class EclRatesIn(BaseModel):
 
 
 class ControlsIn(BaseModel):
-    require_segregation: bool = False
+    require_segregation: bool = True
     manager_limit: float | None = Field(default=None, ge=0)
     ecl_rates: EclRatesIn | None = None
 
@@ -726,7 +726,7 @@ def approve_run_close(rid: int, body: CloseApprovalIn, scope: Scope = Depends(_m
         if cid != scope.company_id:
             require_company_access(db, ctx, cid, "manage")
     try:
-        close_controls.check_close(db, run, user_email=scope.user_email, unrestricted=is_super_admin(ctx))
+        close_controls.check_close(db, run, user_email=scope.user_email)
     except close_controls.ControlViolation as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     orchestrator.recheck_close(db, run)

@@ -76,7 +76,7 @@ class AiCloseSchedule(Base):
 class AiCloseControls(Base):
     """Approval controls for a company's close: segregation of duties (whoever started a close may
     not approve its journals or the close) and the largest journal a finance manager may approve
-    (larger ones need an owner). Absent row = no segregation, no limit."""
+    (larger ones need an owner). Absent row = segregation on, no limit."""
 
     __tablename__ = "ai_close_controls"
     __table_args__ = (UniqueConstraint("workspace_id", "company_id", name="uq_ai_close_controls"),)
@@ -84,7 +84,7 @@ class AiCloseControls(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     workspace_id = Column(String(50), nullable=False, index=True)
     company_id = Column(String(50), nullable=False, index=True)
-    require_segregation = Column(Boolean, nullable=False, default=False)
+    require_segregation = Column(Boolean, nullable=False, default=True)
     manager_limit = Column(Float, nullable=True)
     ecl_rates = Column(JSON, nullable=True)  # {current, 1_30, 31_60, 61_90, 90_plus}: loss rates 0–1; null = defaults
     seasonality = Column(JSON, nullable=True)  # {revenue: [12], expenses: [12]}: index per calendar month Jan..Dec, mean 1

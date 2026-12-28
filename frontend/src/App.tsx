@@ -331,6 +331,7 @@ const AiCfoCommandCentrePage = safeLazy(() => import('./pages/ai-cfo/AiCfoComman
 const AiCloseExecutiveSummaryPage = safeLazy(() => import('./pages/ai-cfo/ExecutiveSummaryPage'));
 const AiFinanceWorkforcePage = safeLazy(() => import('./pages/ai-cfo/WorkforcePage'));
 const AiInvestmentsPage = safeLazy(() => import('./pages/ai-cfo/InvestmentsPage'));
+const AgentCenterPage = safeLazy(() => import('./pages/agent-center/AgentCenterPage'));
 const EntityHealth = safeLazy(() => import('./pages/cfo/EntityHealth'));
 const PaymentCalendar = safeLazy(() => import('./pages/cfo/PaymentCalendar'));
 const CovenantTracker = safeLazy(() => import('./pages/cfo/CovenantTracker'));
@@ -826,6 +827,7 @@ function App() {
                 <Route path="/ai-cfo/executive-summary" element={<AiCloseExecutiveSummaryPage />} />
                 <Route path="/ai-cfo/workforce"       element={<AiFinanceWorkforcePage />} />
                 <Route path="/ai-cfo/investments"     element={<AiInvestmentsPage />} />
+                <Route path="/agent-center"           element={<AgentCenterPage />} />
                 <Route path="/cfo/group"               element={<GroupCommandCentre />} />
                 <Route path="/cfo/group/entities"      element={<GroupEntityPerformance />} />
                 <Route path="/cfo"                     element={<CFOServices />} />

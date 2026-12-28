@@ -1,5 +1,7 @@
 # AWS RDS consolidation — status
 
+> **Retired.** Production now runs on Render, Supabase and Vercel. Use [the current plan](production-plan-038-039.md).
+
 ## Architecture target
 
 | Layer | Store | Notes |

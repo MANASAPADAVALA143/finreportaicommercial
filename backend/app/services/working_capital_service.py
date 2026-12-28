@@ -149,7 +149,7 @@ def _bank_statement_cash(db: Session, *, tenant_id: str, company_id: str | None)
             total += bal
             accounts.append({
                 "bank_account_id": ba.id,
-                "account_name": ba.account_name,
+                "account_name": ba.bank_name,
                 "account_number": ba.account_number,
                 "balance": bal,
                 "as_of": latest.statement_date.isoformat() if latest.statement_date else None,

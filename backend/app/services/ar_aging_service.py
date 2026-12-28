@@ -15,6 +15,9 @@ from sqlalchemy.orm import Session
 
 from app.models.uae_accounting_full import UAESalesInvoice
 
+# Not yet (or no longer) a claim on the customer, so never aged, forecast or chased.
+NOT_RECEIVABLE_STATUSES = ("draft", "pending", "rejected", "cancelled", "void", "voided")
+
 BUCKET_ORDER = ["current", "1_30", "31_60", "61_90", "90_plus"]
 BUCKET_LABELS = {
     "current": "Current",
@@ -57,6 +60,7 @@ def compute_ar_aging(
     q = db.query(UAESalesInvoice).filter(
         UAESalesInvoice.tenant_id == tenant_id,
         UAESalesInvoice.outstanding > 0,
+        UAESalesInvoice.status.notin_(NOT_RECEIVABLE_STATUSES),
     )
     if company_id:
         q = q.filter(UAESalesInvoice.company_id == company_id)

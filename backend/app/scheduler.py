@@ -88,6 +88,31 @@ def setup_close_scheduler():
     return scheduler
 
 
+async def run_agent_schedules_job():
+    """Start scheduled finance agents that are due (each time is claimed once across instances)."""
+    import asyncio
+
+    from app.services.agent_framework.triggers import run_due
+
+    try:
+        started = await asyncio.to_thread(run_due, SessionLocal)
+        if started:
+            print(f"[{datetime.now()}] Scheduled agents started: runs {started}")
+    except Exception as exc:
+        print(f"Scheduled agents job error: {exc}")
+
+
+def setup_agent_scheduler():
+    if not settings.ENABLE_AGENT_SCHEDULER:
+        return None
+    if not scheduler.running:
+        scheduler.configure(timezone=settings.CFO_SCHEDULER_TZ)
+        scheduler.start()
+    scheduler.add_job(run_agent_schedules_job, IntervalTrigger(minutes=5), id="agent_schedules",
+                      replace_existing=True, max_instances=1, coalesce=True)
+    return scheduler
+
+
 def _row_to_dict(row: Any) -> dict[str, Any]:
     if row is None:
         return {}

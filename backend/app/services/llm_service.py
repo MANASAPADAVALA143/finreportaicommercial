@@ -156,13 +156,18 @@ def chat_with_tools(
     system: str | None = None,
     max_tokens: int = 2000,
     model_id: str | None = None,
+    timeout: float | None = None,
+    max_retries: int = 2,
+    cache_prompt: bool = False,
 ) -> dict:
     """One model turn with tool definitions available.
 
     Returns plain data so callers need no SDK types:
     {"stop_reason": str, "content": [{"type": "text", "text": ...} |
-     {"type": "tool_use", "id": ..., "name": ..., "input": {...}}], "model": str}
-    The caller runs the tools and appends `tool_result` blocks for the next turn.
+     {"type": "tool_use", "id": ..., "name": ..., "input": {...}}], "model": str, "usage": {...}}
+    The caller runs the tools and appends `tool_result` blocks for the next turn. Thinking blocks are
+    returned unchanged and must be sent back with the rest of the content.
+    `timeout` is per request (SDK default when None); `cache_prompt` caches the tools and system prompt.
     """
     key = _key()
     if not key:
@@ -172,9 +177,14 @@ def chat_with_tools(
     model = model_id or DEFAULT_CLAUDE_MODEL
     kwargs: dict = {"model": model, "max_tokens": max_tokens, "messages": messages, "tools": tools}
     if system:
-        kwargs["system"] = system
+        kwargs["system"] = (
+            [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}] if cache_prompt else system
+        )
+    client_args: dict = {"api_key": key, "max_retries": max_retries}
+    if timeout is not None:
+        client_args["timeout"] = timeout
     try:
-        response = Anthropic(api_key=key).messages.create(**kwargs)
+        response = Anthropic(**client_args).messages.create(**kwargs)
     except RateLimitError as e:
         raise LLMRateLimitError(
             "AI provider rate limit reached (too many tokens or requests per minute). "
@@ -189,4 +199,16 @@ def chat_with_tools(
             content.append({"type": "text", "text": block.text})
         elif kind == "tool_use":
             content.append({"type": "tool_use", "id": block.id, "name": block.name, "input": dict(block.input or {})})
-    return {"stop_reason": response.stop_reason, "content": content, "model": model}
+        elif kind in ("thinking", "redacted_thinking"):
+            content.append(block.model_dump(mode="json", exclude_unset=True))
+    used = getattr(response, "usage", None)
+
+    def count(field: str) -> int:
+        value = getattr(used, field, 0)
+        return value if isinstance(value, int) else 0
+
+    usage = {
+        "input_tokens": count("input_tokens"), "output_tokens": count("output_tokens"),
+        "cache_read_tokens": count("cache_read_input_tokens"), "cache_write_tokens": count("cache_creation_input_tokens"),
+    }
+    return {"stop_reason": response.stop_reason, "content": content, "model": model, "usage": usage}

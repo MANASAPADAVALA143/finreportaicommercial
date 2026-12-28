@@ -9,6 +9,13 @@ export const supabase: SupabaseClient = sharedSupabase;
 
 export type Invoice = {
   id: string;
+  description?: string | null;
+  je_posted?: boolean | null;
+  je_reference?: string | null;
+  taxable_amount?: number | null;
+  vendor_gstin?: string | null;
+  hsn_sac?: string | null;
+  reverse_charge?: boolean | null;
   invoice_number: string;
   invoice_date: string;
   due_date: string;

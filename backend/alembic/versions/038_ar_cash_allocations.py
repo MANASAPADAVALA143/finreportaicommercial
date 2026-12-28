@@ -51,6 +51,24 @@ def upgrade() -> None:
     op.create_index("ix_cash_alloc_receipt_je", "uae_cash_allocations", ["receipt_je_id"])
     # Speed: all allocations for a given invoice
     op.create_index("ix_cash_alloc_invoice", "uae_cash_allocations", ["invoice_id"])
+    # Supabase offers every table in `public` to browsers. Server-only, as in supabase/migrations/068: the backend
+    # connects as the table owner, which row level security does not restrict.
+    op.execute(
+        """
+        DO $$
+        DECLARE t text; r text;
+        BEGIN
+          FOREACH t IN ARRAY ARRAY['uae_cash_allocations'] LOOP
+            EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+            FOREACH r IN ARRAY ARRAY['anon','authenticated'] LOOP
+              IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+                EXECUTE format('REVOKE ALL ON %I FROM %I', t, r);
+              END IF;
+            END LOOP;
+          END LOOP;
+        END $$;
+        """
+    )
 
 
 def downgrade() -> None:

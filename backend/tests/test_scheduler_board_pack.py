@@ -52,8 +52,8 @@ def calls(monkeypatch):
     async def no_email(*_a, **_kw):
         raise AssertionError("board packs must not be emailed to the shared CFO address")
 
-    monkeypatch.setattr(scheduler, "generate_board_pack_content", content)
-    monkeypatch.setattr(scheduler, "generate_pdf", pdf)
+    monkeypatch.setattr("app.agents.intelligence.generate_board_pack_content", content)
+    monkeypatch.setattr("app.board_pack_generator.generate_pdf", pdf)
     monkeypatch.setattr("app.notifications.send_email_alert", no_email)
     return recorded
 

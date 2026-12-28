@@ -670,14 +670,9 @@ def reconcile_ap_control(
     try:
         from app.core.supabase import get_supabase
 
-        sb = get_supabase()
-        res = (
-            sb.table("invoices")
-            .select("id,invoice_number,total_amount,payment_status,status,company_id")
-            .eq("company_id", company_id)
-            .execute()
-        )
-        for row in list(res.data or []):
+        from app.services.ap_payment_run_service import fetch_company_invoices
+
+        for row in fetch_company_invoices(get_supabase(), company_id):
             ps = str(row.get("payment_status") or "").strip().lower()
             st = str(row.get("status") or "").strip().lower()
             if ps != "paid" and st != "paid":

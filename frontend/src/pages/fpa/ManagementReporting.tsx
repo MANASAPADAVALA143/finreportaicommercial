@@ -255,7 +255,7 @@ const ManagementReporting: React.FC = () => {
               <p className="text-sm text-gray-500">{glSummary.period.start} to {glSummary.period.end} · {glSummary.je_count} JEs · GL source, not combined with Master P&L</p>
             </div>
             <div className="flex items-center gap-2">
-              <PeriodSelector workspaceId={workspaceId} onPeriodChange={(s, e) => setPeriodRange({ start: s, end: e })} />
+              <PeriodSelector workspaceId={scope?.workspaceId ?? ''} onPeriodChange={(s, e) => setPeriodRange({ start: s, end: e })} />
               <button type="button" onClick={() => handleExport('pdf')} className="px-3 py-1.5 bg-blue-600 text-white rounded-lg text-sm flex items-center gap-1">
                 <Download size={14} /> Export PDF
               </button>

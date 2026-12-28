@@ -51,6 +51,7 @@ from app.services.ar_cash_application_service import (
 )
 from app.services.ar_aging_service import compute_ar_aging
 from app.services.ar_customer_risk_service import compute_customer_risk, filter_by_risk_tier
+from app.services.ar_receipt_match import names_customer, names_invoice
 from app.services.dunning_service import get_dunning_history, get_dunning_templates, run_dunning as run_dunning_service
 from app.services.recurring_invoice_service import (
     cancel_template,
@@ -159,7 +160,9 @@ def _flag_overdue(inv: UAESalesInvoice, today: date, db: Session) -> bool:
             inv.overdue_notified_at = datetime.utcnow()
             db.add(inv)
         return True
-    return inv.status == "overdue"
+    return inv.status == "overdue" or bool(
+        inv.status in ("posted", "partial") and inv.due_date and inv.due_date < today and _f(inv.outstanding) > 0
+    )
 
 
 def _invoice_dict(inv: UAESalesInvoice, today: date, db: Session, einvoicing_status: str | None = None) -> dict[str, Any]:
@@ -905,15 +908,16 @@ def auto_match_payment(body: AutoMatchIn, request: Request, db: Session = Depend
         .filter(
             UAESalesInvoice.tenant_id == ws,
             UAESalesInvoice.company_id == cid,
-            UAESalesInvoice.status.in_(["sent", "overdue", "partial"]),
+            UAESalesInvoice.status.in_(["sent", "posted", "overdue", "partial"]),
             UAESalesInvoice.outstanding > 0,
         )
         .all()
     )
 
-    bank_q = db.query(UAEBankStatementLine).join(UAEBankStatement).filter(
+    bank_q = db.query(UAEBankStatementLine).join(UAEBankStatement).join(UAEBankAccount).filter(
         UAEBankStatement.tenant_id == ws,
-        UAEBankStatementLine.match_status.in_(["unmatched", None, ""]),
+        UAEBankAccount.company_id == cid,
+        UAEBankStatementLine.match_status.in_(["unmatched", "suggested", ""]),
         UAEBankStatementLine.credit > 0,
     )
     if body.bank_account_code:
@@ -933,42 +937,43 @@ def auto_match_payment(body: AutoMatchIn, request: Request, db: Session = Depend
 
     for bl in bank_lines:
         amt = _f(bl.credit)
-        ref = (bl.description or bl.reference or "").lower()
-        best = None
-        best_score = 0.0
-        for inv in open_invoices:
-            if inv.id in used_invoices:
-                continue
-            out = _f(inv.outstanding)
-            score = 0.0
-            if abs(out - amt) < 0.01:
-                score = 0.95
-            elif abs(out - amt) <= 100:
-                score = 0.75
-            inv_ref = (inv.invoice_number or "").lower()
-            if inv_ref and inv_ref in ref:
-                score = min(1.0, score + 0.2)
-            if score > best_score:
-                best_score = score
-                best = inv
-        if best and best_score >= 0.9:
+        text = f"{bl.description or ''} {bl.reference or ''}"
+        available = [i for i in open_invoices if i.id not in used_invoices]
+        same = [i for i in available if abs(_f(i.outstanding) - amt) < 0.01]
+        named = [i for i in available if names_invoice(i.invoice_number, text)]
+        payer = [i for i in same if i.customer and names_customer(i.customer.name, text)]
+        # An equal amount alone is not proof of who paid: the line must also identify the invoice or the customer.
+        best = named[0] if len(named) == 1 and named[0] in same else payer[0] if not named and len(payer) == 1 else None
+        if best:
+            confidence = 1.0 if named else 0.95
             matched.append({
                 "invoice_id": best.id,
                 "invoice_number": best.invoice_number,
                 "amount": amt,
-                "confidence": round(best_score, 2),
+                "confidence": confidence,
             })
             used_invoices.add(best.id)
-            bl.match_status = "matched"
-            bl.match_confidence = best_score
+            # No receipt is posted here, so the line stays open until reconciliation links it to the ledger.
+            bl.match_status = "suggested"
+            bl.ai_narration = f"suggested:invoice:{best.id}"
+            bl.match_confidence = confidence
             db.add(bl)
-        elif best and best_score >= 0.7:
+            continue
+        close = [i for i in available if abs(_f(i.outstanding) - amt) <= 100]
+        options = named or same or close
+        if options:
+            options = sorted(options, key=lambda i: abs(_f(i.outstanding) - amt))
             needs_review.append({
-                "invoice_id": best.id,
-                "invoice_number": best.invoice_number,
+                "invoice_id": options[0].id,
+                "invoice_number": options[0].invoice_number,
                 "amount": amt,
-                "confidence": round(best_score, 2),
-                "reason": "Amount close but not exact",
+                "confidence": 0.75 if named or same else 0.7,
+                "reason": ("Invoice named, but the amount differs or more than one is named" if named
+                           else f"Same amount as {len(same)} open invoice(s), but the payer is not identified" if same
+                           else "Amount close but not exact"),
+                "candidates": [{"invoice_id": i.id, "invoice_number": i.invoice_number,
+                                "customer": i.customer.name if i.customer else None, "outstanding": _f(i.outstanding)}
+                               for i in options[:10]],
             })
         else:
             unmatched.append({"amount": amt, "reference": bl.reference or bl.description})
@@ -1239,6 +1244,8 @@ def post_receipt(body: UnallocatedReceiptIn, request: Request, db: Session = Dep
         raise HTTPException(status_code=400, detail=exc.message) from exc
     except PeriodControlError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    from app.services.agent_framework.triggers import emit
+    emit("customer_receipt_posted", workspace_id=ws, company_id=body.company_id, event_key=result["receipt_je_id"])
     return result
 
 

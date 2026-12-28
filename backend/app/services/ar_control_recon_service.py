@@ -15,6 +15,7 @@ Exceptions raised when:
 """
 from __future__ import annotations
 
+import re
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
@@ -292,6 +293,9 @@ def _unapplied_receipts(
         allocated = _money(alloc_sums.get(je.id, 0))
         balance = round(total - allocated, 2)
         if balance > 0.01:
+            # post_unallocated_receipt records the payer on the bank line.
+            payer = next((m.group(1) for line in je.lines
+                          if (m := re.fullmatch(r"Receipt from customer (\S+)", (line.description or "").strip()))), None)
             unapplied.append({
                 "receipt_je_id": je.id,
                 "entry_date": je.entry_date.isoformat() if je.entry_date else None,
@@ -299,13 +303,14 @@ def _unapplied_receipts(
                 "allocated": allocated,
                 "unallocated_balance": balance,
                 "description": je.description,
+                "customer_id": payer,
             })
             total_unapplied += balance
 
     return {
         "count": len(unapplied),
         "total_unapplied": round(total_unapplied, 2),
-        "items": unapplied[:20],
+        "items": unapplied,
     }
 
 

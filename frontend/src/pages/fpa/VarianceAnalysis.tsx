@@ -17,7 +17,7 @@ import type { PeriodType, CompareType, DepartmentType, CurrencyType, CurrencyFor
 import { postCfoAgentRun } from '../../services/cfoAgents';
 import { useCompany } from '../../context/CompanyContext';
 import PeriodSelector from '../../components/PeriodSelector';
-import { fetchGLSummary, glSummaryToVarianceRows, getCurrentPeriod } from '../../services/glSummary.service';
+import { budgetLinesToVarianceRows, fetchBudgetLines, fetchGLSummary, getCurrentPeriod } from '../../services/glSummary.service';
 import { exportVarianceExcelWithAI } from '../../utils/fpa/excelExport';
 import { writeFpaSharedRecord } from '../../utils/fpaReportingIntegrity';
 import {
@@ -195,11 +195,14 @@ export const VarianceAnalysis = () => {
     const requestKey = scopeKey;
     const companyId = scope.companyId;
     const workspaceId = scope.workspaceId;
-    void fetchGLSummary(companyId, workspaceId, periodRange.start, periodRange.end)
-      .then((summary) => {
+    void Promise.all([
+      fetchGLSummary(companyId, workspaceId, periodRange.start, periodRange.end),
+      fetchBudgetLines(companyId, periodRange.start, periodRange.end).catch(() => []),
+    ])
+      .then(([summary, budgetLines]) => {
         if (!isCurrent(requestKey)) return;
         if (summary.has_data) {
-          setUploadedDataOnly(glSummaryToVarianceRows(summary));
+          setUploadedDataOnly(budgetLinesToVarianceRows(budgetLines));
           setGlMeta({ je_count: summary.je_count, start: periodRange.start, end: periodRange.end });
           setUsingGlData(true);
           setCurrency('AED');
@@ -1026,7 +1029,7 @@ export const VarianceAnalysis = () => {
               Loaded from UAE GL — {glMeta.je_count} journal entries ({glMeta.start} to {glMeta.end})
             </span>
             <PeriodSelector
-              workspaceId={workspaceId}
+              workspaceId={scope?.workspaceId ?? ''}
               onPeriodChange={(start, end) => setPeriodRange({ start, end })}
             />
           </div>
@@ -1037,7 +1040,7 @@ export const VarianceAnalysis = () => {
       <div className="max-w-[1600px] mx-auto px-6 py-8">
         {currentVarianceData.length === 0 ? (
           <div style={{ textAlign: 'center', padding: '60px' }}>
-            <p className="text-gray-600 text-lg mb-6">Upload your trial balance to see variance analysis</p>
+            <p className="text-gray-600 text-lg mb-6">{usingGlData ? 'Ledger actuals are loaded, but there is no uploaded budget for this month to compare them with.' : 'Upload your trial balance to see variance analysis'}</p>
             <button
               onClick={() => setShowUploadModal(true)}
               className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium transition"
@@ -1130,7 +1133,7 @@ export const VarianceAnalysis = () => {
             <AICommentary
               varianceData={currentVarianceData}
               period={periodLabel}
-              entityName={activeCompany?.name || 'FinReport AI'}
+              entityName={activeCompany?.company_name || 'FinReport AI'}
               currency={currency}
               currencyFormat={currencyFormat}
             />

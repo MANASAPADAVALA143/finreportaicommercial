@@ -1,5 +1,7 @@
 # Go Live — AWS EC2 (API) + Vercel (UI)
 
+> **Retired.** Production now runs on Render, Supabase and Vercel. Use [the current plan](production-plan-038-039.md).
+
 > **Current stack:** Vercel frontend + **AWS EC2** backend + **AWS RDS** database.  
 > Full EC2 guide: [`deploy/ec2/README.md`](../deploy/ec2/README.md)  
 > Railway steps below are **deprecated** — kept for reference only.

@@ -9,6 +9,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.database import engine
@@ -328,6 +329,14 @@ def _mark_invoice_payment_status(
             company_id=company_id,
             workspace_id=workspace_id,
         )
+        # The invoice carries no workspace here, so the company must prove it.
+        try:
+            _assert_company_in_workspace(company_id, workspace_id)
+        except ValueError as exc:
+            raise SupabaseSyncUpdateError(
+                "SYNC_WORKSPACE_MISMATCH",
+                f"Company {company_id} is not in workspace {workspace_id}; refusing company-only sync",
+            ) from exc
         res = _update_with_filters(id=invoice_id, company_id=company_id)
         _assert_single_updated_row(res, invoice_id=invoice_id, scope="company-only")
         return {"ok": True, "invoice_id": invoice_id, "rows": 1, "scope": "company-only"}
@@ -364,6 +373,20 @@ def _mark_invoice_payment_status(
     )
 
 
+def fetch_company_invoices(sb: Any, company_id: str, page_size: int = 1000) -> list[dict[str, Any]]:
+    """Every invoice row of one company. Supabase returns at most 1,000 rows per request, so this reads page by
+    page; it reads all columns because optional ones (category, property_id) do not exist in every project."""
+    rows: list[dict[str, Any]] = []
+    while True:
+        page = list(
+            sb.table("invoices").select("*").eq("company_id", company_id).order("id")
+            .range(len(rows), len(rows) + page_size - 1).execute().data or []
+        )
+        rows += page
+        if len(page) < page_size:
+            return rows
+
+
 def list_eligible_invoices(
     db: Session,
     *,
@@ -383,7 +406,6 @@ def list_eligible_invoices(
     Invoices are then filtered by ``company_id``; optional ``invoices.workspace_id``
     must match when present. Rows missing ``company_id`` are excluded.
     """
-    _ = db
     from app.core.supabase import get_supabase
 
     workspace_id = (workspace_id or "").strip()
@@ -392,28 +414,8 @@ def list_eligible_invoices(
         raise ValueError("workspace_id and company_id are required for eligibility")
     _assert_company_in_workspace(company_id, workspace_id)
 
-    sb = get_supabase()
-    select_cols = (
-        "id,invoice_number,vendor_name,total_amount,vat_amount,net_amount,"
-        "invoice_date,due_date,payment_status,status,company_id,currency,"
-        "category,property_id,property_name,je_posted,workspace_id"
-    )
-    try:
-        res = (
-            sb.table("invoices")
-            .select(select_cols)
-            .eq("company_id", company_id)
-            .execute()
-        )
-    except Exception:
-        # Older schemas without invoices.workspace_id
-        res = (
-            sb.table("invoices")
-            .select(select_cols.replace(",workspace_id", ""))
-            .eq("company_id", company_id)
-            .execute()
-        )
-    rows = list(res.data or [])
+    rows = fetch_company_invoices(get_supabase(), company_id)
+    outstanding = _supporting_outstanding(db, workspace_id=workspace_id, company_id=company_id)
     out: list[dict[str, Any]] = []
     today = date.today()
     cat_filter = (category or "").strip().lower()
@@ -467,6 +469,15 @@ def list_eligible_invoices(
         # Exclude fully settled / paid; keep partial (payment_status=partial) eligible.
         if str(row.get("payment_status") or "").strip().lower() == "paid":
             continue
+        # The amount payable is what the subledger still owes, not the invoice total.
+        payable = outstanding.get(str(row.get("invoice_number") or ""))
+        if payable is not None:
+            if payable <= 0.009:
+                continue
+            if gross > 0 and payable < gross:
+                vat = round(vat * payable / gross, 2)
+                net = round(payable - vat, 2)
+                gross = payable
         out.append(
             {
                 "id": row.get("id"),
@@ -492,6 +503,41 @@ def list_eligible_invoices(
         )
     out.sort(key=lambda r: r.get("due_date") or "9999-99-99")
     return out
+
+
+def _supporting_outstanding(db: Session, *, workspace_id: str, company_id: str) -> dict[str, float]:
+    """Outstanding per invoice number from the supporting AP subledger (newest row wins, as settlement does)."""
+    from app.models.uae_ap import UAEPurchaseInvoice
+
+    rows = (
+        db.query(UAEPurchaseInvoice.invoice_number, UAEPurchaseInvoice.outstanding)
+        .filter(UAEPurchaseInvoice.tenant_id == workspace_id, UAEPurchaseInvoice.company_id == company_id)
+        .order_by(UAEPurchaseInvoice.created_at.asc())
+        .all()
+    )
+    return {str(number): round(_f(amount), 2) for number, amount in rows if number}
+
+
+def _invoices_in_open_runs(db: Session, *, workspace_id: str, company_id: str, invoice_ids: list[str]) -> dict[str, str]:
+    """Invoice id -> run number for runs that can still pay it (each approved run exports its own bank file)."""
+    rows = (
+        db.query(ApPaymentRunItem.invoice_id, ApPaymentRun.run_number)
+        .join(ApPaymentRun, ApPaymentRun.id == ApPaymentRunItem.payment_run_id)
+        .filter(
+            ApPaymentRun.workspace_id == workspace_id,
+            ApPaymentRun.company_id == company_id,
+            ApPaymentRun.status.in_(["draft", "pending_approval", "approved"]),
+            ApPaymentRunItem.invoice_id.in_(invoice_ids),
+        )
+        .all()
+    )
+    return {str(iid): str(number) for iid, number in rows}
+
+
+def _lock_company_runs(db: Session, company_id: str) -> None:
+    """Serialise run creation per company so two requests cannot both claim an invoice or run number."""
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"ap_payment_run:{company_id}"})
 
 
 def next_run_number(db: Session, workspace_id: str, company_id: str) -> str:
@@ -522,9 +568,14 @@ def create_payment_run(
 ) -> ApPaymentRun:
     """Create draft run from Supabase invoice ids (authoritative InvoiceFlow store)."""
     ensure_payment_runs_table()
-    ids = [str(i).strip() for i in invoice_ids if str(i).strip()]
+    ids = list(dict.fromkeys(str(i).strip() for i in invoice_ids if str(i).strip()))
     if not ids:
         raise ValueError("invoice_ids required")
+    _lock_company_runs(db, company_id)
+    claimed = _invoices_in_open_runs(db, workspace_id=workspace_id, company_id=company_id, invoice_ids=ids)
+    if claimed:
+        iid, number = next(iter(claimed.items()))
+        raise ValueError(f"Invoice {iid} is already in open payment run {number}")
 
     eligible = {
         str(r["id"]): r
