@@ -12,6 +12,10 @@ const AIInsights: React.FC<AIInsightsProps> = ({ kpis }) => {
   const [loading, setLoading] = useState(false);
 
   const generateInsights = async () => {
+    if (kpis.length === 0) {
+      setInsights('There are no KPIs with uploaded actuals and budget to comment on yet.');
+      return;
+    }
     setLoading(true);
     try {
       const criticalKPIs = kpis.filter(k => k.status === 'critical');
@@ -25,12 +29,8 @@ ${criticalKPIs.map(k => `- ${k.title}: ${k.formattedValue} vs target ${k.unit ==
 PERFORMING WELL:
 ${goodKPIs.slice(0, 3).map(k => `- ${k.title}: ${k.formattedValue}`).join('\n')}
 
-KEY METRICS:
-- Revenue: ₹33Cr vs ₹35Cr budget (-5.7%)
-- Gross Margin: 43.9% vs 51.4% target (-7.5pp)
-- Net Profit: ₹5.1Cr vs ₹8.1Cr budget (-37%)
-- Cash Conversion Cycle: 66 days vs 45 day target
-- DSO: 46 days (customers paying late)
+ALL KPIs (use only these figures):
+${kpis.map(k => `- ${k.title}: ${k.formattedValue}`).join('\n')}
 
 Provide:
 1. TOP 3 URGENT ACTIONS (what CFO must do TODAY)

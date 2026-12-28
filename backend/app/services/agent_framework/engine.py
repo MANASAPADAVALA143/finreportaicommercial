@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.core.database import SessionLocal
 from app.models.agent_framework import AgentConfig, AgentExecution, AgentExecutionTool, AgentFinding
 from app.models.company_setup import UaeCompanyProfile
-from app.services.agent_framework import pricing, providers
+from app.services.agent_framework import kill_switch, pricing, privacy, providers
 from app.services.agent_framework.core import (
     ANALYSE, DATA_NOTICE, READ, Tool, ToolContext, ToolInputError, collect_evidence, fit, number_supported,
     unsupported_figures, validate,
@@ -114,6 +114,8 @@ def create_execution(db: Session, *, workspace_id: str, company_id: str, agent_k
             if prior.agent_key != agent_key:
                 raise RunRefused("idempotency_conflict", "This request key was already used for another agent")
             return prior, False
+        if kill_switch.halted(db):
+            raise RunRefused("agents_halted", kill_switch.MESSAGE)
         if cfg is None or not cfg.enabled:
             raise RunRefused("agent_disabled", f"{agent.name} is not enabled for this company")
         if not providers.provider_status()["configured"]:
@@ -169,7 +171,7 @@ def _call_tool(ctx: ToolContext, allowed: dict[str, Tool], step: int, name: str,
                 ctx.db.commit()
                 if ctx.db.get_bind().dialect.name == "postgresql":
                     ctx.db.execute(text("SET TRANSACTION READ ONLY"))
-            data = fit(tool.handler(ctx, args))
+            data = privacy.minimise(fit(tool.handler(ctx, args)))
             numbers: set = set()
             for s in data.get("signals") or []:
                 s["ref"] = s.get("ref") or name  # a total has no single record: it cites the tool that computed it
@@ -320,13 +322,15 @@ def _loop(db: Session, ex: AgentExecution, session_factory, budget: Decimal | No
     children = Decimal(0)
     ctx.delegate = _delegate(ctx, lambda: limit - Decimal(str(ex.cost_usd)) - children, deadline)
     specs = [t.spec() for t in allowed.values()]
-    messages: list[dict] = [{"role": "user", "content": ex.request_text}]
+    messages: list[dict] = [{"role": "user", "content": privacy.clean_text(ex.request_text)}]
     corrected = nudged = False
 
     while True:
         db.refresh(ex)
         if ex.cancel_requested:
             raise RunStopped("cancelled", "Stopped by a user", "cancelled")
+        if kill_switch.halted(db):
+            raise RunStopped("agents_halted", kill_switch.MESSAGE, "cancelled")
         left = deadline - time.monotonic()
         if left <= 5:
             raise RunStopped("time_limit", "The run reached its time limit before it finished")
@@ -364,6 +368,8 @@ def _loop(db: Session, ex: AgentExecution, session_factory, budget: Decimal | No
 
         results = []
         for n, call in enumerate(calls):
+            if kill_switch.halted(db):
+                raise RunStopped("agents_halted", kill_switch.MESSAGE, "cancelled")
             if n >= MAX_TOOL_CALLS_PER_TURN:
                 result, ok = {"error": f"At most {MAX_TOOL_CALLS_PER_TURN} tool calls at a time"}, False
             elif ex.turns > max_steps and call["name"] != "submit_result":

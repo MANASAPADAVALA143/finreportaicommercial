@@ -26,7 +26,17 @@ It asks for the key without showing it, keeps it in memory and tests all six age
 | Isolation | Another company's figures never appear, even when asked for |
 | Tokens and cost | Usage is recorded and the cost matches the price list |
 
-`-Rehearsal` runs the suite with mocked answers, free. That tests the suite, not the AI.
+Before spending anything, run the two free checks:
+
+```powershell
+.\scripts\run_live_ai_acceptance.ps1 -Rehearsal
+```
+
+```powershell
+python -m pytest tests/test_staging_live_suite_ready.py -v
+```
+
+The first runs the suite with mocked answers. The second proves that every fact the live checks look for reaches the model after the privacy filter. Neither tests the AI.
 
 To use AI in the staging app itself, set these in `backend/.env.staging` on the server (see `.env.staging.example`):
 
@@ -35,6 +45,7 @@ To use AI in the staging app itself, set these in `backend/.env.staging` on the 
 | `ANTHROPIC_API_KEY` | The staging key |
 | `ANTHROPIC_MODEL` | `claude-sonnet-4-6` by default. `claude-sonnet-5-6` is newer and listed at a third less per token |
 | `AGENT_PROVIDER` | Empty |
+| `AGENTS_HALTED` | `false`. `true` stops every agent |
 
 ## Live Supabase invoice test
 

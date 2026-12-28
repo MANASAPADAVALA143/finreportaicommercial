@@ -19,7 +19,8 @@ from app.middleware.workspace import WorkspaceContext, validate_workspace
 from app.models.agent_framework import AgentApproval, AgentConfig, AgentExecution, AgentExecutionTool, AgentFinding, AgentTrigger
 from app.models.workspace_audit import WorkspaceAuditLog
 from app.routers.internal_audit import Scope, _manage, _read, _row, _write
-from app.services.agent_framework import approvals, engine, pricing, providers, triggers
+from app.core.tenant_scope import is_super_admin, platform_admin
+from app.services.agent_framework import approvals, engine, kill_switch, pricing, providers, triggers
 from app.services.agent_framework.actions import ACTIONS
 from app.services.agent_framework.registry import AGENTS, instructions
 
@@ -66,13 +67,14 @@ def _config(row: AgentConfig | None) -> dict[str, Any]:
 # ── Overview and catalogue ───────────────────────────────────────────────────
 
 @router.get("/overview")
-def overview(s: Scope = Depends(_read), db: Session = Depends(get_db)):
+def overview(s: Scope = Depends(_read), ctx: WorkspaceContext = Depends(validate_workspace), db: Session = Depends(get_db)):
     approvals.expire_old(db, s.workspace_id, s.company_id)
     count = lambda m, *f: db.query(func.count(m.id)).filter(*s.filter(m), *f).scalar()  # noqa: E731
     since = datetime.now(timezone.utc) - timedelta(days=30)
     recent = AgentExecution.created_at >= since
     return {
         "provider": providers.provider_status(),
+        "kill_switch": {**kill_switch.status(db), "can_change": is_super_admin(ctx)},
         "agents_enabled": count(AgentConfig, AgentConfig.enabled.is_(True)), "agents_total": len(AGENTS),
         "running": count(AgentExecution, AgentExecution.status.in_(engine.ACTIVE)),
         "runs_30d": count(AgentExecution, recent), "failed_30d": count(AgentExecution, recent, AgentExecution.status == "failed"),
@@ -83,6 +85,22 @@ def overview(s: Scope = Depends(_read), db: Session = Depends(get_db)):
         "events": triggers.EVENTS, "models": sorted(pricing.PRICES),
         "action_types": {k: {"label": a.label, "effect": a.effect} for k, a in ACTIONS.items()},
     }
+
+
+class KillSwitchIn(BaseModel):
+    halted: bool
+    note: str | None = Field(default=None, max_length=500)
+
+
+@router.put("/kill-switch")
+def set_kill_switch(body: KillSwitchIn, ctx: WorkspaceContext = Depends(platform_admin), db: Session = Depends(get_db)):
+    """Stops or restarts every agent in every workspace. Platform admins only."""
+    email = getattr(ctx.user, "email", None)
+    kill_switch.set_halted(db, body.halted, email)
+    engine.audit(db, ctx.workspace_id, None, "agent.kill_switch.on" if body.halted else "agent.kill_switch.off", "agent", "*",
+                 email, {"note": body.note})
+    db.commit()
+    return kill_switch.status(db)
 
 
 @router.get("/agents")

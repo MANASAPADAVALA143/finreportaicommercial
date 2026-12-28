@@ -58,48 +58,64 @@ export function getCurrentPeriod(): { start: string; end: string } {
   };
 }
 
-/** Map GL summary to variance analysis rows (budget = prior month proxy at 95%/105%). */
-export function glSummaryToVarianceRows(summary: GLSummary) {
-  const mk = (category: string, actual: number, accountType: 'income' | 'expense', budgetFactor: number) => {
-    const budget = actual * budgetFactor;
-    const variance = actual - budget;
-    const variancePct = budget !== 0 ? (variance / budget) * 100 : 0;
-    return {
-      id: `gl-${category.toLowerCase().replace(/\s+/g, '-')}`,
-      category,
+export interface BudgetLine {
+  label: string;
+  account_code: string | null;
+  account_type: string | null;
+  actual: number | null;
+  budget: number | null;
+  variance: number | null;
+  variance_pct: number | null;
+  favourable: boolean | null;
+  ytd_actual: number | null;
+  ytd_budget: number | null;
+}
+
+/** Uploaded budget against the posted ledger for one month. Empty when no budget was uploaded or the range is not one month. */
+export async function fetchBudgetLines(companyId: string, start: string, end: string): Promise<BudgetLine[]> {
+  if (start.slice(0, 7) !== end.slice(0, 7)) return [];
+  const params = new URLSearchParams({ company_id: companyId, period: start.slice(0, 7) });
+  const base = import.meta.env.VITE_API_URL?.trim() || backendOrigin();
+  const res = await fetch(`${base}/api/uae/full/budget-vs-actual?${params}`, { headers: hdrs() });
+  if (!res.ok) throw new Error('Budget could not be loaded');
+  return (await res.json()).budget_lines ?? [];
+}
+
+/** Variance rows from real budgets only. A line without both an actual and a budget is left out, never estimated. */
+export function budgetLinesToVarianceRows(lines: BudgetLine[]) {
+  return lines.flatMap((l, i) => {
+    if (l.actual === null || l.budget === null) return [];
+    const variance = l.variance ?? l.actual - l.budget;
+    const pct = l.variance_pct ?? 0;
+    const ytdActual = l.ytd_actual ?? l.actual;
+    const ytdBudget = l.ytd_budget ?? l.budget;
+    const size = Math.abs(pct);
+    return [{
+      id: `gl-${l.account_code ?? i}`,
+      category: l.label,
       isHeader: false,
-      actual,
-      budget,
+      actual: l.actual,
+      budget: l.budget,
       variance,
-      variancePct,
-      favorable: accountType === 'income' ? variance >= 0 : variance <= 0,
-      ytdActual: actual,
-      ytdBudget: budget,
-      ytdVariance: variance,
-      ytdVariancePct: variancePct,
-      priorYear: 0,
-      priorYearVariancePct: 0,
+      variancePct: pct,
+      favorable: l.favourable ?? true,
+      ytdActual,
+      ytdBudget,
+      ytdVariance: ytdActual - ytdBudget,
+      ytdVariancePct: ytdBudget ? ((ytdActual - ytdBudget) / ytdBudget) * 100 : 0,
       hasChildren: false,
       isExpanded: false,
-      threshold: 'ok' as const,
+      threshold: size > 10 ? ('critical' as const) : size >= 5 ? ('warning' as const) : ('ok' as const),
       level: 0,
       department: 'All Depts',
       owner: 'CFO',
       trend: [],
-      accountType,
-    };
-  };
-  return [
-    mk('Revenue', summary.revenue, 'income', 0.95),
-    mk('Cost of Goods Sold', summary.cogs, 'expense', 1.05),
-    mk('Operating Expenses', summary.opex, 'expense', 1.05),
-    mk('Gross Profit', summary.gross_profit, 'income', 0.95),
-    mk('EBITDA', summary.ebitda, 'income', 0.95),
-    mk('Net Profit', summary.net_profit, 'income', 0.95),
-  ];
+      accountType: ['income', 'revenue'].includes((l.account_type ?? '').toLowerCase()) ? ('income' as const) : ('expense' as const),
+    }];
+  });
 }
 
-/** Build KPI dashboard objects from GL summary. */
+/** KPIs from the ledger. The ledger holds no targets, so none is given and no KPI is rated good or bad. */
 export function glSummaryToKPIs(summary: GLSummary) {
   const fmt = (n: number) => n;
   return {
@@ -107,10 +123,6 @@ export function glSummaryToKPIs(summary: GLSummary) {
       id: 'total-revenue',
       name: 'Total Revenue',
       value: fmt(summary.revenue),
-      target: summary.revenue * 0.95,
-      variance: 5,
-      status: 'good' as const,
-      trend: 'up' as const,
       unit: 'currency' as const,
       source: 'UAE GL',
     }],
@@ -119,10 +131,6 @@ export function glSummaryToKPIs(summary: GLSummary) {
         id: 'gross-margin',
         name: 'Gross Margin %',
         value: summary.gross_margin,
-        target: summary.gross_margin,
-        variance: 0,
-        status: 'good' as const,
-        trend: 'up' as const,
         unit: 'percentage' as const,
         source: 'UAE GL',
       },
@@ -130,10 +138,6 @@ export function glSummaryToKPIs(summary: GLSummary) {
         id: 'ebitda-margin',
         name: 'EBITDA Margin %',
         value: summary.ebitda_margin,
-        target: summary.ebitda_margin,
-        variance: 0,
-        status: 'good' as const,
-        trend: 'up' as const,
         unit: 'percentage' as const,
         source: 'UAE GL',
       },
@@ -141,10 +145,6 @@ export function glSummaryToKPIs(summary: GLSummary) {
         id: 'net-profit',
         name: 'Net Profit',
         value: fmt(summary.net_profit),
-        target: summary.net_profit,
-        variance: 0,
-        status: 'good' as const,
-        trend: 'up' as const,
         unit: 'currency' as const,
         source: 'UAE GL',
       },
@@ -153,10 +153,6 @@ export function glSummaryToKPIs(summary: GLSummary) {
       id: 'cash',
       name: 'Cash Balance',
       value: fmt(summary.cash),
-      target: summary.cash,
-      variance: 0,
-      status: 'good' as const,
-      trend: 'up' as const,
       unit: 'currency' as const,
       source: 'UAE GL',
     }],

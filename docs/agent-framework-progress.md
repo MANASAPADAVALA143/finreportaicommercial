@@ -1,6 +1,8 @@
 # Core finance completion and finance agents: progress
 
-Last updated 28 December 2026. Branch `feature/agent-framework`, based on `31c393d`. The first part is committed locally (`1823bce`). The final acceptance work below is not committed. Nothing is pushed or deployed.
+Last updated 28 December 2026. Branch `feature/agent-framework`, based on `31c393d`. Committed locally: `1823bce` and `309b4ad`. The release preparation followed in the next commit. The branch is pushed to GitHub; nothing is merged or deployed.
+
+**Current status: [release readiness report](release-readiness.md).** The sections below describe the state at `309b4ad`, except where noted.
 
 | Phase | Status |
 |---|---|
@@ -65,7 +67,7 @@ The 54 live AI checks are skipped in this run.
 | GulfTax | 85 | Not part of this work |
 | `ap-invoices/ca-firm` | 38 | Unused files with wrong import paths |
 | AP screens and helpers | 26 | Type definitions only, as far as reviewed |
-| Other modules | 33 | **Three FP&A pages use `workspaceId` without defining it and will fail when that part is shown**: KPIDashboard, ManagementReporting, VarianceAnalysis. Left alone as unrelated |
+| Other modules | 29 | Three FP&A pages used an undefined `workspaceId`. Fixed since |
 
 ## Phase 1: defects found on staging and fixed
 
@@ -108,7 +110,8 @@ Thirteen of the first 20 acceptance tests failed. All 20 pass now (`tests/test_s
 - Figures and references the tools did not return are sent back once for correction, then marked as unconfirmed.
 - Agents are off until an owner or finance manager enables them for a company. Limits apply per run and per day, for cost and number of runs.
 - A reminder is refused while an unallocated receipt covers the invoice or may do so.
-- Customer email addresses and bank account numbers are not sent to the model. Names, invoice numbers, amounts and bank descriptions are.
+- A platform admin can stop every agent at once, or set `AGENTS_HALTED=true` on the server.
+- Contact details, bank account numbers, tax numbers and staff identities are not sent to the model. Names, invoice numbers, amounts and bank descriptions are.
 - The mock model is labelled on every result and refused in production.
 
 ## Limits of the testing
@@ -116,7 +119,7 @@ Thirteen of the first 20 acceptance tests failed. All 20 pass now (`tests/test_s
 - No AI key was available. Tool choice, wording, speed and real cost with a live model are untested.
 - The invoice store was simulated in most tests. Six tests used the real client and data API on a local copy, never a hosted project.
 - Windows blocked a scikit-learn file on the test computer, so a stand-in was used. Features that depend on it were not exercised.
-- `test_ap_slice1_pg_concurrency.py` was not run because it drops tables. PPKG tests were left out as instructed.
+- `test_ap_slice1_pg_concurrency.py` drops tables, so it was run only on a throwaway database. PPKG tests were left out as instructed.
 
 ## Outstanding
 

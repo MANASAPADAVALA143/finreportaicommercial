@@ -120,6 +120,25 @@ def upgrade() -> None:
     )
     op.create_index("ix_agent_triggers_workspace_id", "agent_triggers", ["workspace_id"])
     op.create_index("ix_agent_trigger_due", "agent_triggers", ["enabled", "kind", "next_run_at"])
+    # Supabase offers every table in `public` to browsers. Server-only, as in supabase/migrations/068: the backend
+    # connects as the table owner, which row level security does not restrict.
+    op.execute(
+        """
+        DO $$
+        DECLARE t text; r text;
+        BEGIN
+          FOREACH t IN ARRAY ARRAY['agent_configs','agent_executions','agent_execution_tools','agent_findings',
+                                   'agent_approvals','agent_triggers'] LOOP
+            EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+            FOREACH r IN ARRAY ARRAY['anon','authenticated'] LOOP
+              IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+                EXECUTE format('REVOKE ALL ON %I FROM %I', t, r);
+              END IF;
+            END LOOP;
+          END LOOP;
+        END $$;
+        """
+    )
 
 
 def downgrade() -> None:

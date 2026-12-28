@@ -32,7 +32,7 @@ export function AgentsTab({ companyId, overview, agents, changed, openRun }: Pro
               </div>
             </dl>
             <div className="mt-4 flex gap-2">
-              <button className={btnPrimary} disabled={!a.config.enabled || !overview.provider.configured} onClick={() => setRunning(a)}>Run</button>
+              <button className={btnPrimary} disabled={!a.config.enabled || !overview.provider.configured || overview.kill_switch.halted} onClick={() => setRunning(a)}>Run</button>
               <button className={btn} onClick={() => setConfiguring(a)}>Configure</button>
             </div>
           </Card>

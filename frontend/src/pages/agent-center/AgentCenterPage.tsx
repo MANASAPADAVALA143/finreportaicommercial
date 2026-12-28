@@ -6,6 +6,7 @@ import { GOLD, NAVY } from '../ai-cfo/parts';
 import { ErrorBanner } from '../internal-audit/shared';
 import { AgentsTab } from './AgentsTab';
 import { AuditTab, SchedulesTab, UsageTab } from './OpsTabs';
+import { KillSwitchBar } from './KillSwitchBar';
 import { Empty, usd, useLoad } from './parts';
 import { ApprovalsTab, FindingsTab } from './ReviewTabs';
 import { RunsTab } from './RunsTab';
@@ -66,6 +67,7 @@ export function Centre({ companyId, company, currency }: { companyId: string; co
       </div>
       <main className="space-y-4 p-6">
         <ErrorBanner message={error} />
+        {o && <KillSwitchBar companyId={companyId} state={o.kill_switch} changed={reload} />}
         {o && !o.provider.configured && <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">No AI provider is set up on the server, so agents cannot run yet. You can still configure them.</p>}
         {o?.provider.mocked && <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">Test mode: agents use mocked AI responses. No AI model is called.</p>}
         {!data && !error && <Empty>Loading…</Empty>}

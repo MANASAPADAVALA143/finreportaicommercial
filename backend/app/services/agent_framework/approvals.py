@@ -9,6 +9,7 @@ from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.models.agent_framework import AgentApproval
+from app.services.agent_framework import kill_switch
 from app.services.agent_framework.actions import ACTIONS, payload_sha
 from app.services.ai_close import controls as close_controls
 
@@ -54,6 +55,8 @@ def decide(db: Session, row: AgentApproval, *, approve: bool, note: str | None, 
            user_id: str | None, role: str | None) -> dict[str, Any]:
     """Reject, or approve and run the business service. The claim is atomic, so an action runs at most once."""
     if approve:
+        if kill_switch.halted(db):
+            raise DecisionError(f"{kill_switch.MESSAGE}. Approved actions cannot run until they are restarted")
         check_controls(db, row, user_email=user_email, user_id=user_id, role=role)
     claimed = db.execute(
         update(AgentApproval)

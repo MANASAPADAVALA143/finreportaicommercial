@@ -283,7 +283,7 @@ const KPIDashboard: React.FC = () => {
         <div className="max-w-[1800px] mx-auto mb-4 px-2">
           <div className="bg-green-50 border border-green-200 rounded-lg px-4 py-2 text-sm text-green-800 flex items-center justify-between">
             <span>Source: UAE GL — live journal entry actuals. GL figures are a separate source and are not combined with Master P&L.</span>
-            <PeriodSelector workspaceId={workspaceId} onPeriodChange={(s, e) => setPeriodRange({ start: s, end: e })} />
+            <PeriodSelector workspaceId={scope?.workspaceId ?? ''} onPeriodChange={(s, e) => setPeriodRange({ start: s, end: e })} />
           </div>
         </div>
       )}
@@ -505,7 +505,9 @@ const KPIDashboard: React.FC = () => {
           <div className="w-1 h-6 bg-indigo-600 rounded-full"></div>
           Margin Performance Gauges
         </h2>
-        {realKPIs?.profitabilityKPIs ? (
+        {glSource ? (
+          <p className="rounded-xl border border-dashed border-gray-300 bg-white p-8 text-center text-gray-500">Gauges need targets. Upload a budget to compare margins with it.</p>
+        ) : realKPIs?.profitabilityKPIs ? (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <KPISpeedometer
               title="Gross Margin"

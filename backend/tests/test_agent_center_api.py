@@ -233,3 +233,25 @@ def test_llm_service_reports_usage_caches_prompt_and_keeps_thinking(monkeypatch)
     assert r["content"][0] == {"type": "thinking", "thinking": "", "signature": "sig"}
     assert sent["client"] == {"api_key": "k", "max_retries": 1, "timeout": 30}
     assert sent["request"]["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_only_a_platform_admin_can_stop_or_restart_all_agents(api):
+    for role in ("viewer", "accountant", "finance_manager", "owner"):
+        api.role = role
+        assert api.call("PUT", "/kill-switch", {"halted": True})[0] == 403
+        assert api.call("GET", "/overview")[1]["kill_switch"] == {"halted": False, "by_server_setting": False, "changed_by": None, "changed_at": None, "can_change": False}
+    assert api.call("PUT", "/agents/working_capital/config", CONFIG)[0] == 200
+    api.user.role = "super_admin"
+    code, state = api.call("PUT", "/kill-switch", {"halted": True, "note": "Test"})
+    assert code == 200 and state["halted"] and state["changed_by"] == "u1@test.invalid"
+    api.user.role = "accountant"
+    code, refused = api.call("POST", "/agents/working_capital/run", {})
+    assert code == 409 and "stopped" in refused["detail"]
+    assert api.call("GET", "/overview")[1]["agents_enabled"] == 1  # each company's own settings are kept
+    db = api.factory()
+    entry = db.query(WorkspaceAuditLog).filter_by(action="agent.kill_switch.on").one()
+    assert entry.user_email == "u1@test.invalid"
+    db.close()
+    api.user.role = "super_admin"
+    assert api.call("PUT", "/kill-switch", {"halted": False})[1]["halted"] is False
+    assert api.call("POST", "/agents/working_capital/run", {})[0] == 202

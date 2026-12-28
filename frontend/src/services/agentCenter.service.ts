@@ -33,7 +33,9 @@ export type Agent = {
   cost_today_usd: number;
   last_run: { id: number; status: RunStatus; created_at: string } | null;
 };
+export type KillSwitch = { halted: boolean; by_server_setting: boolean; changed_by: string | null; changed_at: string | null };
 export type Overview = {
+  kill_switch: KillSwitch & { can_change: boolean };
   provider: { provider: string; configured: boolean; mocked: boolean; default_model: string };
   agents_enabled: number;
   agents_total: number;
@@ -147,6 +149,7 @@ const send = <T>(method: string, path: string, cid: string, body?: unknown) =>
 
 export const agentCenterApi = {
   overview: (cid: string) => get<Overview>('/overview', cid),
+  setKillSwitch: (cid: string, halted: boolean) => send<KillSwitch>('PUT', '/kill-switch', cid, { halted }),
   agents: (cid: string) => get<Agent[]>('/agents', cid),
   setConfig: (cid: string, key: string, c: Omit<AgentConfig, 'assigned' | 'updated_by' | 'updated_at'>) =>
     send<AgentConfig>('PUT', `/agents/${key}/config`, cid, c),
