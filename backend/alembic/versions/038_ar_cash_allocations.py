@@ -8,11 +8,18 @@ from __future__ import annotations
 
 from alembic import op
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
 
 revision = "038_ar_cash_allocations"
 down_revision = "037_ap_settlement_je_uniqueness"
 branch_labels = None
 depends_on = None
+
+# Production's uae_journal_entries.id and uae_sales_invoices.id are native
+# Postgres uuid columns (not the String(36) the model file documents as its
+# cross-DB default), so the FK columns below must match that type or
+# create_table fails. See docs/release-readiness.md.
+_UUID = postgresql.UUID(as_uuid=False)
 
 
 def upgrade() -> None:
@@ -22,9 +29,9 @@ def upgrade() -> None:
         sa.Column("tenant_id", sa.String(36), nullable=False, index=True),
         sa.Column("company_id", sa.String(36), nullable=True, index=True),
         # Receipt JE (the DR bank / CR 1100 posting that created the receipt)
-        sa.Column("receipt_je_id", sa.String(36), sa.ForeignKey("uae_journal_entries.id"), nullable=False),
+        sa.Column("receipt_je_id", _UUID, sa.ForeignKey("uae_journal_entries.id"), nullable=False),
         # Invoice being allocated against
-        sa.Column("invoice_id", sa.String(36), sa.ForeignKey("uae_sales_invoices.id"), nullable=False),
+        sa.Column("invoice_id", _UUID, sa.ForeignKey("uae_sales_invoices.id"), nullable=False),
         sa.Column("allocated_amount", sa.Numeric(15, 2), nullable=False),
         sa.Column("allocation_date", sa.Date, nullable=False),
         sa.Column("reference", sa.String(200), nullable=True),

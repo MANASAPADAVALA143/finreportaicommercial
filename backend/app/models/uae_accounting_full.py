@@ -14,6 +14,7 @@ from sqlalchemy import (
     Boolean, Column, Date, DateTime, ForeignKey,
     Integer, Numeric, String, Text,
 )
+from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 
 from app.core.database import Base
@@ -400,8 +401,11 @@ class UAECashAllocation(Base):
     id               = Column(String(36), primary_key=True, default=_uuid)
     tenant_id        = Column(String(36), nullable=False, index=True)
     company_id       = Column(String(36), nullable=True, index=True)
-    receipt_je_id    = Column(String(36), ForeignKey("uae_journal_entries.id"), nullable=False, index=True)
-    invoice_id       = Column(String(36), ForeignKey("uae_sales_invoices.id"), nullable=False, index=True)
+    # Production's uae_journal_entries.id / uae_sales_invoices.id are native
+    # Postgres uuid, unlike this file's usual String(36) convention — these
+    # two FK columns must match that type (see migration 038).
+    receipt_je_id    = Column(UUID(as_uuid=False), ForeignKey("uae_journal_entries.id"), nullable=False, index=True)
+    invoice_id       = Column(UUID(as_uuid=False), ForeignKey("uae_sales_invoices.id"), nullable=False, index=True)
     allocated_amount = Column(Numeric(15, 2), nullable=False)
     allocation_date  = Column(Date, nullable=False)
     reference        = Column(String(200), nullable=True)
