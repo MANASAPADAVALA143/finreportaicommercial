@@ -427,6 +427,42 @@ def ensure_revision_columns(db: Session) -> None:
         logger.exception("Could not create adjustment_reconciliation_decisions table")
 
 
+_ZOHO_COLS_READY = False
+
+
+def ensure_zoho_columns(db: Session) -> None:
+    """Additive schema patch — Phase 4 Zoho Books columns on erp_connections
+    (dev/local SQLite convenience; production path is a real migration)."""
+    global _ZOHO_COLS_READY
+    if _ZOHO_COLS_READY:
+        return
+    from sqlalchemy import inspect, text
+
+    bind = db.get_bind()
+    needed = {
+        "zoho_organization_id": "VARCHAR(128)",
+        "zoho_refresh_token": "VARCHAR(1024)",
+    }
+    try:
+        cols = {c["name"] for c in inspect(bind).get_columns("erp_connections")}
+    except Exception:
+        cols = set()
+    try:
+        dialect = getattr(bind.dialect, "name", "")
+        for col_name, col_type in needed.items():
+            if col_name in cols:
+                continue
+            if dialect == "sqlite":
+                db.execute(text(f"ALTER TABLE erp_connections ADD COLUMN {col_name} {col_type}"))
+            else:
+                db.execute(text(f"ALTER TABLE erp_connections ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+        db.commit()
+        _ZOHO_COLS_READY = True
+    except Exception:
+        db.rollback()
+        logger.exception("Could not add Phase 4 Zoho columns to erp_connections")
+
+
 _STATEMENT_VERSION_COLS_READY = False
 
 _STATEMENT_VERSION_COLUMNS = {

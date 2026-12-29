@@ -152,7 +152,7 @@ def _persist_trial_balance_from_df(
         dr = float(row.get("debit") or 0)
         cr = float(row.get("credit") or 0)
         net = dr - cr
-        grp = str(row.get("tally_group") or "")
+        grp = str(row.get("tally_group") or row.get("zoho_account_type") or "")
         acct = infer_account_type(dr, cr, grp or None)
         db.add(
             TrialBalanceLine(
@@ -344,6 +344,196 @@ def tally_save_connection(
         "status": conn.status.value,
         "tally_version": test.get("tally_version"),
         "companies": test.get("companies"),
+    }
+
+
+class ZohoConnectionRequest(BaseModel):
+    connection_name: str
+    zoho_organization_id: str
+    zoho_refresh_token: str
+    default_currency: str = "INR"
+    fiscal_year_start: str = "April"
+
+
+class ZohoImportRequest(BaseModel):
+    connection_id: int
+    period_from: str
+    period_to: str
+
+
+@router.post("/zoho/connect")
+async def zoho_save_connection(
+    body: ZohoConnectionRequest,
+    tenant_id: str = Depends(_tenant_id),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Phase 4 — reuses the existing Zoho OAuth flow (refresh token obtained
+    the same way the AP/JE Zoho connector already does it); this just
+    verifies the token/org combination works before storing it."""
+    from app.services.statement_generator import ensure_zoho_columns
+    from app.services.zoho_service import ZohoAuthError, ZohoService
+
+    ensure_zoho_columns(db)
+    svc = ZohoService()
+    try:
+        token_data = await svc.refresh_access_token(body.zoho_refresh_token)
+        access_token = token_data.get("access_token", "")
+        if not access_token:
+            raise ZohoAuthError(f"Zoho token refresh failed: {token_data}")
+        await svc.get_chart_of_accounts(body.zoho_organization_id, access_token)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not connect to Zoho: {e}") from e
+
+    conn = ERPConnection(
+        tenant_id=tenant_id,
+        entity_id=None,
+        erp_type=ErpType.zoho,
+        connection_name=body.connection_name[:500],
+        zoho_organization_id=body.zoho_organization_id[:128],
+        zoho_refresh_token=body.zoho_refresh_token[:1024],
+        status=ErpConnectionStatus.connected,
+        last_connected_at=datetime.utcnow(),
+        last_error=None,
+        default_currency=body.default_currency[:8],
+        fiscal_year_start=body.fiscal_year_start[:32],
+        auto_sync=False,
+    )
+    db.add(conn)
+    db.commit()
+    db.refresh(conn)
+    return {"id": conn.id, "status": conn.status.value}
+
+
+@router.post("/zoho/import-tb")
+async def zoho_import_trial_balance(
+    body: ZohoImportRequest,
+    tenant_id: str = Depends(_tenant_id),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Phase 4 — same shape and same revision pipeline as /tally/import-tb:
+    pulls the Trial Balance report from Zoho Books, normalises it, and
+    persists it through _persist_trial_balance_from_df, which links it as a
+    revision of an earlier pull for the same tenant/company/period if one
+    exists. Does not create a separate financial statement engine for
+    Zoho -- the mapping, reconciliation, readiness-gating and statement
+    generation code paths are identical to Tally's."""
+    from app.services.revision_service import try_auto_generate_revision
+    from app.services.statement_generator import ensure_zoho_columns
+    from app.services.zoho_service import ZohoAuthError, ZohoRateLimitError, ZohoService
+
+    ensure_zoho_columns(db)
+    conn = (
+        db.query(ERPConnection)
+        .filter(ERPConnection.id == body.connection_id, ERPConnection.tenant_id == tenant_id)
+        .first()
+    )
+    if not conn:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    if conn.erp_type != ErpType.zoho or not conn.zoho_organization_id or not conn.zoho_refresh_token:
+        raise HTTPException(status_code=400, detail="Connection is not a configured Zoho connection")
+
+    p_from = _parse_date(body.period_from)
+    p_to = _parse_date(body.period_to)
+
+    log = TallySyncLog(
+        tenant_id=tenant_id,
+        connection_id=conn.id,
+        sync_type=TallySyncType.trial_balance,
+        period_from=p_from,
+        period_to=p_to,
+        company_name=conn.connection_name,
+        rows_imported=0,
+        status=TallySyncStatus.started,
+    )
+    db.add(log)
+    db.commit()
+    db.refresh(log)
+
+    svc = ZohoService()
+    auto_mapped = 0
+    needs_ai_count = 0
+    ai_created = 0
+    try:
+        token_data = await svc.refresh_access_token(conn.zoho_refresh_token)
+        access_token = token_data.get("access_token", "")
+        if not access_token:
+            raise ZohoAuthError(f"Zoho token refresh failed: {token_data}")
+
+        try:
+            raw_rows = await svc.get_trial_balance(conn.zoho_organization_id, access_token, p_from, p_to)
+        except ZohoAuthError:
+            # Token may have been rejected despite a successful refresh response
+            # (e.g. revoked by the user in Zoho) -- surface a clear, specific error
+            # rather than a generic 502, since the fix (reconnect) is different.
+            raise HTTPException(
+                status_code=401, detail="Zoho rejected the access token; the connection needs to be reconnected."
+            ) from None
+        except ZohoRateLimitError as e:
+            raise HTTPException(status_code=429, detail=str(e)) from e
+
+        raw_df = svc.format_trial_balance_for_ifrs(raw_rows)
+        df = svc.auto_map_from_zoho_accounts(raw_df)
+        tb, revision_diff = _persist_trial_balance_from_df(
+            db,
+            tenant_id,
+            conn.connection_name,
+            p_from,
+            p_to,
+            conn.default_currency or "INR",
+            df,
+            f"zoho_tb_{conn.id}_{log.id}.json",
+        )
+        lines = (
+            db.query(TrialBalanceLine)
+            .filter(TrialBalanceLine.trial_balance_id == tb.id)
+            .order_by(TrialBalanceLine.id)
+            .all()
+        )
+        auto_mapped = _apply_tally_prefill(db, tenant_id, tb, lines, df)
+        needs_ai_count = int((df["mapping_source"] == "needs_ai").sum())
+        ai_created = apply_ai_mappings_only_missing(db, tenant_id, tb, lines)
+        tb = db.query(TrialBalance).filter(TrialBalance.id == tb.id).first()
+        if tb:
+            tb.status = TBStatus.mapped
+            db.commit()
+
+        if revision_diff is not None and not revision_diff["new_accounts"]:
+            try:
+                try_auto_generate_revision(tb.id, tenant_id, db, f"Live GL pull via Zoho connection {conn.id}")
+            except Exception:
+                logger.exception("Phase 4 revision auto-generate check failed for trial_balance_id=%s", tb.id)
+
+        log.rows_imported = len(df)
+        log.trial_balance_id = tb.id
+        log.status = TallySyncStatus.completed
+        log.completed_at = datetime.utcnow()
+        conn.last_sync_at = datetime.utcnow()
+        conn.last_error = None
+        db.commit()
+    except HTTPException:
+        log.status = TallySyncStatus.failed
+        log.error_message = "See HTTP response"
+        log.completed_at = datetime.utcnow()
+        db.commit()
+        raise
+    except Exception as e:
+        logger.exception("Zoho trial balance import failed")
+        log.status = TallySyncStatus.failed
+        log.error_message = str(e)[:4000]
+        log.completed_at = datetime.utcnow()
+        conn.last_error = str(e)[:2000]
+        db.commit()
+        raise HTTPException(status_code=502, detail=str(e)) from e
+
+    return {
+        "trial_balance_id": tb.id,
+        "lines_count": len(df),
+        "auto_mapped": auto_mapped,
+        "needs_ai_count": needs_ai_count,
+        "ai_mappings_created": ai_created,
+        "sync_log_id": log.id,
+        "status": "success",
+        "revision_diff": revision_diff,
     }
 
 

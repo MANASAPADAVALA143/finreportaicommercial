@@ -218,7 +218,9 @@ def on_render(monkeypatch):
 
 def test_every_route_is_swept():
     assert len(CONN_ENDPOINTS) == 8
-    assert len(ERP_ENDPOINTS) == 8
+    # Phase 4 added /zoho/connect and /zoho/import-tb alongside the
+    # existing Tally endpoints.
+    assert len(ERP_ENDPOINTS) == 10
 
 
 @pytest.mark.parametrize(("method", "path"), CONN_ENDPOINTS + ERP_ENDPOINTS)

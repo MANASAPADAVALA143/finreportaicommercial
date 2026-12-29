@@ -413,6 +413,11 @@ class ERPConnection(Base):
     tally_port = Column(Integer, nullable=False, default=9000)
     tally_company_name = Column(String(512), nullable=False, default="")
     tally_version = Column(String(128), nullable=True)
+    # Phase 4 — Zoho Books. Stored alongside the Tally-specific columns on
+    # this same generic ERPConnection row rather than a parallel table,
+    # consistent with erp_type already discriminating the connector kind.
+    zoho_organization_id = Column(String(128), nullable=True)
+    zoho_refresh_token = Column(String(1024), nullable=True)
     status = Column(_enum_str(ErpConnectionStatus), nullable=False, default=ErpConnectionStatus.not_tested)
     last_connected_at = Column(DateTime, nullable=True)
     last_sync_at = Column(DateTime, nullable=True)
