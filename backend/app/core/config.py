@@ -57,6 +57,12 @@ class Settings(BaseSettings):
     # SES email intake — poll S3 every N minutes (independent of CFO scheduler)
     ENABLE_SES_EMAIL_INTAKE: bool = False  # AWS decommissioned; opt in explicitly
     SES_EMAIL_INTAKE_INTERVAL_MINUTES: int = 5
+    # Phase 4 Step 2 — recurring live GL sync (Tally / Zoho). Global kill
+    # switch: off by default everywhere, including production, until
+    # explicitly enabled. Even when on, nothing syncs for a given
+    # connection unless that connection's own auto_sync flag is also set.
+    ENABLE_ERP_GL_SCHEDULER: bool = False
+    ERP_GL_SCHEDULER_TICK_MINUTES: int = 15
     CFO_BRIEFING_HOUR_LOCAL: int = 7
     CFO_BRIEFING_MINUTE: int = 0
     CFO_SCHEDULER_TZ: str = "UTC"

@@ -597,3 +597,50 @@ async def run_full_matching_engine(workspace_id: int, db: Session) -> dict[str, 
         "matches": all_matches,
         "ai_results": t4,
     }
+
+
+def book_rows_from_live_gl(
+    db: Session,
+    tenant_id: str,
+    period_start,
+    period_end,
+    bank_gl_account_code: str,
+) -> list[dict[str, Any]]:
+    """Book-side rows pulled from the live, posted GL for one bank account,
+    instead of requiring a manually uploaded book file. AP bills and AR
+    receipts already post to this account through their own services
+    (post_invoice_to_gl_and_tax / create_ar_invoice_with_classify), so
+    reading the GL here picks those up too without a separate AP/AR join.
+
+    Mirrors recon_file_parser's own sign convention: amount is always a
+    positive magnitude, with debit_credit carrying direction.
+    """
+    from app.models.uae_accounting_full import UAEJournalEntry, UAEJournalLine
+
+    rows = (
+        db.query(UAEJournalLine, UAEJournalEntry)
+        .join(UAEJournalEntry, UAEJournalLine.journal_entry_id == UAEJournalEntry.id)
+        .filter(
+            UAEJournalEntry.tenant_id == tenant_id,
+            UAEJournalEntry.status == "posted",
+            UAEJournalEntry.entry_date >= period_start,
+            UAEJournalEntry.entry_date <= period_end,
+            UAEJournalLine.account_code == bank_gl_account_code,
+        )
+        .all()
+    )
+    out: list[dict[str, Any]] = []
+    for line, je in rows:
+        signed = float(line.debit or 0) - float(line.credit or 0)
+        out.append(
+            {
+                "txn_date": je.entry_date,
+                "amount": Decimal(str(abs(signed))),
+                "debit_credit": "D" if signed >= 0 else "C",
+                "description": line.description or je.description or "",
+                "reference": je.entry_number or je.id,
+                "gl_account": line.account_code,
+                "source_system": f"live_gl:{je.source or 'manual'}",
+            }
+        )
+    return out

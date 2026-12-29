@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.month_end_close import CloseRun
@@ -246,6 +247,140 @@ def _bank_unreconciled_estimate(je_df: pd.DataFrame | None, bank_df: pd.DataFram
     return unreconciled, f"{unreconciled} bank line(s) show unmatched/outstanding keywords (heuristic)."
 
 
+def _close_period_bounds(period: str) -> tuple[Any, Any] | None:
+    """Parse a close run's free-text period into a calendar-month range, e.g.
+    "2026-11" or "Nov-2026" -> (date(2026, 11, 1), date(2026, 11, 30)). Returns
+    None when the period cannot be parsed -- the live lookup is then skipped,
+    not guessed at."""
+    from calendar import monthrange
+    from datetime import date
+
+    s = (period or "").strip()
+    m = re.match(r"^(\d{4})-(\d{1,2})$", s)
+    if not m:
+        m = re.match(r"^(\d{1,2})-(\d{4})$", s)
+        if m:
+            month, year = int(m.group(1)), int(m.group(2))
+        else:
+            return None
+    else:
+        year, month = int(m.group(1)), int(m.group(2))
+    if not (1 <= month <= 12):
+        return None
+    last_day = monthrange(year, month)[1]
+    return date(year, month, 1), date(year, month, last_day)
+
+
+def live_bank_reconciliation_status(db: Session, tenant_id: str | None, period: str) -> dict[str, Any] | None:
+    """The real signal for check_3, when this workspace has an actual
+    ReconWorkspace for the close period -- not a keyword scan on whatever
+    bank file happened to get uploaded. Returns None (not "flagged") when
+    there is nothing to check against, so a tenant not yet using bank_recon
+    for this period falls back to the upload-based heuristic unchanged."""
+    if not tenant_id:
+        return None
+    bounds = _close_period_bounds(period)
+    if not bounds:
+        return None
+    month_start, month_end = bounds
+
+    from app.models.bank_recon import ReconWorkspace
+
+    workspaces = (
+        db.query(ReconWorkspace)
+        .filter(
+            ReconWorkspace.tenant_id == tenant_id,
+            ReconWorkspace.period_start <= month_end,
+            ReconWorkspace.period_end >= month_start,
+        )
+        .all()
+    )
+    if not workspaces:
+        return None
+
+    unreconciled = [w for w in workspaces if not w.is_reconciled]
+    not_locked = [w for w in workspaces if w.status.value != "locked"]
+    return {
+        "workspace_count": len(workspaces),
+        "workspace_ids": [w.id for w in workspaces],
+        "unreconciled_count": len(unreconciled),
+        "not_locked_count": len(not_locked),
+        "variances": [float(w.variance or 0) for w in workspaces],
+    }
+
+
+def live_trial_balance_from_gl(db: Session, tenant_id: str | None, period: str) -> list[dict[str, Any]] | None:
+    """Check 1 ("Trial balance extracted") required an uploaded TB file even
+    for a tenant whose GL is already live here. Posted journal lines for the
+    close period, aggregated by account, in the same row shape
+    parse_trial_balance already produces. Returns None (not an empty TB)
+    when there is nothing posted for the period, so the caller falls back
+    to the uploaded file unchanged."""
+    bounds = _close_period_bounds(period)
+    if not tenant_id or not bounds:
+        return None
+    month_start, month_end = bounds
+
+    from app.models.uae_accounting_full import UAEJournalEntry, UAEJournalLine
+
+    rows = (
+        db.query(
+            UAEJournalLine.account_code,
+            UAEJournalLine.account_name,
+            func.sum(UAEJournalLine.debit),
+            func.sum(UAEJournalLine.credit),
+        )
+        .join(UAEJournalEntry, UAEJournalLine.journal_entry_id == UAEJournalEntry.id)
+        .filter(
+            UAEJournalEntry.tenant_id == tenant_id,
+            UAEJournalEntry.status == "posted",
+            UAEJournalEntry.entry_date >= month_start,
+            UAEJournalEntry.entry_date <= month_end,
+        )
+        .group_by(UAEJournalLine.account_code, UAEJournalLine.account_name)
+        .all()
+    )
+    if not rows:
+        return None
+    return [
+        {
+            "glCode": code or "",
+            "accountName": name or code or "",
+            "debit": float(debit or 0),
+            "credit": float(credit or 0),
+            "accountType": "",
+        }
+        for code, name, debit, credit in rows
+    ]
+
+
+def live_journal_entries_from_gl(db: Session, tenant_id: str | None, period: str) -> list[dict[str, Any]] | None:
+    """Check 2 ("Journal entries posted") required an uploaded JE file with
+    its own status column. Live UAEJournalEntry.status for the close period
+    already carries exactly that (draft/posted/...), so the existing
+    unposted-count logic in run_all_checks needs no change -- only the
+    source. Returns None when nothing is posted or pending for the period."""
+    bounds = _close_period_bounds(period)
+    if not tenant_id or not bounds:
+        return None
+    month_start, month_end = bounds
+
+    from app.models.uae_accounting_full import UAEJournalEntry
+
+    entries = (
+        db.query(UAEJournalEntry)
+        .filter(
+            UAEJournalEntry.tenant_id == tenant_id,
+            UAEJournalEntry.entry_date >= month_start,
+            UAEJournalEntry.entry_date <= month_end,
+        )
+        .all()
+    )
+    if not entries:
+        return None
+    return [{"status": e.status or "", "approved_by": e.approved_by or ""} for e in entries]
+
+
 def run_all_checks(db: Session, run: CloseRun) -> None:
     """Mutates run.checks_json and run.snapshot_json; commits handled by caller."""
     snap = dict(run.snapshot_json or {})
@@ -263,9 +398,24 @@ def run_all_checks(db: Session, run: CloseRun) -> None:
         c["details"] = details or {}
 
     trial_balance: list[dict] = list(snap.get("trial_balance") or [])
+    tb_source = "upload" if trial_balance else None
+    if not trial_balance:
+        live_tb = live_trial_balance_from_gl(db, run.workspace_id, run.period)
+        if live_tb:
+            trial_balance = live_tb
+            tb_source = "live_gl"
+
     je_df = None
+    je_source = None
     if snap.get("journal_entries_rows"):
         je_df = pd.DataFrame(snap["journal_entries_rows"])
+        je_source = "upload"
+    if je_df is None or je_df.empty:
+        live_je = live_journal_entries_from_gl(db, run.workspace_id, run.period)
+        if live_je:
+            je_df = pd.DataFrame(live_je)
+            je_source = "live_gl"
+
     bank_df = None
     if snap.get("bank_rows"):
         bank_df = pd.DataFrame(snap["bank_rows"])
@@ -282,16 +432,18 @@ def run_all_checks(db: Session, run: CloseRun) -> None:
             finish(
                 "check_1",
                 "flagged",
-                "No trial balance rows were parsed from the upload.",
-                {"debit_total": 0, "credit_total": 0, "difference": None},
+                "No trial balance rows were parsed from the upload, and no posted GL activity was found for this period.",
+                {"debit_total": 0, "credit_total": 0, "difference": None, "source": None},
                 time.perf_counter() - t,
             )
         elif diff <= 1.0:
+            src_note = "live GL" if tb_source == "live_gl" else "uploaded file"
             finish(
                 "check_1",
                 "passed",
-                f"Trial balance in balance: debits {sym}{td:,.2f} = credits {sym}{tc:,.2f} (rounding tolerance ≤ {sym}1).",
-                {"debit_total": td, "credit_total": tc, "difference": diff},
+                f"Trial balance in balance: debits {sym}{td:,.2f} = credits {sym}{tc:,.2f} "
+                f"(rounding tolerance ≤ {sym}1; source: {src_note}).",
+                {"debit_total": td, "credit_total": tc, "difference": diff, "source": tb_source},
                 time.perf_counter() - t,
             )
         else:
@@ -299,7 +451,7 @@ def run_all_checks(db: Session, run: CloseRun) -> None:
                 "check_1",
                 "flagged",
                 f"Trial balance out of balance by {sym}{diff:,.2f} (debits {sym}{td:,.2f} vs credits {sym}{tc:,.2f}).",
-                {"debit_total": td, "credit_total": tc, "difference": diff},
+                {"debit_total": td, "credit_total": tc, "difference": diff, "source": tb_source},
                 time.perf_counter() - t,
             )
     except Exception as e:
@@ -312,8 +464,8 @@ def run_all_checks(db: Session, run: CloseRun) -> None:
             finish(
                 "check_2",
                 "flagged",
-                "No journal entry file provided — cannot confirm posting completeness.",
-                {"unposted_count": None},
+                "No journal entry file provided, and no GL journal entries were found for this period.",
+                {"unposted_count": None, "source": None},
                 time.perf_counter() - t,
             )
         else:
@@ -322,20 +474,21 @@ def run_all_checks(db: Session, run: CloseRun) -> None:
                 if col in ("status", "posted", "posting_status"):
                     ser = je_df[col].astype(str).str.lower()
                     unposted = int(ser.str.contains("unposted|draft|pending|not posted", na=False).sum())
+            src_note = "live GL" if je_source == "live_gl" else "uploaded file"
             if unposted == 0 and "status" not in je_df.columns and "posted" not in je_df.columns:
                 finish(
                     "check_2",
                     "passed",
                     "No explicit unposted status column — assumed posted (add status column for stricter control).",
-                    {"unposted_count": 0, "note": "inferred"},
+                    {"unposted_count": 0, "note": "inferred", "source": je_source},
                     time.perf_counter() - t,
                 )
             elif unposted == 0:
                 finish(
                     "check_2",
                     "passed",
-                    "No unposted journal lines detected in status columns.",
-                    {"unposted_count": 0},
+                    f"No unposted journal lines detected in status columns (source: {src_note}).",
+                    {"unposted_count": 0, "source": je_source},
                     time.perf_counter() - t,
                 )
             else:
@@ -343,7 +496,7 @@ def run_all_checks(db: Session, run: CloseRun) -> None:
                     "check_2",
                     "flagged",
                     f"{unposted} journal line(s) appear unposted or in draft.",
-                    {"unposted_count": unposted},
+                    {"unposted_count": unposted, "source": je_source},
                     time.perf_counter() - t,
                 )
     except Exception as e:
@@ -352,17 +505,38 @@ def run_all_checks(db: Session, run: CloseRun) -> None:
     # CHECK 3 — Bank
     t = time.perf_counter()
     try:
-        ur, msg = _bank_unreconciled_estimate(je_df, bank_df)
-        if ur == 0:
-            finish("check_3", "passed", "No unreconciled bank items detected under heuristic rules.", {"unreconciled": 0}, time.perf_counter() - t)
+        live = live_bank_reconciliation_status(db, run.workspace_id, run.period)
+        if live is not None:
+            if live["unreconciled_count"] == 0 and live["not_locked_count"] == 0:
+                finish(
+                    "check_3",
+                    "passed",
+                    f"{live['workspace_count']} bank reconciliation workspace(s) for this period are locked "
+                    "with zero variance (live data from Bank Reconciliation, not a file-upload estimate).",
+                    live,
+                    time.perf_counter() - t,
+                )
+            else:
+                finish(
+                    "check_3",
+                    "flagged",
+                    f"{live['unreconciled_count']} of {live['workspace_count']} bank reconciliation workspace(s) "
+                    f"for this period are not reconciled, or {live['not_locked_count']} not yet locked.",
+                    live,
+                    time.perf_counter() - t,
+                )
         else:
-            finish(
-                "check_3",
-                "flagged",
-                msg,
-                {"unreconciled_items": ur},
-                time.perf_counter() - t,
-            )
+            ur, msg = _bank_unreconciled_estimate(je_df, bank_df)
+            if ur == 0:
+                finish("check_3", "passed", "No unreconciled bank items detected under heuristic rules.", {"unreconciled": 0}, time.perf_counter() - t)
+            else:
+                finish(
+                    "check_3",
+                    "flagged",
+                    msg,
+                    {"unreconciled_items": ur},
+                    time.perf_counter() - t,
+                )
     except Exception as e:
         finish("check_3", "check_error", f"Check error: {e}", {"error": str(e)}, time.perf_counter() - t)
 

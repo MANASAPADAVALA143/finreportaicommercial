@@ -52,6 +52,13 @@ class BookkeepingTransaction(Base):
     vendor_name = Column(String(512), nullable=True)
     bank_account_id = Column(String(128), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+    # Set only by the explicit post-to-gl action (app/api/routes/bookkeeping.py).
+    # Autopilot never posts on its own -- this is a human decision, mirroring
+    # the AP/bank-recon posting actions -- and nothing else in this engine
+    # writes to UAEJournalEntry.
+    journal_entry_id = Column(String(36), nullable=True)
+    posted_by = Column(String(256), nullable=True)
+    posted_at = Column(DateTime, nullable=True)
 
     categories = relationship(
         "TransactionCategoryRow",

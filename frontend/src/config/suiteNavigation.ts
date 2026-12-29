@@ -291,6 +291,7 @@ export const CFO_INTELLIGENCE_NAV: NavEntry[] = [
   {
     section: 'Executive Hub',
     items: [
+      { label: 'Finance Command Centre', path: '/finance-hub',          icon: 'layout-dashboard', badge: 'Hub' },
       { label: 'Group Command Centre', path: '/cfo/group',              icon: 'layout-dashboard', badge: 'Group' },
       { label: 'Entity Performance',   path: '/cfo/group/entities',    icon: 'building-2',       badge: 'Group' },
       { label: 'Agent Management Centre', path: '/agent-center',         icon: 'bot',          badge: 'AGENTIC' },

@@ -4,6 +4,7 @@ Mounted at prefix /api/ifrs (see main.py).
 """
 from __future__ import annotations
 
+import io
 import logging
 import re
 import uuid
@@ -23,7 +24,9 @@ from fastapi import (
     HTTPException,
     UploadFile,
 )
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -85,6 +88,34 @@ from app.services.tb_column_mapper import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["ifrs-week1"], dependencies=[Depends(validate_workspace)])
+
+
+def _trigger_recalculation_for_tb(trial_balance_id: int, db: Session, reason: str) -> None:
+    """Phase 3 — fire-and-forget automatic draft recalculation after a GL
+    mapping change. Mirrors adjustment_journal_service._trigger_recalculation:
+    never raises (the mapping change itself already committed successfully),
+    and recalculate_if_stale() is already a no-op unless something is both
+    pre-existing (statements already generated for this trial balance) and
+    actually stale, so this cannot fire spuriously on every mapping edit."""
+    try:
+        from app.services.statement_generator import recalculate_if_stale
+
+        recalculate_if_stale(trial_balance_id, db, reason)
+
+        # Also covers the FIRST generation for a revised trial balance: a
+        # brand-new revision has no statements yet, so recalculate_if_stale
+        # above is a no-op for it; this handles "the last missing mapping
+        # just got confirmed, so the revision is now ready" instead.
+        tb = db.query(TrialBalance).filter(TrialBalance.id == trial_balance_id).first()
+        if tb is not None and getattr(tb, "revises_trial_balance_id", None):
+            from app.services.revision_service import try_auto_generate_revision
+
+            try_auto_generate_revision(trial_balance_id, tb.tenant_id, db, reason)
+    except Exception:
+        logger.exception(
+            "Phase 3 auto-recalculation trigger failed for trial_balance_id=%s (%s)",
+            trial_balance_id, reason,
+        )
 
 
 @router.get("/line-item-master")
@@ -358,12 +389,21 @@ async def trial_balance_upload(
     currency: Optional[str] = Form(default=None),
     auto_map: bool = Form(True),
     link_as_prior_for: Optional[int] = Form(None),
+    # Phase 3 — a revised upload for the SAME reporting period, superseding
+    # an earlier trial balance. Distinct from link_as_prior_for, which links
+    # a different period's TB for comparative figures.
+    revises_trial_balance_id: Optional[int] = Form(None),
+    # Phase 5 — optional link to a UAE company record (the same id the agent
+    # framework scopes by) so the Financial Reporting Agent can find this
+    # trial balance's prepared statements. Omit when there is no such link.
+    company_id: Optional[str] = Form(None),
     tenant_id: str = Depends(tenant_id_header),
     db: Session = Depends(get_db),
 ):
-    from app.services.statement_generator import ensure_prior_tb_column
+    from app.services.statement_generator import ensure_company_id_column, ensure_prior_tb_column
 
     ensure_prior_tb_column(db)
+    ensure_company_id_column(db)
     content = await file.read()
     try:
         from app.core.aws_config import upload_to_s3
@@ -419,6 +459,7 @@ async def trial_balance_upload(
     tb = TrialBalance(
         tenant_id=tenant_id,
         company_name=company_name,
+        company_id=company_id,
         period_start=_parse_d(period_start),
         period_end=_parse_d(period_end),
         currency=resolved_currency,
@@ -470,12 +511,41 @@ async def trial_balance_upload(
         linked_prior_to = current.id
         auto_map = False
 
+    revision_diff = None
+    if revises_trial_balance_id:
+        from app.services.revision_service import RevisionError, diff_against_predecessor, link_as_revision
+
+        try:
+            link_as_revision(tb.id, int(revises_trial_balance_id), tenant_id, db)
+            revision_diff = diff_against_predecessor(tb.id, tenant_id, db)
+        except RevisionError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        auto_map = False  # new accounts (if any) still get AI mapping below; carried-forward ones are already confirmed
+
     existing_maps = (
         db.query(GLMapping)
         .filter(GLMapping.trial_balance_id == tb.id, GLMapping.tenant_id == tenant_id)
         .count()
     )
-    if auto_map and existing_maps == 0:
+    needs_ai_mapping = revision_diff is not None and bool(revision_diff["new_accounts"])
+    if needs_ai_mapping:
+        background_tasks.add_task(run_ai_mapping_job, tb.id, tenant_id)
+        map_msg = (
+            f"{len(revision_diff['mappings_carried_forward'])} mapping(s) carried forward; "
+            f"AI mapping started in background for {len(revision_diff['new_accounts'])} new account(s)"
+        )
+    elif revision_diff is not None:
+        map_msg = "All accounts matched the predecessor; mappings carried forward, no AI mapping needed"
+        # No new accounts to map -- try auto-generation now in case adjustment
+        # reconciliation is also already clear (e.g. the predecessor had no
+        # approved adjustments to reconcile).
+        from app.services.revision_service import try_auto_generate_revision
+
+        try:
+            try_auto_generate_revision(tb.id, tenant_id, db, "Revised trial balance uploaded, no new accounts")
+        except Exception:
+            logger.exception("Phase 3 revision auto-generate check failed at upload for trial_balance_id=%s", tb.id)
+    elif auto_map and existing_maps == 0:
         background_tasks.add_task(run_ai_mapping_job, tb.id, tenant_id)
         map_msg = "AI mapping started in background"
     elif auto_map:
@@ -490,6 +560,7 @@ async def trial_balance_upload(
         "currency": resolved_currency,
         "auto_map": auto_map,
         "linked_as_prior_for": linked_prior_to,
+        "revision_diff": revision_diff,
         "message": f"Upload stored; {map_msg}",
     }
 
@@ -525,6 +596,12 @@ def get_trial_balance(
             "file_name": tb.file_name,
             "uploaded_at": tb.uploaded_at.isoformat() if tb.uploaded_at else None,
             "prior_trial_balance_id": getattr(tb, "prior_trial_balance_id", None),
+            "revises_trial_balance_id": getattr(tb, "revises_trial_balance_id", None),
+            "revision_auto_generated_at": (
+                tb.revision_auto_generated_at.isoformat()
+                if getattr(tb, "revision_auto_generated_at", None)
+                else None
+            ),
         },
         "lines": [
             {
@@ -740,6 +817,7 @@ def patch_mapping(
     m.mapping_source = MappingSourceEnum.user_overridden
     db.commit()
     db.refresh(m)
+    _trigger_recalculation_for_tb(m.trial_balance_id, db, f"GL mapping {m.gl_code} changed")
     return {"id": m.id, "ok": True, "mapping": {"is_confirmed": m.is_confirmed}}
 
 
@@ -764,6 +842,8 @@ def bulk_confirm(body: BulkConfirmBody, tenant_id: str = Depends(tenant_id_heade
         m.confirmed_by = "user"
         m.locked = True
     db.commit()
+    for tb_id in {m.trial_balance_id for m in q}:
+        _trigger_recalculation_for_tb(tb_id, db, "GL mappings bulk-confirmed")
     return {"updated": len(q)}
 
 
@@ -818,6 +898,8 @@ def confirm_high_confidence(
         body.threshold,
         trial_balance_id,
     )
+    if confirmed_ids:
+        _trigger_recalculation_for_tb(trial_balance_id, db, "GL mappings confirmed (high-confidence bulk)")
     return {
         "confirmed": len(confirmed_ids),
         "skipped_blocked": skipped,
@@ -1105,21 +1187,190 @@ def get_statements_for_trial_balance(
             "period_end": stmt.period_end.isoformat() if stmt.period_end else None,
             "generated_at": stmt.generated_at.isoformat() if stmt.generated_at else None,
             "line_items": [_line_item_to_dict(li) for li in line_items],
+            "version": stmt.version,
+            "is_locked": stmt.is_locked,
+            "reviewed_by": stmt.reviewed_by,
+            "reviewed_at": stmt.reviewed_at.isoformat() if stmt.reviewed_at else None,
+            "approved_by": stmt.approved_by,
+            "approved_at": stmt.approved_at.isoformat() if stmt.approved_at else None,
         }
-    from app.services.statement_generator import integrity_from_grouped_statements
+    from app.services.statement_generator import (
+        _adjustment_cash_flow_limitations,
+        integrity_from_grouped_statements,
+    )
 
     integrity = integrity_from_grouped_statements(grouped)
+    if "cash_flow_reconciliation" in integrity:
+        integrity["cash_flow_reconciliation"]["limitations"] = _adjustment_cash_flow_limitations(
+            trial_balance_id, db
+        )
     tb_row = (
         db.query(TrialBalance)
         .filter(TrialBalance.id == trial_balance_id, TrialBalance.tenant_id == tenant_id)
         .first()
     )
+    from app.services.statement_generator import recalculation_status
+
+    freshness = recalculation_status(trial_balance_id, db)
+    for stmt_type, info in grouped.items():
+        info["freshness"] = freshness.get(stmt_type)
+
     return {
         "trial_balance_id": trial_balance_id,
         "statements": grouped,
         "prior_trial_balance_id": getattr(tb_row, "prior_trial_balance_id", None) if tb_row else None,
+        "recalculation_status": freshness,
         **integrity,
     }
+
+
+@router.get("/trial-balance/{trial_balance_id}/recalculation-status")
+def get_recalculation_status(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 3 — real, computed freshness per statement type: whether the
+    latest generated version still matches the trial balance's current
+    combined source fingerprint (TB lines + confirmed mappings + approved
+    adjustments), its version/lock status, and when it was last generated.
+    Nothing here is simulated; it is read straight off generated_statements
+    plus a live fingerprint comparison."""
+    from app.services.statement_generator import recalculation_status
+
+    return {
+        "trial_balance_id": trial_balance_id,
+        "statements": recalculation_status(trial_balance_id, db),
+    }
+
+
+@router.post("/trial-balance/{trial_balance_id}/recalculate")
+def trigger_manual_recalculation(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 3 — manual retry: force a recalculation check now (used by the
+    frontend's "Recalculate" / retry button after a failure, or if a user
+    doesn't want to wait for the automatic trigger). Still a no-op if nothing
+    is actually stale, and still never touches a locked/approved statement."""
+    from app.services.statement_generator import recalculate_if_stale
+
+    result = recalculate_if_stale(trial_balance_id, db, "Manual recalculation requested")
+    if result is None:
+        return {"recalculated": False, "reason": "Nothing is stale; no statements regenerated."}
+    if result.get("recalculation_failed"):
+        raise HTTPException(
+            status_code=500,
+            detail=f"Recalculation failed: {result.get('error', 'see server logs')}",
+        )
+    return {"recalculated": True, **result}
+
+
+class ReconciliationDecisionBody(BaseModel):
+    status: str
+    decided_by: str
+    notes: Optional[str] = None
+
+
+@router.get("/trial-balance/{trial_balance_id}/revision-diff")
+def get_revision_diff(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 3 — what changed vs. the predecessor this trial balance revises:
+    new/removed/changed accounts and which GL mappings were carried forward.
+    Safe to call repeatedly (mapping carry-forward only fills gaps, never
+    overwrites an existing mapping)."""
+    from app.services.revision_service import RevisionError, diff_against_predecessor
+
+    try:
+        return diff_against_predecessor(trial_balance_id, tenant_id, db)
+    except RevisionError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.get("/trial-balance/{trial_balance_id}/revision-readiness")
+def get_revision_readiness(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 3 — the exact outstanding requirements before a revision's
+    statements can be auto-generated: unmapped accounts and/or unresolved
+    adjustment-reconciliation decisions. Never generates misleading
+    statements while anything here is outstanding."""
+    from app.services.revision_service import RevisionError, revision_readiness
+
+    try:
+        return revision_readiness(trial_balance_id, tenant_id, db)
+    except RevisionError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.get("/trial-balance/{trial_balance_id}/supporting-schedules")
+def get_supporting_schedules(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 5 — net movement (opening, closing, net movement) per category,
+    computed from this trial balance and its linked comparative period only
+    (no transaction-level ledger detail, so no gross additions/disposals
+    split is claimed). Empty list if there is no comparative period on
+    file: that is reported as "no comparative," never as a confirmed zero
+    movement."""
+    tb_data = build_tb_data_from_db(trial_balance_id, db)
+    return {
+        "trial_balance_id": trial_balance_id,
+        "has_comparative": bool(tb_data.get("has_comparative")),
+        "prior_period_end": tb_data.get("prior_period_end"),
+        "schedules": tb_data.get("supporting_schedules") or [],
+    }
+
+
+@router.get("/trial-balance/{trial_balance_id}/adjustment-reconciliation")
+def get_adjustment_reconciliation(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 3 — every approved adjustment journal from the predecessor
+    trial balance, with its reconciliation decision (pending until a human
+    explicitly decides). Empty list if this trial balance is not a revision
+    or its predecessor had no approved adjustments."""
+    from app.services.revision_service import adjustment_reconciliation_checklist
+
+    return {"items": adjustment_reconciliation_checklist(trial_balance_id, tenant_id, db)}
+
+
+@router.post("/trial-balance/{trial_balance_id}/adjustment-reconciliation/{source_adjustment_journal_id}")
+def post_adjustment_reconciliation_decision(
+    trial_balance_id: int,
+    source_adjustment_journal_id: int,
+    body: ReconciliationDecisionBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 3 — record an explicit human decision about one predecessor
+    adjustment: already_incorporated / still_required / needs_review. Once
+    every outstanding decision is made (and mapping is complete), this may
+    trigger the revision's first automatic statement generation."""
+    from app.services.revision_service import RevisionError, set_reconciliation_decision
+
+    try:
+        return set_reconciliation_decision(
+            trial_balance_id,
+            source_adjustment_journal_id,
+            body.status,
+            body.decided_by,
+            body.notes,
+            tenant_id,
+            db,
+        )
+    except RevisionError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @router.get("/statements/{statement_id}")
@@ -1153,11 +1404,99 @@ def get_single_statement(
             "statement_type": stmt.statement_type.value,
             "currency": stmt.currency,
             "status": stmt.status,
+            "version": stmt.version,
+            "is_locked": stmt.is_locked,
+            "approved_by": stmt.approved_by,
+            "approved_at": stmt.approved_at.isoformat() if stmt.approved_at else None,
+            "superseded_at": stmt.superseded_at.isoformat() if stmt.superseded_at else None,
+            "source_fingerprint": stmt.source_fingerprint,
+            "reviewed_by": stmt.reviewed_by,
+            "reviewed_at": stmt.reviewed_at.isoformat() if stmt.reviewed_at else None,
             "period_start": stmt.period_start.isoformat() if stmt.period_start else None,
             "period_end": stmt.period_end.isoformat() if stmt.period_end else None,
             "generated_at": stmt.generated_at.isoformat() if stmt.generated_at else None,
         },
         "sections": by_section,
+    }
+
+
+class StatementApproveBody(BaseModel):
+    approved_by: str
+
+
+class StatementReviewBody(BaseModel):
+    reviewed_by: str
+
+
+@router.post("/statements/{statement_id}/review")
+def review_generated_statement(
+    statement_id: int,
+    body: StatementReviewBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Mark a statement reviewed and lock it against overwrite. A reviewed
+    (not-yet-approved) statement must already be protected from being
+    silently deleted/overwritten by the next regeneration."""
+    from app.services.statement_generator import mark_statement_reviewed
+
+    stmt = (
+        db.query(GeneratedStatement)
+        .filter(GeneratedStatement.id == statement_id, GeneratedStatement.tenant_id == tenant_id)
+        .first()
+    )
+    if not stmt:
+        raise HTTPException(status_code=404, detail="Statement not found")
+    if stmt.is_locked:
+        raise HTTPException(status_code=409, detail="Statement is already locked")
+
+    updated = mark_statement_reviewed(statement_id, body.reviewed_by, db)
+    return {
+        "id": updated.id,
+        "status": updated.status,
+        "version": updated.version,
+        "is_locked": updated.is_locked,
+        "reviewed_by": updated.reviewed_by,
+        "reviewed_at": updated.reviewed_at.isoformat() if updated.reviewed_at else None,
+    }
+
+
+@router.post("/statements/{statement_id}/approve")
+def approve_generated_statement(
+    statement_id: int,
+    body: StatementApproveBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Lock a statement as approved. Locked statements are never deleted or
+    overwritten by a later `generate-statements` run — regeneration creates a
+    new version instead. This does not recompute or alter any figures.
+
+    Enforces separation of duties: the reviewer and the approver of the same
+    statement cannot be the same person (409)."""
+    from app.services.statement_generator import SeparationOfDutiesError, approve_statement
+
+    stmt = (
+        db.query(GeneratedStatement)
+        .filter(GeneratedStatement.id == statement_id, GeneratedStatement.tenant_id == tenant_id)
+        .first()
+    )
+    if not stmt:
+        raise HTTPException(status_code=404, detail="Statement not found")
+    if stmt.is_locked and stmt.status == "approved":
+        raise HTTPException(status_code=409, detail="Statement is already approved")
+
+    try:
+        updated = approve_statement(statement_id, body.approved_by, db)
+    except SeparationOfDutiesError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return {
+        "id": updated.id,
+        "status": updated.status,
+        "version": updated.version,
+        "is_locked": updated.is_locked,
+        "approved_by": updated.approved_by,
+        "approved_at": updated.approved_at.isoformat() if updated.approved_at else None,
     }
 
 
@@ -1180,6 +1519,9 @@ def patch_statement_line_item(
     )
     if not line:
         raise HTTPException(status_code=404, detail="Statement line item not found")
+    stmt = db.query(GeneratedStatement).filter(GeneratedStatement.id == line.statement_id).first()
+    if stmt is not None and stmt.is_locked:
+        raise HTTPException(status_code=409, detail="Statement is approved/locked and cannot be modified")
     line.amount = body.amount
     line.is_manual_override = True
     db.commit()
@@ -1695,3 +2037,296 @@ def generate_board_pack(
         "download_url": f"/api/board-pack/download/{token}",
         "pages": pages,
     }
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Phase 2 — Adjustment journals and Adjusted Trial Balance
+# ─────────────────────────────────────────────────────────────────────────
+
+class AdjustmentJournalLineBody(BaseModel):
+    gl_code: str
+    debit_amount: float = 0
+    credit_amount: float = 0
+    gl_description: Optional[str] = None
+    ifrs_statement: Optional[str] = None
+    ifrs_line_item: Optional[str] = None
+    ifrs_section: Optional[str] = None
+
+
+class AdjustmentJournalCreateBody(BaseModel):
+    reference: str
+    category: str
+    description: str
+    prepared_by: str
+    lines: list[AdjustmentJournalLineBody]
+    company_id: Optional[str] = None
+    rationale: Optional[str] = None
+    supporting_evidence: Optional[str] = None
+    currency: str = "USD"
+    idempotency_key: Optional[str] = None
+
+
+def _journal_to_dict(j) -> dict[str, Any]:
+    return {
+        "id": j.id,
+        "trial_balance_id": j.trial_balance_id,
+        "reference": j.reference,
+        "category": j.category.value if hasattr(j.category, "value") else j.category,
+        "description": j.description,
+        "status": j.status.value if hasattr(j.status, "value") else j.status,
+        "prepared_by": j.prepared_by,
+        "submitted_by": j.submitted_by,
+        "approved_by": j.approved_by,
+        "rejected_by": j.rejected_by,
+        "rejection_reason": j.rejection_reason,
+        "reversed_by": j.reversed_by,
+        "is_reversed": j.is_reversed,
+        "reversal_of_id": j.reversal_of_id,
+        "lines": [
+            {
+                "gl_code": li.gl_code,
+                "debit_amount": float(li.debit_amount or 0),
+                "credit_amount": float(li.credit_amount or 0),
+                "ifrs_line_item": li.ifrs_line_item,
+            }
+            for li in j.lines
+        ],
+    }
+
+
+@router.post("/trial-balance/{trial_balance_id}/adjustments")
+def create_adjustment_journal(
+    trial_balance_id: int,
+    body: AdjustmentJournalCreateBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import (
+        AdjustmentValidationError,
+        JournalLineInput,
+        create_draft_journal,
+    )
+
+    tb = (
+        db.query(TrialBalance)
+        .filter(TrialBalance.id == trial_balance_id, TrialBalance.tenant_id == tenant_id)
+        .first()
+    )
+    if not tb:
+        raise HTTPException(status_code=404, detail="Trial balance not found")
+
+    try:
+        journal = create_draft_journal(
+            tenant_id=tenant_id,
+            trial_balance_id=trial_balance_id,
+            reference=body.reference,
+            category=body.category,
+            description=body.description,
+            prepared_by=body.prepared_by,
+            company_id=body.company_id,
+            rationale=body.rationale,
+            supporting_evidence=body.supporting_evidence,
+            currency=body.currency,
+            idempotency_key=body.idempotency_key,
+            lines=[JournalLineInput(**li.dict()) for li in body.lines],
+            db=db,
+        )
+    except AdjustmentValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409, detail="Duplicate adjustment reference/idempotency key for this trial balance"
+        )
+    return _journal_to_dict(journal)
+
+
+@router.get("/trial-balance/{trial_balance_id}/adjustments")
+def list_adjustment_journals(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.models.adjustment_journal import AdjustmentJournal
+
+    rows = (
+        db.query(AdjustmentJournal)
+        .filter(
+            AdjustmentJournal.trial_balance_id == trial_balance_id,
+            AdjustmentJournal.tenant_id == tenant_id,
+        )
+        .order_by(AdjustmentJournal.id.desc())
+        .all()
+    )
+    return {"journals": [_journal_to_dict(j) for j in rows]}
+
+
+def _get_tenant_journal(journal_id: int, tenant_id: str, db: Session):
+    from app.models.adjustment_journal import AdjustmentJournal
+
+    j = (
+        db.query(AdjustmentJournal)
+        .filter(AdjustmentJournal.id == journal_id, AdjustmentJournal.tenant_id == tenant_id)
+        .first()
+    )
+    if not j:
+        raise HTTPException(status_code=404, detail="Adjustment journal not found")
+    return j
+
+
+class SubmittedByBody(BaseModel):
+    submitted_by: str
+
+
+@router.post("/adjustments/{journal_id}/submit")
+def submit_adjustment_journal(
+    journal_id: int,
+    body: SubmittedByBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import AdjustmentStateError, submit_journal
+
+    _get_tenant_journal(journal_id, tenant_id, db)
+    try:
+        j = submit_journal(journal_id, body.submitted_by, db)
+    except AdjustmentStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return _journal_to_dict(j)
+
+
+class ApprovedByBody(BaseModel):
+    approved_by: str
+
+
+@router.post("/adjustments/{journal_id}/approve")
+def approve_adjustment_journal(
+    journal_id: int,
+    body: ApprovedByBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import (
+        AdjustmentSeparationOfDutiesError,
+        AdjustmentStateError,
+        approve_journal,
+    )
+
+    _get_tenant_journal(journal_id, tenant_id, db)
+    try:
+        j = approve_journal(journal_id, body.approved_by, db)
+    except AdjustmentSeparationOfDutiesError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except AdjustmentStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return _journal_to_dict(j)
+
+
+class RejectedByBody(BaseModel):
+    rejected_by: str
+    reason: str
+
+
+@router.post("/adjustments/{journal_id}/reject")
+def reject_adjustment_journal(
+    journal_id: int,
+    body: RejectedByBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import AdjustmentStateError, reject_journal
+
+    _get_tenant_journal(journal_id, tenant_id, db)
+    try:
+        j = reject_journal(journal_id, body.rejected_by, body.reason, db)
+    except AdjustmentStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return _journal_to_dict(j)
+
+
+class ReversalBody(BaseModel):
+    reversed_by: str
+    reference: str
+
+
+@router.post("/adjustments/{journal_id}/reverse")
+def reverse_adjustment_journal(
+    journal_id: int,
+    body: ReversalBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import AdjustmentStateError, reverse_journal
+
+    _get_tenant_journal(journal_id, tenant_id, db)
+    try:
+        j = reverse_journal(journal_id, body.reversed_by, body.reference, db)
+    except AdjustmentStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Duplicate reversal reference for this trial balance")
+    return _journal_to_dict(j)
+
+
+@router.get("/trial-balance/{trial_balance_id}/adjusted-trial-balance")
+def get_adjusted_trial_balance(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import compute_adjusted_trial_balance
+
+    tb = (
+        db.query(TrialBalance)
+        .filter(TrialBalance.id == trial_balance_id, TrialBalance.tenant_id == tenant_id)
+        .first()
+    )
+    if not tb:
+        raise HTTPException(status_code=404, detail="Trial balance not found")
+    return compute_adjusted_trial_balance(trial_balance_id, db)
+
+
+@router.get("/trial-balance/{trial_balance_id}/adjusted-trial-balance/{gl_code}/journal-lines")
+def get_adjusted_tb_account_drilldown(
+    trial_balance_id: int,
+    gl_code: str,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Account-level drill-down: which approved adjustment journal lines
+    contributed to this account's adjustment column in the Adjusted TB."""
+    from app.services.adjustment_journal_service import get_journal_lines_for_account
+
+    tb = (
+        db.query(TrialBalance)
+        .filter(TrialBalance.id == trial_balance_id, TrialBalance.tenant_id == tenant_id)
+        .first()
+    )
+    if not tb:
+        raise HTTPException(status_code=404, detail="Trial balance not found")
+    return {"gl_code": gl_code, "journal_lines": get_journal_lines_for_account(trial_balance_id, gl_code, db)}
+
+
+@router.get("/trial-balance/{trial_balance_id}/adjusted-trial-balance/export/xlsx")
+def export_adjusted_trial_balance_xlsx(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    from app.services.adjustment_journal_service import export_adjusted_trial_balance_to_excel
+
+    tb = (
+        db.query(TrialBalance)
+        .filter(TrialBalance.id == trial_balance_id, TrialBalance.tenant_id == tenant_id)
+        .first()
+    )
+    if not tb:
+        raise HTTPException(status_code=404, detail="Trial balance not found")
+    data = export_adjusted_trial_balance_to_excel(trial_balance_id, db)
+    filename = f"adjusted-trial-balance-{trial_balance_id}.xlsx"
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

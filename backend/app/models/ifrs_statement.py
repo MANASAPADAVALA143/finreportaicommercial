@@ -18,6 +18,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects.sqlite import JSON as SQLiteJSON
 from sqlalchemy.orm import relationship
@@ -56,6 +57,7 @@ class MappingSourceEnum(str, enum.Enum):
     user_overridden = "user_overridden"
     tally_suggested = "tally_suggested"
     template_suggested = "template_suggested"
+    carried_forward = "carried_forward"
 
 
 def _enum_str(e: type[enum.Enum]) -> SAEnum:
@@ -92,6 +94,13 @@ class TrialBalance(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     tenant_id = Column(String(64), nullable=False, index=True)
     company_name = Column(String(512), nullable=False)
+    # Phase 5 — optional link to the UAE company record (same String(36) id
+    # used by UAEBankAccount, UAEPurchaseInvoice, etc. and by the agent
+    # framework's LedgerScope.company_id) so a tool can find the IFRS-
+    # prepared statements for a given company, rather than only its live,
+    # not-yet-locked GL-derived figures. Nullable: most trial balances are
+    # uploaded by company_name alone and have no company_id to set.
+    company_id = Column(String(36), nullable=True, index=True)
     period_start = Column(Date, nullable=True)
     period_end = Column(Date, nullable=True)
     currency = Column(String(8), nullable=False, default="USD")
@@ -101,6 +110,20 @@ class TrialBalance(Base):
     file_name = Column(String(512), nullable=False)
     file_path = Column(String(1024), nullable=True)
     prior_trial_balance_id = Column(Integer, nullable=True, index=True)
+
+    # Phase 3 — revised Trial Balance workflow. Deliberately a SEPARATE field
+    # from prior_trial_balance_id: that one links a different reporting
+    # PERIOD's trial balance for comparative figures (last year's column on
+    # the balance sheet). revises_trial_balance_id links a revised upload for
+    # the SAME period back to the earlier draft it supersedes -- conflating
+    # the two would make the comparative-period column silently show the
+    # same period's own earlier draft instead of last year's figures.
+    revises_trial_balance_id = Column(Integer, nullable=True, index=True)
+    revision_auto_generated_at = Column(DateTime, nullable=True)
+    last_recalculation_status = Column(String(16), nullable=True)
+    last_recalculation_error = Column(Text, nullable=True)
+    last_recalculation_at = Column(DateTime, nullable=True)
+    recalculation_in_progress = Column(Boolean, nullable=False, default=False)
 
     lines = relationship("TrialBalanceLine", back_populates="trial_balance", cascade="all, delete-orphan")
     gl_mappings = relationship("GLMapping", back_populates="trial_balance", viewonly=True)
@@ -219,6 +242,29 @@ class GeneratedStatement(Base):
     generated_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     generated_by_ai = Column(Boolean, nullable=False, default=True)
     reviewed = Column(Boolean, nullable=False, default=False)
+
+    # Versioning / approval protection (Phase 1 — statement integrity).
+    # `version` is scoped to (trial_balance_id, statement_type): 1, 2, 3, ...
+    # `is_locked` is true once a statement reaches "approved" or "final" status;
+    # locked statements are never deleted or mutated by regeneration — a new
+    # version row is created instead.
+    version = Column(Integer, nullable=False, default=1)
+    is_locked = Column(Boolean, nullable=False, default=False)
+    superseded_at = Column(DateTime, nullable=True)
+    # SHA-256 over the trial-balance lines + confirmed GL mappings used to
+    # produce this version, for source lineage / staleness detection.
+    source_fingerprint = Column(String(64), nullable=True)
+    reviewed_by = Column(String(200), nullable=True)
+    reviewed_at = Column(DateTime, nullable=True)
+    approved_by = Column(String(200), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "trial_balance_id", "statement_type", "version",
+            name="uq_generated_statements_tb_type_version",
+        ),
+    )
 
     trial_balance = relationship("TrialBalance", back_populates="generated_statements")
     line_items = relationship(
@@ -374,6 +420,21 @@ class ERPConnection(Base):
     tally_port = Column(Integer, nullable=False, default=9000)
     tally_company_name = Column(String(512), nullable=False, default="")
     tally_version = Column(String(128), nullable=True)
+    # Phase 4 — Zoho Books. Stored alongside the Tally-specific columns on
+    # this same generic ERPConnection row rather than a parallel table,
+    # consistent with erp_type already discriminating the connector kind.
+    zoho_organization_id = Column(String(128), nullable=True)
+    zoho_refresh_token = Column(String(1024), nullable=True)
+    # Phase 4 Step 2 — background scheduler. auto_sync (above, pre-existing)
+    # is the per-connection enablement switch; these configure and track
+    # the recurring job. Disabled (auto_sync=False) by default on every
+    # connection, and the job that acts on these is itself gated by a
+    # global settings.ENABLE_ERP_GL_SCHEDULER kill switch that defaults off.
+    sync_interval_minutes = Column(Integer, nullable=False, default=60)
+    next_sync_at = Column(DateTime, nullable=True)
+    sync_in_progress = Column(Boolean, nullable=False, default=False)
+    sync_retry_count = Column(Integer, nullable=False, default=0)
+    last_sync_status = Column(String(16), nullable=True)
     status = Column(_enum_str(ErpConnectionStatus), nullable=False, default=ErpConnectionStatus.not_tested)
     last_connected_at = Column(DateTime, nullable=True)
     last_sync_at = Column(DateTime, nullable=True)

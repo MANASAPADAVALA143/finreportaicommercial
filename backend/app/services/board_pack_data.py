@@ -255,4 +255,10 @@ def build_board_pack_data(trial_balance_id: int, db: Session) -> dict[str, Any]:
         ],
         "compliance_score": compliance_score,
         "material_variances": _build_variance_data(trial_balance_id, db),
+        # Phase 5 — reuse the schedules build_tb_data_from_db already computed
+        # (net movement only; see each row's "note" for why no gross
+        # additions/disposals breakdown is included) rather than recomputing
+        # them here.
+        "supporting_schedules": tb_data.get("supporting_schedules") or [],
+        "supporting_schedules_has_comparative": bool(tb_data.get("has_comparative")),
     }

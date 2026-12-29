@@ -89,43 +89,54 @@ Write in full formal paragraphs. 600-800 words total.
 
 
 def generate_n2_fixed_assets(tb_data: dict) -> str:
-    ppe_cost = tb_data.get("ppe_cost", 0)
-    ppe_accum_dep = tb_data.get("ppe_accumulated_depreciation", 0)
-    dep_charge = tb_data.get("depreciation_charge", 0)
-    additions = tb_data.get("ppe_additions", 0)
-    disposals = tb_data.get("ppe_disposals", 0)
-    dep_on_disposals = tb_data.get("dep_on_disposals", 0)
-    cost_closing = ppe_cost + additions - disposals
-    accum_closing = ppe_accum_dep + dep_charge - dep_on_disposals
+    ppe_cost_closing = tb_data.get("ppe_cost", 0)
+    has_comparative = bool(tb_data.get("has_comparative"))
+    ppe_cost_opening = tb_data.get("prior_ppe_cost", 0) if has_comparative else None
+    net_movement = tb_data.get("ppe_net_movement", 0) if has_comparative else None
+
+    if has_comparative:
+        # A trial balance holds closing balances only, not transaction
+        # detail — opening/closing and the net movement between them are
+        # real, verified figures (from the comparative period's own trial
+        # balance); a gross split into additions vs. disposals is not
+        # derivable from this data and is never presented as if it were.
+        movement_block = f"""
+- Net book value opening (prior period closing): {ppe_cost_opening:,.2f}
+- Net movement for the period: {net_movement:,.2f}
+- Net book value closing: {ppe_cost_closing:,.2f}
+
+Only the net movement for the period is available from trial balance data (no
+transaction-level ledger detail backs this figure). Do NOT present a gross
+additions/disposals/depreciation rollforward -- state plainly that the
+breakdown into additions, disposals and depreciation is not available from
+the data on file, and show only opening, net movement and closing."""
+    else:
+        movement_block = f"""
+- Net book value: {ppe_cost_closing:,.2f}
+
+No comparative (prior period) trial balance is on file, so no movement for
+the period can be shown at all -- state this plainly rather than reporting
+zero movement, which would misleadingly imply a confirmed "no change"."""
 
     prompt = f"""
 Generate Note 2 — Property, Plant and Equipment
 for {tb_data.get('company_name')} period ended {tb_data.get('period_end')}.
 
 Numbers ({tb_data.get('currency', 'USD')}):
-- Cost opening: {ppe_cost:,.2f}
-- Additions: {additions:,.2f}
-- Disposals: {disposals:,.2f}
-- Cost closing: {cost_closing:,.2f}
-- Accumulated depreciation opening: {ppe_accum_dep:,.2f}
-- Depreciation charge: {dep_charge:,.2f}
-- Depreciation on disposals: {dep_on_disposals:,.2f}
-- Accumulated dep closing: {accum_closing:,.2f}
-- Net book value closing: {cost_closing - accum_closing:,.2f}
+{movement_block}
 
 Generate:
-1. PPE movement table (rollforward):
-   Columns: Land | Buildings | Plant&Equip | Vehicles | Total
-   Rows: Cost (open, additions, disposals, close)
-         Depreciation (open, charge, disposals, close)
-         Net Book Value
-
+1. A simple net book value table: opening (if available), net movement (if
+   available), closing. Do not invent a cost/accumulated-depreciation split
+   or an additions/disposals breakdown -- this data does not support one.
 2. Narrative paragraph on:
    - No impairment indicators noted
    - Assets pledged as security (if borrowings exist)
    - Capital commitments
+   - State explicitly that a full IAS 16 cost/depreciation rollforward
+     requires transaction-level fixed asset register data not present in
+     this trial balance, and is not shown here.
 
-Format the table as a proper financial note table.
 Reference IAS 16 paragraphs 73-79.
 """
     return invoke(prompt=prompt, system=DISCLOSURE_SYSTEM, max_tokens=800)
@@ -335,6 +346,32 @@ def generate_n6_borrowings(tb_data: dict) -> str:
     if not tb_data.get("has_borrowings"):
         return "Note 6: The Company had no interest-bearing borrowings during the period."
 
+    has_comparative = bool(tb_data.get("has_comparative"))
+    closing_borrowings = tb_data.get("total_borrowings", 0)
+    if has_comparative:
+        opening_borrowings = tb_data.get("prior_total_borrowings", 0)
+        net_movement = closing_borrowings - opening_borrowings
+        reconciliation_block = f"""
+6.5 Movement in borrowings for the period:
+    Opening: {opening_borrowings:,.2f}
+    Net movement: {net_movement:,.2f}
+    Closing: {closing_borrowings:,.2f}
+
+    Only the net movement is available from trial balance data (no cash flow
+    statement detail backs this figure). Do NOT present an IAS 7.44A-style
+    reconciliation that splits the movement into cash drawdowns, cash
+    repayments, and non-cash movements (e.g. FX, fair value, new leases) --
+    that split is not available from the data on file. State plainly that a
+    full financing-liabilities reconciliation requires cash flow statement
+    detail not present here, and show only opening, net movement and closing."""
+    else:
+        reconciliation_block = """
+6.5 Movement in borrowings for the period:
+    No comparative (prior period) trial balance is on file, so no movement
+    for the period can be shown at all -- state this plainly rather than
+    reporting zero movement, which would misleadingly imply a confirmed
+    "no change"."""
+
     prompt = f"""
 Generate Note 6 — Borrowings (IFRS 9 / IAS 1)
 for {tb_data.get('company_name')} period ended {tb_data.get('period_end')}.
@@ -342,7 +379,7 @@ for {tb_data.get('company_name')} period ended {tb_data.get('period_end')}.
 Numbers ({tb_data.get('currency', 'USD')}):
 - Bank loans current: {tb_data.get('short_term_borrowings', 0):,.2f}
 - Bank loans non-current: {tb_data.get('long_term_borrowings', 0):,.2f}
-- Total borrowings: {tb_data.get('total_borrowings', 0):,.2f}
+- Total borrowings: {closing_borrowings:,.2f}
 - Interest expense: {tb_data.get('interest_expense', 0):,.2f}
 - Weighted average interest rate: {tb_data.get('avg_interest_rate', 5.5):.1f}%
 
@@ -357,9 +394,7 @@ Generate:
 6.3 Security provided (assets pledged)
 
 6.4 Covenants — any financial covenants to disclose
-
-6.5 Reconciliation of financing liabilities
-    (IAS 7.44A cash flow reconciliation)
+{reconciliation_block}
 
 Reference IAS 1.61, IFRS 7.7, IAS 7.44A.
 """
@@ -371,6 +406,30 @@ def generate_n7_tax(tb_data: dict) -> str:
     tax_rate = tb_data.get("tax_rate", 25)
     tax_expense = tb_data.get("income_tax_expense", pbt * tax_rate / 100)
     deferred_tax = tb_data.get("deferred_tax_liability", 0)
+    has_comparative = bool(tb_data.get("has_comparative"))
+
+    if has_comparative:
+        opening_deferred_tax = tb_data.get("prior_deferred_tax_liability", 0)
+        net_movement = deferred_tax - opening_deferred_tax
+        movement_block = f"""
+7.3 Deferred tax liability movement for the period:
+    Opening: {opening_deferred_tax:,.2f}
+    Net movement: {net_movement:,.2f}
+    Closing: {deferred_tax:,.2f}
+
+    Only the net movement is available from trial balance data. Do NOT
+    present a breakdown by cause (e.g. accelerated depreciation vs. other
+    temporary differences) -- that split is not available from the data on
+    file and is not estimated. State plainly that a full IAS 12 analysis by
+    temporary difference requires detail (e.g. a tax fixed asset register)
+    not present in this trial balance."""
+    else:
+        movement_block = """
+7.3 Deferred tax liability movement for the period:
+    No comparative (prior period) trial balance is on file, so no movement
+    for the period can be shown at all -- state this plainly rather than
+    reporting zero movement, which would misleadingly imply a confirmed
+    "no change"."""
 
     prompt = f"""
 Generate Note 7 — Income Tax (IAS 12)
@@ -392,10 +451,7 @@ Generate:
     = Income tax expense
 
 7.2 Current vs Deferred tax split
-
-7.3 Deferred tax liability movement:
-    Opening | Charge | Closing
-    Analysed by: Accelerated depreciation | Other
+{movement_block}
 
 7.4 Unrecognised deferred tax assets (if any)
 

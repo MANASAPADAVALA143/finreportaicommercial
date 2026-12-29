@@ -493,6 +493,89 @@ def _budget(ctx: ToolContext, a: dict) -> dict:
                         for x in lines[:8] if x["favourable"] is False and abs(x["variance_pct"] or 100) >= 10]}
 
 
+def _ifrs_prepared_statements(ctx: ToolContext, a: dict) -> dict:
+    """Phase 5 — the formally-prepared IFRS statements for this company, if
+    any trial balance has been linked to it (TrialBalance.company_id). This
+    is a *different* pipeline from get_financial_statements/check_statements
+    above: those compute live figures straight from posted GL entries for
+    any period on demand; this one reports whatever trial balance went
+    through the upload -> GL mapping -> adjustment journal -> generated
+    statement pipeline and was explicitly linked to this company. Most
+    companies will have no such link yet, since it is opt-in at upload
+    time -- that is reported plainly, never as "no statements exist"."""
+    from app.models.ifrs_statement import GeneratedStatement, TrialBalance
+    from app.services.statement_generator import ensure_company_id_column
+
+    try:
+        ensure_company_id_column(ctx.db)
+        period = a.get("period")
+        q = ctx.db.query(TrialBalance).filter(
+            TrialBalance.tenant_id == ctx.ws, TrialBalance.company_id == ctx.company
+        )
+        if period:
+            year, month = int(period[:4]), int(period[5:7])
+            q = q.filter(
+                TrialBalance.period_end.isnot(None),
+                TrialBalance.period_end >= date(year, month, 1),
+                TrialBalance.period_end < date(year + (month == 12), month % 12 + 1, 1),
+            )
+        tb = q.order_by(TrialBalance.period_end.desc().nullslast(), TrialBalance.id.desc()).first()
+    except Exception:
+        # No trial_balances table at all in this DB (e.g. a narrow test
+        # fixture that only creates the tables its own test needs) -- not
+        # the same thing as "linked, but none found"; report exactly like
+        # the no-link case rather than raising, since a smaller fixture DB
+        # is a normal situation, not a real error.
+        ctx.db.rollback()
+        tb = None
+    if not tb:
+        return {
+            "has_data": False,
+            "company_id": ctx.company,
+            "note": (
+                "No trial balance in the IFRS statement-preparation pipeline is linked to this "
+                "company_id (linking is opt-in at upload time). This does not mean no IFRS "
+                "statements exist for this company, only that none are linked here -- use "
+                "get_financial_statements for the live, GL-derived figures instead."
+            ),
+        }
+
+    statements = (
+        ctx.db.query(GeneratedStatement)
+        .filter(GeneratedStatement.trial_balance_id == tb.id, GeneratedStatement.tenant_id == ctx.ws)
+        .all()
+    )
+    by_type = {
+        s.statement_type.value: {
+            "status": s.status,
+            "version": s.version,
+            "is_locked": s.is_locked,
+            "reviewed_by": s.reviewed_by,
+            "approved_by": s.approved_by,
+            "approved_at": s.approved_at.isoformat() if s.approved_at else None,
+        }
+        for s in statements
+    }
+    approved_count = sum(1 for v in by_type.values() if v["status"] == "approved")
+    return {
+        "has_data": True,
+        "company_id": ctx.company,
+        "trial_balance_id": tb.id,
+        "period_end": tb.period_end.isoformat() if tb.period_end else None,
+        "statements": by_type,
+        "fully_approved": bool(by_type) and approved_count == len(by_type),
+        "signals": (
+            []
+            if not by_type or approved_count == len(by_type)
+            else [_signal(
+                f"{len(by_type) - approved_count} of {len(by_type)} IFRS statement(s) for this trial "
+                "balance are not yet approved -- treat figures as provisional",
+                "medium",
+            )]
+        ),
+    }
+
+
 # ── CFO overview ─────────────────────────────────────────────────────────────
 
 def _snapshot(ctx: ToolContext, a: dict) -> dict:
@@ -574,6 +657,7 @@ FINANCE_TOOLS = [
     Tool("compare_statement_periods", "Income statement movements against another month (default: the month before).", ANALYSE,
          obj(period=_PERIOD, compare_to=_PERIOD), _movements),
     Tool("compare_budget_to_actual", "Budget against actual per account for a month.", ANALYSE, obj(period=_PERIOD), _budget),
+    Tool("get_ifrs_prepared_statements", "The formally-prepared IFRS statements (GL-mapped, adjusted, reviewed/approved) linked to this company, if any -- distinct from the live GL figures above.", READ, obj(period=_PERIOD), _ifrs_prepared_statements),
     Tool("get_finance_snapshot", "Headline figures across profit, cash, payables and receivables.", READ, obj(period=_PERIOD), _snapshot),
     Tool("get_specialist_reports", "Latest report from each specialist agent, their open findings and pending approvals.", READ, _NONE, _specialist_reports),
     Tool("calculate", "Exact arithmetic on figures other tools returned. Use this for any total, difference or percentage you want to state.", ANALYSE,

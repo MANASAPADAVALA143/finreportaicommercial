@@ -161,6 +161,56 @@ def _recalc_workspace(db: Session, ws: ReconWorkspace) -> None:
     ws.updated_at = datetime.utcnow()
 
 
+def _publish_reconciled_balance_to_gl_bank_account(db: Session, ws: ReconWorkspace) -> dict:
+    """A locked, zero-variance workspace is the verified truth for one bank
+    account's balance -- but nothing downstream (working capital, cash
+    forecast, CFO dashboard) ever saw it, because UAEBankAccount's own
+    last_reconciled_date/last_reconciled_balance fields were never written,
+    and working_capital_service's bank_accounts cross-check only reads
+    UAEBankStatement rows with status="reconciled", which this module never
+    created either. Writes both, scoped to the one account this workspace
+    was reconciling (ws.bank_gl_account_code); a workspace that never used
+    the live-GL import or post-to-gl actions has nothing to publish and is
+    left alone (not a new requirement, just no signal to give)."""
+    if not ws.bank_gl_account_code:
+        return {"published": False, "reason": "no bank_gl_account_code captured for this workspace"}
+
+    from app.models.uae_accounting_full import UAEAccount, UAEBankAccount, UAEBankStatement
+
+    account = (
+        db.query(UAEAccount)
+        .filter(UAEAccount.tenant_id == ws.tenant_id, UAEAccount.code == ws.bank_gl_account_code)
+        .first()
+    )
+    if not account:
+        return {"published": False, "reason": f"no UAEAccount with code {ws.bank_gl_account_code}"}
+    bank_account = (
+        db.query(UAEBankAccount)
+        .filter(UAEBankAccount.tenant_id == ws.tenant_id, UAEBankAccount.gl_account_id == account.id)
+        .first()
+    )
+    if not bank_account:
+        return {"published": False, "reason": f"no UAEBankAccount linked to GL account {ws.bank_gl_account_code}"}
+
+    balance = ws.adjusted_bank_balance if ws.adjusted_bank_balance is not None else ws.total_bank_balance
+    bank_account.last_reconciled_date = ws.completed_date
+    bank_account.last_reconciled_balance = balance
+
+    stmt = (
+        db.query(UAEBankStatement)
+        .filter(UAEBankStatement.bank_account_id == bank_account.id, UAEBankStatement.statement_date == ws.period_end)
+        .first()
+    )
+    if not stmt:
+        stmt = UAEBankStatement(tenant_id=ws.tenant_id, bank_account_id=bank_account.id, statement_date=ws.period_end)
+        db.add(stmt)
+    stmt.opening_balance = ws.total_bank_balance
+    stmt.closing_balance = balance
+    stmt.status = "reconciled"
+
+    return {"published": True, "bank_account_id": bank_account.id, "closing_balance": float(balance)}
+
+
 class WorkspaceCreate(BaseModel):
     workspace_name: str
     period_start: date
@@ -170,6 +220,7 @@ class WorkspaceCreate(BaseModel):
     assigned_preparer_id: str | None = None
     assigned_reviewer_id: str | None = None
     due_date: date | None = None
+    bank_gl_account_code: str | None = None
 
 
 class AdjustmentCreate(BaseModel):
@@ -178,6 +229,25 @@ class AdjustmentCreate(BaseModel):
     amount: Decimal
     affects_side: AffectsSide
     journal_entry_required: bool = False
+
+
+class PostAdjustmentToGlBody(BaseModel):
+    bank_gl_account_code: str
+    bank_gl_account_name: str | None = None
+    posted_by: str | None = None
+
+
+# A reconciliation adjustment that needs recording has one side on the bank
+# GL account (supplied by the caller -- the workspace itself does not pin a
+# specific bank account) and a contra side. Types with a clear, standard
+# treatment get the real account; anything else goes to Suspense so it is
+# still balanced and auditable rather than guessed.
+_ADJUSTMENT_CONTRA_ACCOUNT: dict[AdjustmentType, tuple[str, str]] = {
+    AdjustmentType.bank_charges: ("7160", "Bank Charges"),
+    AdjustmentType.interest_income: ("6021", "Interest Income"),
+    AdjustmentType.nsf_cheque: ("1100", "Trade Receivables"),
+}
+_SUSPENSE_ACCOUNT = ("39999", "Suspense — pending allocation")
 
 
 class ManualMatchBody(BaseModel):
@@ -225,6 +295,7 @@ def create_workspace(
         assigned_preparer_id=body.assigned_preparer_id,
         assigned_reviewer_id=body.assigned_reviewer_id,
         due_date=body.due_date,
+        bank_gl_account_code=body.bank_gl_account_code,
         status=ReconWorkspaceStatus.open,
     )
     db.add(ws)
@@ -497,6 +568,62 @@ async def upload_book(
     db.commit()
     return {
         "lines_imported": len(saved),
+        "duplicates_found": dups,
+        "duplicate_exceptions_created": dup_n,
+    }
+
+
+@router.post("/workspace/{workspace_id}/import/book-from-gl")
+def import_book_from_gl(
+    workspace_id: int,
+    bank_gl_account_code: str = Query(...),
+    db: Session = Depends(get_db),
+    tenant_id: str = Depends(_tenant),
+):
+    """Populate the book side from the live, posted GL for the workspace's
+    own period, instead of requiring a manually uploaded book file. AP
+    bills and AR receipts posted against this same bank account are
+    already in the GL, so this is the missing connection to "matching
+    against AP payments, AR receipts and existing GL transactions" --
+    no separate AP/AR join, no new matching logic, just a different
+    source for the same book-side rows upload/book already produces.
+
+    Idempotent: re-running for a workspace that already imported from
+    this account only imports journal lines not already present
+    (matched on reference + gl_account + date + amount)."""
+    ws = (
+        db.query(ReconWorkspace)
+        .filter(ReconWorkspace.id == workspace_id, ReconWorkspace.tenant_id == tenant_id)
+        .first()
+    )
+    if not ws:
+        raise HTTPException(404, "Workspace not found")
+    if not bank_gl_account_code.strip():
+        raise HTTPException(400, "bank_gl_account_code is required")
+    if not ws.bank_gl_account_code:
+        ws.bank_gl_account_code = bank_gl_account_code
+
+    rows = recon_engine.book_rows_from_live_gl(db, tenant_id, ws.period_start, ws.period_end, bank_gl_account_code)
+    existing = {
+        (b.reference, b.gl_account, b.txn_date, float(b.amount))
+        for b in db.query(BookTransaction)
+        .filter(BookTransaction.workspace_id == ws.id, BookTransaction.source_system.like("live_gl%"))
+        .all()
+    }
+    new_rows = [r for r in rows if (r["reference"], r["gl_account"], r["txn_date"], float(r["amount"])) not in existing]
+    saved = _save_book_rows(db, ws.id, new_rows)
+    dups = recon_engine.detect_duplicates(saved)
+    dup_n = _persist_duplicate_exceptions(db, ws.id, dups, side="book")
+    _log_audit(
+        db, ws.id, ReconAuditAction.file_uploaded,
+        details={"side": "book", "source": "live_gl", "bank_gl_account_code": bank_gl_account_code,
+                 "lines_imported": len(saved), "lines_already_imported": len(rows) - len(new_rows)},
+    )
+    _recalc_workspace(db, ws)
+    db.commit()
+    return {
+        "lines_imported": len(saved),
+        "lines_skipped_already_imported": len(rows) - len(new_rows),
         "duplicates_found": dups,
         "duplicate_exceptions_created": dup_n,
     }
@@ -1038,6 +1165,80 @@ def add_adjustment(
     return adj
 
 
+@router.post("/workspace/{workspace_id}/adjustment/{adjustment_id}/post-to-gl")
+def post_adjustment_to_gl(
+    workspace_id: int,
+    adjustment_id: int,
+    body: PostAdjustmentToGlBody,
+    db: Session = Depends(get_db),
+    tenant_id: str = Depends(_tenant),
+):
+    """The explicit human action that actually records a reconciliation
+    adjustment in the GL. journal_entry_required / je_posted already
+    existed on the model, but nothing ever set je_posted -- a reviewed
+    adjustment never reached the ledger. This reuses the same
+    create_journal_entry service AP/AR post through; no parallel posting
+    logic, and AI never calls this on its own."""
+    from app.services.uae_journal_service import create_journal_entry
+
+    ws = (
+        db.query(ReconWorkspace)
+        .filter(ReconWorkspace.id == workspace_id, ReconWorkspace.tenant_id == tenant_id)
+        .first()
+    )
+    if not ws:
+        raise HTTPException(404, "Workspace not found")
+    adj = (
+        db.query(ReconciliationAdjustment)
+        .filter(ReconciliationAdjustment.id == adjustment_id, ReconciliationAdjustment.workspace_id == workspace_id)
+        .first()
+    )
+    if not adj:
+        raise HTTPException(404, "Adjustment not found")
+    if not adj.journal_entry_required:
+        raise HTTPException(422, "This adjustment is not flagged journal_entry_required")
+    if adj.je_posted:
+        raise HTTPException(409, f"Already posted (journal_entry_id={adj.journal_entry_id})")
+    if not body.bank_gl_account_code.strip():
+        raise HTTPException(400, "bank_gl_account_code is required")
+    if not ws.bank_gl_account_code:
+        ws.bank_gl_account_code = body.bank_gl_account_code
+
+    amt = abs(float(adj.amount))
+    contra_code, contra_name = _ADJUSTMENT_CONTRA_ACCOUNT.get(adj.adjustment_type, _SUSPENSE_ACCOUNT)
+    desc = adj.description or f"Bank reconciliation adjustment: {adj.adjustment_type.value}"
+    bank_name = body.bank_gl_account_name or "Bank"
+    # Interest income increases the bank balance (debit bank, credit income);
+    # everything else here (bank charges, NSF, direct debits, error
+    # corrections) decreases it (credit bank, debit the contra/suspense side).
+    if adj.adjustment_type == AdjustmentType.interest_income:
+        lines = [
+            {"account_code": body.bank_gl_account_code, "account_name": bank_name, "debit": amt, "credit": 0, "description": desc},
+            {"account_code": contra_code, "account_name": contra_name, "debit": 0, "credit": amt, "description": desc},
+        ]
+    else:
+        lines = [
+            {"account_code": contra_code, "account_name": contra_name, "debit": amt, "credit": 0, "description": desc},
+            {"account_code": body.bank_gl_account_code, "account_name": bank_name, "debit": 0, "credit": amt, "description": desc},
+        ]
+
+    je = create_journal_entry(
+        tenant_id=tenant_id, entry_date=date.today(), description=desc, lines=lines,
+        reference=f"recon-adj-{adj.id}", source="bank_recon", db=db, auto_post=True, commit=False,
+    )
+    adj.je_posted = True
+    adj.journal_entry_id = je.id
+    adj.posted_by = body.posted_by
+    adj.posted_at = datetime.utcnow()
+    db.add(adj)
+    _log_audit(
+        db, workspace_id, ReconAuditAction.adjustment_posted_to_gl, performed_by=body.posted_by,
+        details={"adjustment_id": adj.id, "journal_entry_id": je.id, "amount": float(adj.amount)},
+    )
+    db.commit()
+    return {"adjustment_id": adj.id, "journal_entry_id": je.id, "je_posted": True}
+
+
 @router.get("/workspace/{workspace_id}/adjustments")
 def list_adjustments(workspace_id: int, db: Session = Depends(get_db), tenant_id: str = Depends(_tenant)):
     ws = (
@@ -1059,6 +1260,7 @@ def list_adjustments(workspace_id: int, db: Session = Depends(get_db), tenant_id
                 "affects_side": a.affects_side.value,
                 "journal_entry_required": a.journal_entry_required,
                 "je_posted": a.je_posted,
+                "journal_entry_id": a.journal_entry_id,
             }
             for a in ws.adjustments
         ],
@@ -1206,8 +1408,11 @@ def reviewer_signoff(
     ws.completed_date = date.today()
     _log_audit(db, workspace_id, ReconAuditAction.reviewer_signoff, performed_by=reviewer_id)
     _log_audit(db, workspace_id, ReconAuditAction.workspace_locked, performed_by=reviewer_id)
+
+    downstream = _publish_reconciled_balance_to_gl_bank_account(db, ws)
+
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "downstream": downstream}
 
 
 @router.get("/workspace/{workspace_id}/reconciliation-statement")

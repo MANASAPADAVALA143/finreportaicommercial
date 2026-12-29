@@ -5,6 +5,9 @@ import TrialBalanceUpload from "../../components/ifrs/TrialBalanceUpload";
 import GLMappingReview from "../../components/ifrs/GLMappingReview";
 import StatementViewer from "../../components/ifrs/StatementViewer";
 import DisclosureNotesPage from "../../components/ifrs/DisclosureNotesPage";
+import SupportingSchedulesPanel from "../../components/ifrs/SupportingSchedulesPanel";
+import ApprovalPanel from "../../components/ifrs/ApprovalPanel";
+import AdjustmentsPanel from "../../components/ifrs/AdjustmentsPanel";
 import {
   GeneratedStatementPayload,
   ifrsService,
@@ -14,12 +17,14 @@ import {
   BalanceCheck,
   CashFlowRecon,
   SoceCheck,
+  StatementVersionInfo,
+  RecalculationStatusEntry,
 } from "../../services/ifrs.service";
 import { formatApiError } from "../../utils/apiError";
 import { validateFS, type FSValidationResult } from "../../services/fsValidation.service";
 import { useSyncIfrsTenant } from "../../hooks/useSyncIfrsTenant";
 
-const steps = ["Upload", "Map GL", "Review", "Generate", "Disclosures"] as const;
+const steps = ["Upload", "Map GL", "Review", "Adjustments", "Generate", "Disclosures", "Schedules", "Approval"] as const;
 
 export default function IFRSStatementPage() {
   const tenantId = useSyncIfrsTenant();
@@ -57,6 +62,15 @@ export default function IFRSStatementPage() {
   const [balanceCheck, setBalanceCheck] = useState<BalanceCheck | null>(null);
   const [cashRecon, setCashRecon] = useState<CashFlowRecon | null>(null);
   const [soceCheck, setSoceCheck] = useState<SoceCheck | null>(null);
+  const [hasApprovedAdjustments, setHasApprovedAdjustments] = useState(false);
+  const [statementVersions, setStatementVersions] = useState<Record<string, StatementVersionInfo>>({});
+  const [recalcStatus, setRecalcStatus] = useState<Record<string, RecalculationStatusEntry>>({});
+  const [recalculating, setRecalculating] = useState(false);
+  // Phase 3 — revised Trial Balance workflow
+  const [revisionDiff, setRevisionDiff] = useState<Awaited<ReturnType<typeof ifrsService.getRevisionDiff>> | null>(null);
+  const [revisionReadiness, setRevisionReadiness] = useState<Awaited<ReturnType<typeof ifrsService.getRevisionReadiness>> | null>(null);
+  const [reconciliationItems, setReconciliationItems] = useState<Awaited<ReturnType<typeof ifrsService.getAdjustmentReconciliation>>["items"]>([]);
+  const [decidingJournalId, setDecidingJournalId] = useState<number | null>(null);
   /** Require an explicit harness payload with ready_to_generate true (null harness = not loaded / not ready). */
   const harnessAllowsGenerate = harness?.ready_to_generate === true;
   const canGenerateStatements =
@@ -106,6 +120,48 @@ export default function IFRSStatementPage() {
       .catch(() => setModulePreview(null));
   }, [tbId]);
 
+  const refreshRevisionInfo = async () => {
+    if (!tbId) return;
+    try {
+      const diff = await ifrsService.getRevisionDiff(tbId);
+      setRevisionDiff(diff);
+      const [readiness, reconciliation] = await Promise.all([
+        ifrsService.getRevisionReadiness(tbId),
+        ifrsService.getAdjustmentReconciliation(tbId),
+      ]);
+      setRevisionReadiness(readiness);
+      setReconciliationItems(reconciliation.items);
+    } catch {
+      // Not a revision (400) or not found -- not an error worth surfacing; the panel simply doesn't render.
+      setRevisionDiff(null);
+      setRevisionReadiness(null);
+      setReconciliationItems([]);
+    }
+  };
+
+  useEffect(() => {
+    if (!tbId) return;
+    void refreshRevisionInfo();
+  }, [tbId]);
+
+  const decideReconciliation = async (
+    journalId: number,
+    status: "already_incorporated" | "still_required" | "needs_review"
+  ) => {
+    if (!tbId) return;
+    setDecidingJournalId(journalId);
+    try {
+      await ifrsService.setReconciliationDecision(tbId, journalId, status, "current_user");
+      await refreshRevisionInfo();
+      await refreshStatements();
+      toast.success("Reconciliation decision recorded");
+    } catch (e: unknown) {
+      toast.error(formatApiError(e) || "Failed to record reconciliation decision");
+    } finally {
+      setDecidingJournalId(null);
+    }
+  };
+
   const refreshStatements = async () => {
     if (!tbId) return;
     try {
@@ -115,8 +171,36 @@ export default function IFRSStatementPage() {
       if (data.cash_flow_reconciliation) setCashRecon(data.cash_flow_reconciliation);
       if (data.soce_check) setSoceCheck(data.soce_check);
       if (data.prior_trial_balance_id) setPriorTbId(data.prior_trial_balance_id);
+      if (data.recalculation_status) setRecalcStatus(data.recalculation_status);
+
+      const entries = Object.entries(data.statements || {});
+      const versionPairs = await Promise.all(
+        entries.map(async ([type, s]) => {
+          try {
+            const detail = await ifrsService.getSingleStatement(s.statement_id);
+            return [type, detail.statement] as const;
+          } catch {
+            return null;
+          }
+        })
+      );
+      const versions: Record<string, StatementVersionInfo> = {};
+      for (const pair of versionPairs) {
+        if (pair) versions[pair[0]] = pair[1];
+      }
+      setStatementVersions(versions);
     } catch (e: unknown) {
       toast.error(formatApiError(e) || "Failed to load statements");
+    }
+  };
+
+  const refreshAdjustmentStatus = async () => {
+    if (!tbId) return;
+    try {
+      const data = await ifrsService.getAdjustmentJournals(tbId);
+      setHasApprovedAdjustments(data.journals.some((j) => j.status === "approved" && !j.is_reversed));
+    } catch {
+      /* non-blocking */
     }
   };
 
@@ -130,6 +214,12 @@ export default function IFRSStatementPage() {
   useEffect(() => {
     if (step !== "Generate" || !tbId) return;
     void refreshStatements();
+    void refreshAdjustmentStatus();
+  }, [step, tbId]);
+
+  useEffect(() => {
+    if (step !== "Adjustments" || !tbId) return;
+    void refreshAdjustmentStatus();
   }, [step, tbId]);
 
   useEffect(() => {
@@ -155,6 +245,26 @@ export default function IFRSStatementPage() {
       toast.error(formatApiError(e) || "Export failed");
     } finally {
       setExporting(false);
+    }
+  };
+
+  const anyStatementStale = Object.values(recalcStatus).some((s) => s.is_stale);
+
+  const runRecalculate = async () => {
+    if (!tbId) return;
+    setRecalculating(true);
+    try {
+      const result = await ifrsService.triggerRecalculation(tbId);
+      if (result.recalculated) {
+        toast.success("Statements recalculated");
+      } else {
+        toast(result.reason || "Nothing to recalculate", { icon: "ℹ️" });
+      }
+      await refreshStatements();
+    } catch (e: unknown) {
+      toast.error(formatApiError(e) || "Recalculation failed");
+    } finally {
+      setRecalculating(false);
     }
   };
 
@@ -424,8 +534,153 @@ export default function IFRSStatementPage() {
           </div>
         )}
 
+        {step === "Adjustments" && tbId && (
+          <div className="space-y-4">
+            <div className="rounded-lg border border-indigo-100 bg-indigo-50/70 p-3 text-sm text-slate-700">
+              Create, submit, approve and reverse adjustment journals against this trial balance, then review the
+              Adjusted Trial Balance before generating statements.
+            </div>
+            <AdjustmentsPanel trialBalanceId={tbId} />
+          </div>
+        )}
+
         {step === "Generate" && (
           <div className="space-y-4">
+            <div
+              className={`rounded-lg border px-4 py-3 text-sm font-medium ${
+                hasApprovedAdjustments
+                  ? "border-violet-200 bg-violet-50 text-violet-900"
+                  : "border-slate-200 bg-slate-50 text-slate-700"
+              }`}
+            >
+              {hasApprovedAdjustments
+                ? "Generating from the Adjusted Trial Balance — approved adjustment journals are included in these figures."
+                : "Generating from the original Trial Balance — no approved adjustment journals yet for this period."}
+            </div>
+            {revisionDiff && (
+              <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-3 text-sm text-indigo-950">
+                <div className="font-semibold">
+                  📋 Revised Trial Balance — revises TB #{revisionDiff.revises_trial_balance_id}
+                </div>
+                <ul className="mt-2 list-disc pl-5 text-xs">
+                  <li>{revisionDiff.mappings_carried_forward.length} mapping(s) carried forward from the prior version</li>
+                  {revisionDiff.new_accounts.length > 0 && (
+                    <li>New accounts needing a mapping review: {revisionDiff.new_accounts.join(", ")}</li>
+                  )}
+                  {revisionDiff.removed_accounts.length > 0 && (
+                    <li>Accounts removed vs. the prior version: {revisionDiff.removed_accounts.join(", ")}</li>
+                  )}
+                  {revisionDiff.changed_accounts.length > 0 && (
+                    <li>{revisionDiff.changed_accounts.length} account(s) changed balance vs. the prior version</li>
+                  )}
+                </ul>
+                {reconciliationItems.length > 0 && (
+                  <div className="mt-3 border-t border-indigo-200 pt-2">
+                    <div className="font-semibold">Adjustment reconciliation (prior version's approved adjustments)</div>
+                    <p className="mt-1 text-xs text-indigo-900">
+                      Each must be explicitly decided — incorporation is never inferred from matching amounts.
+                    </p>
+                    <ul className="mt-2 space-y-2">
+                      {reconciliationItems.map((item) => (
+                        <li key={item.source_adjustment_journal_id} className="rounded border border-indigo-200 bg-white px-3 py-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-medium">{item.reference} — {item.category}</span>
+                            <span
+                              className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                                item.status === "pending"
+                                  ? "bg-amber-100 text-amber-800"
+                                  : "bg-emerald-100 text-emerald-800"
+                              }`}
+                            >
+                              {item.status.replace(/_/g, " ")}
+                            </span>
+                          </div>
+                          {item.status === "pending" && (
+                            <div className="mt-2 flex gap-2">
+                              <button
+                                disabled={decidingJournalId === item.source_adjustment_journal_id}
+                                onClick={() => void decideReconciliation(item.source_adjustment_journal_id, "already_incorporated")}
+                                className="rounded bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                              >
+                                Already incorporated
+                              </button>
+                              <button
+                                disabled={decidingJournalId === item.source_adjustment_journal_id}
+                                onClick={() => void decideReconciliation(item.source_adjustment_journal_id, "still_required")}
+                                className="rounded bg-blue-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                              >
+                                Still required
+                              </button>
+                              <button
+                                disabled={decidingJournalId === item.source_adjustment_journal_id}
+                                onClick={() => void decideReconciliation(item.source_adjustment_journal_id, "needs_review")}
+                                className="rounded bg-amber-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                              >
+                                Needs review
+                              </button>
+                            </div>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {revisionReadiness && !revisionReadiness.ready && (
+                  <div className="mt-3 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    <div className="font-semibold">Not ready to auto-generate yet:</div>
+                    <ul className="mt-1 list-disc pl-5">
+                      {revisionReadiness.blocking_reasons.map((r, i) => (
+                        <li key={i}>{r}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {revisionReadiness?.ready && (
+                  <div className="mt-3 rounded border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-900">
+                    ✅ Validation, mapping, and adjustment reconciliation complete — ready for automatic generation
+                  </div>
+                )}
+              </div>
+            )}
+            {Object.keys(recalcStatus).length > 0 && (
+              <div
+                className={`rounded-lg border px-4 py-3 text-sm ${
+                  anyStatementStale
+                    ? "border-amber-300 bg-amber-50 text-amber-950"
+                    : "border-emerald-200 bg-emerald-50 text-emerald-900"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <span className="font-semibold">
+                    {anyStatementStale
+                      ? "⏳ Source data changed since last generation — statements are stale"
+                      : "✅ Statements are up to date"}
+                  </span>
+                  {anyStatementStale && (
+                    <button
+                      onClick={() => void runRecalculate()}
+                      disabled={recalculating}
+                      className="rounded-md bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                    >
+                      {recalculating ? "Recalculating..." : "Recalculate now"}
+                    </button>
+                  )}
+                </div>
+                {anyStatementStale && (
+                  <ul className="mt-2 list-disc pl-5 text-xs">
+                    {Object.entries(recalcStatus)
+                      .filter(([, s]) => s.is_stale)
+                      .map(([type, s]) => (
+                        <li key={type}>
+                          {type.replace(/_/g, " ")} — v{s.version}
+                          {s.generated_at ? `, last calculated ${new Date(s.generated_at).toLocaleString()}` : ""}
+                          {s.source_changed_reason ? `: ${s.source_changed_reason}` : ""}
+                        </li>
+                      ))}
+                  </ul>
+                )}
+              </div>
+            )}
             {ifrsAdjBanner && (
               <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900">
                 {ifrsAdjBanner}
@@ -456,6 +711,16 @@ export default function IFRSStatementPage() {
                   ? `Closing cash AED ${cashRecon.closing_cash.toLocaleString(undefined, { minimumFractionDigits: 2 })} ties to Balance Sheet cash AED ${cashRecon.balance_sheet_cash.toLocaleString(undefined, { minimumFractionDigits: 2 })} ✅`
                   : `Closing cash AED ${cashRecon.closing_cash.toLocaleString(undefined, { minimumFractionDigits: 2 })} — Balance Sheet shows AED ${cashRecon.balance_sheet_cash.toLocaleString(undefined, { minimumFractionDigits: 2 })} — Difference AED ${cashRecon.difference.toLocaleString(undefined, { minimumFractionDigits: 2 })} ⚠️`}
                 {cashRecon.note && <p className="mt-1 text-xs font-normal">{cashRecon.note}</p>}
+              </div>
+            )}
+            {cashRecon?.limitations && cashRecon.limitations.length > 0 && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+                <p className="font-semibold">⚠ Cash Flow Statement limitations</p>
+                <ul className="mt-1 list-disc space-y-1 pl-5 text-xs">
+                  {cashRecon.limitations.map((l, i) => (
+                    <li key={i}>{l}</li>
+                  ))}
+                </ul>
               </div>
             )}
             {soceCheck?.opening_note && (
@@ -489,6 +754,32 @@ export default function IFRSStatementPage() {
                 </button>
               </div>
             </div>
+            {Object.keys(statementVersions).length > 0 && (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {Object.entries(statementVersions).map(([type, v]) => (
+                  <div
+                    key={type}
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      v.is_locked ? "border-emerald-200 bg-emerald-50" : "border-slate-200 bg-slate-50"
+                    }`}
+                  >
+                    <p className="font-semibold text-slate-800">{type.replace(/_/g, " ")}</p>
+                    <p className="mt-0.5 text-slate-600">
+                      v{v.version} ·{" "}
+                      {v.is_locked ? (
+                        <span className="font-semibold text-emerald-800">
+                          {v.status === "approved" ? "Approved & locked" : "Reviewed & locked"}
+                        </span>
+                      ) : (
+                        <span className="font-semibold text-slate-600">Draft (editable)</span>
+                      )}
+                    </p>
+                    {v.reviewed_by && <p className="text-[11px] text-slate-500">Reviewed by {v.reviewed_by}</p>}
+                    {v.approved_by && <p className="text-[11px] text-slate-500">Approved by {v.approved_by}</p>}
+                  </div>
+                ))}
+              </div>
+            )}
             <StatementViewer statements={statements} tbId={tbId ?? undefined} />
 
             {hasProfitLossStatement && (
@@ -659,6 +950,18 @@ export default function IFRSStatementPage() {
               Generate notes after statements exist. First run can take 1–2 minutes (multiple LLM calls).
             </div>
             <DisclosureNotesPage trialBalanceId={tbId} />
+          </div>
+        )}
+
+        {step === "Schedules" && tbId && (
+          <div className="space-y-4">
+            <SupportingSchedulesPanel trialBalanceId={tbId} />
+          </div>
+        )}
+
+        {step === "Approval" && tbId && (
+          <div className="space-y-4">
+            <ApprovalPanel trialBalanceId={tbId} />
           </div>
         )}
       </div>

@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, Column, Date, DateTime, ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import Boolean, Column, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text
 from sqlalchemy.orm import relationship
 
 from app.core.database import Base
@@ -56,6 +56,20 @@ class UAEPurchaseInvoice(Base):
     source = Column(String(30), default="manual")  # manual/ocr/ap_upload
     notes = Column(Text)
     created_at = Column(DateTime, default=datetime.utcnow)
+    created_by = Column(String(200))  # preparer -- for segregation-of-duties on approval
+    approved_by = Column(String(200))
+    needs_review = Column(Boolean, default=False)  # low-confidence vendor match / missing TRN etc.
+    vendor_match_confidence = Column(Numeric(3, 2))
+    source_document_ref = Column(String(200))  # traceability to the original extracted document
+
+    __table_args__ = (
+        # Concurrency guard: two simultaneous create-from-extraction calls for the
+        # same vendor+invoice_number must not both succeed (check-then-insert race).
+        Index(
+            "uq_uae_purchase_invoices_tenant_vendor_invoice",
+            "tenant_id", "vendor_id", "invoice_number", unique=True,
+        ),
+    )
 
     vendor = relationship("UAEVendor", back_populates="invoices")
     lines = relationship("UAEPurchaseInvoiceLine", back_populates="invoice", cascade="all, delete-orphan")

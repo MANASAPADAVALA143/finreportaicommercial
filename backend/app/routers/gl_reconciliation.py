@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Optional
 
 import pandas as pd
@@ -308,26 +308,70 @@ def mark_cleared(recon_id: str, body: ClearBody, db: Session = Depends(get_db), 
 class JEActionBody(BaseModel):
     je_id: str
     action: str  # accept | reject
+    debit_account_code: Optional[str] = None  # required on accept if the suggestion's own account is a placeholder
+    credit_account_code: Optional[str] = None
+    posted_by: Optional[str] = None
+
+
+def _looks_like_gl_code(value: Any) -> bool:
+    s = str(value or "").strip()
+    return bool(s) and s.replace(".", "", 1).isdigit()
 
 
 @router.post("/je-action/{recon_id}")
 def je_action(recon_id: str, body: JEActionBody, db: Session = Depends(get_db), ctx: WorkspaceContext = Depends(validate_workspace)):
+    """accept used to only flip a JSON status string -- the "accepted"
+    suggested JE never reached the real GL. This is the missing connection:
+    accept now actually posts, through the same create_journal_entry
+    service AP/AR/bank-recon post through. reject is unchanged (no
+    posting, ever, for a rejected suggestion)."""
     row = _owned(db, ctx, recon_id, "write")
     jes = list(row.suggested_jes or [])
-    found = False
-    for je in jes:
-        if je.get("id") == body.je_id:
-            je["user_status"] = "accepted" if body.action == "accept" else "rejected"
-            found = True
-            break
-    if not found:
+    je = next((j for j in jes if j.get("id") == body.je_id), None)
+    if je is None:
         raise HTTPException(status_code=404, detail="je_id not found")
+
+    if body.action == "reject":
+        je["user_status"] = "rejected"
+    elif body.action == "accept":
+        if je.get("user_status") == "accepted" and je.get("journal_entry_id"):
+            raise HTTPException(status_code=409, detail=f"Already posted (journal_entry_id={je['journal_entry_id']})")
+        debit_code = body.debit_account_code or (je.get("debit_account") if _looks_like_gl_code(je.get("debit_account")) else None)
+        credit_code = body.credit_account_code or (je.get("credit_account") if _looks_like_gl_code(je.get("credit_account")) else None)
+        if not debit_code or not credit_code:
+            raise HTTPException(
+                status_code=422,
+                detail="Supply debit_account_code and credit_account_code — the suggested accounts "
+                f"('{je.get('debit_account')}' / '{je.get('credit_account')}') are placeholders, not real GL codes.",
+            )
+        from app.services.uae_journal_service import create_journal_entry
+
+        try:
+            entry_date = date.fromisoformat(str(je.get("date") or "")[:10])
+        except ValueError:
+            entry_date = date.today()
+        amount = abs(float(je.get("amount") or 0))
+        desc = je.get("description") or "GL reconciliation adjustment"
+        lines = [
+            {"account_code": debit_code, "account_name": je.get("debit_account_name") or debit_code, "debit": amount, "credit": 0, "description": desc},
+            {"account_code": credit_code, "account_name": je.get("credit_account_name") or credit_code, "debit": 0, "credit": amount, "description": desc},
+        ]
+        new_je = create_journal_entry(
+            tenant_id=ctx.workspace_id, entry_date=entry_date, description=desc, lines=lines,
+            reference=f"gl-recon-{recon_id}-{body.je_id}", source="gl_reconciliation", db=db, auto_post=True, commit=False,
+        )
+        je["user_status"] = "accepted"
+        je["journal_entry_id"] = new_je.id
+        je["posted_by"] = body.posted_by
+    else:
+        raise HTTPException(status_code=400, detail="action must be accept or reject")
+
     row.suggested_jes = jes
     flag_modified(row, "suggested_jes")
-    _audit(row, "je_action", {"je_id": body.je_id, "action": body.action})
+    _audit(row, "je_action", {"je_id": body.je_id, "action": body.action, "journal_entry_id": je.get("journal_entry_id")})
     db.add(row)
     db.commit()
-    return {"ok": True, "je_id": body.je_id, "status": body.action}
+    return {"ok": True, "je_id": body.je_id, "status": je["user_status"], "journal_entry_id": je.get("journal_entry_id")}
 
 
 @router.get("/history")
