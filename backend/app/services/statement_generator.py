@@ -349,13 +349,19 @@ _PRIOR_COL_READY = False
 
 
 def ensure_prior_tb_column(db: Session) -> None:
-    """Additive schema patch — prior_trial_balance_id on trial_balances."""
+    """Additive schema patch — prior_trial_balance_id on trial_balances.
+
+    SQLite only (local/dev/test convenience). On any other dialect (Postgres
+    in staging/production) this deliberately does NOT run ALTER TABLE —
+    schema changes there must go through the reviewed Alembic migration
+    (042_phase345_column_catchup), applied by whoever owns that environment."""
     global _PRIOR_COL_READY
     if _PRIOR_COL_READY:
         return
     from sqlalchemy import inspect, text
 
     bind = db.get_bind()
+    dialect = getattr(bind.dialect, "name", "")
     try:
         cols = {c["name"] for c in inspect(bind).get_columns("trial_balances")}
         if "prior_trial_balance_id" in cols:
@@ -363,12 +369,15 @@ def ensure_prior_tb_column(db: Session) -> None:
             return
     except Exception:
         pass
+    if dialect != "sqlite":
+        logger.warning(
+            "trial_balances is missing prior_trial_balance_id on dialect=%s — run Alembic "
+            "migration 042_phase345_column_catchup; runtime patch is SQLite-only and will "
+            "not touch this database.", dialect,
+        )
+        return
     try:
-        dialect = getattr(bind.dialect, "name", "")
-        if dialect == "sqlite":
-            db.execute(text("ALTER TABLE trial_balances ADD COLUMN prior_trial_balance_id INTEGER"))
-        else:
-            db.execute(text("ALTER TABLE trial_balances ADD COLUMN IF NOT EXISTS prior_trial_balance_id INTEGER"))
+        db.execute(text("ALTER TABLE trial_balances ADD COLUMN prior_trial_balance_id INTEGER"))
         db.commit()
         _PRIOR_COL_READY = True
     except Exception:
@@ -381,14 +390,19 @@ _COMPANY_ID_COL_READY = False
 
 def ensure_company_id_column(db: Session) -> None:
     """Additive schema patch — company_id on trial_balances (Phase 5,
-    Financial Reporting Agent link). Same pattern as ensure_prior_tb_column;
-    the real path for a managed database is an Alembic migration."""
+    Financial Reporting Agent link).
+
+    SQLite only (local/dev/test convenience). On any other dialect (Postgres
+    in staging/production) this deliberately does NOT run ALTER TABLE —
+    schema changes there must go through the reviewed Alembic migration
+    (042_phase345_column_catchup), applied by whoever owns that environment."""
     global _COMPANY_ID_COL_READY
     if _COMPANY_ID_COL_READY:
         return
     from sqlalchemy import inspect, text
 
     bind = db.get_bind()
+    dialect = getattr(bind.dialect, "name", "")
     try:
         cols = {c["name"] for c in inspect(bind).get_columns("trial_balances")}
         if "company_id" in cols:
@@ -396,12 +410,15 @@ def ensure_company_id_column(db: Session) -> None:
             return
     except Exception:
         pass
+    if dialect != "sqlite":
+        logger.warning(
+            "trial_balances is missing company_id on dialect=%s — run Alembic migration "
+            "042_phase345_column_catchup; runtime patch is SQLite-only and will not touch "
+            "this database.", dialect,
+        )
+        return
     try:
-        dialect = getattr(bind.dialect, "name", "")
-        if dialect == "sqlite":
-            db.execute(text("ALTER TABLE trial_balances ADD COLUMN company_id VARCHAR(36)"))
-        else:
-            db.execute(text("ALTER TABLE trial_balances ADD COLUMN IF NOT EXISTS company_id VARCHAR(36)"))
+        db.execute(text("ALTER TABLE trial_balances ADD COLUMN company_id VARCHAR(36)"))
         db.commit()
         _COMPANY_ID_COL_READY = True
     except Exception:
@@ -415,47 +432,56 @@ _REVISION_COLS_READY = False
 def ensure_revision_columns(db: Session) -> None:
     """Additive schema patch — Phase 3 revised-Trial-Balance tracking columns
     on trial_balances, plus the adjustment_reconciliation_decisions table.
-    Dev/local SQLite convenience (same pattern as ensure_prior_tb_column /
-    ensure_statement_version_columns); the real path is an Alembic migration."""
+
+    The column ALTERs are SQLite only (local/dev/test convenience). On any
+    other dialect (Postgres in staging/production) they are deliberately
+    skipped — schema changes there must go through the reviewed Alembic
+    migration (042_phase345_column_catchup), applied by whoever owns that
+    environment. The table-create below uses checkfirst and is safe on any
+    dialect: it only creates a brand-new table, never alters an existing one."""
     global _REVISION_COLS_READY
     if _REVISION_COLS_READY:
         return
     from sqlalchemy import inspect, text
 
     bind = db.get_bind()
+    dialect = getattr(bind.dialect, "name", "")
     needed = {
         "revises_trial_balance_id": "INTEGER",
-        "revision_auto_generated_at": "DATETIME" if bind.dialect.name == "sqlite" else "TIMESTAMP",
+        "revision_auto_generated_at": "DATETIME" if dialect == "sqlite" else "TIMESTAMP",
         "last_recalculation_status": "VARCHAR(16)",
         "last_recalculation_error": "TEXT",
-        "last_recalculation_at": "DATETIME" if bind.dialect.name == "sqlite" else "TIMESTAMP",
+        "last_recalculation_at": "DATETIME" if dialect == "sqlite" else "TIMESTAMP",
         "recalculation_in_progress": "BOOLEAN",
     }
     try:
         cols = {c["name"] for c in inspect(bind).get_columns("trial_balances")}
     except Exception:
         cols = set()
-    try:
-        dialect = getattr(bind.dialect, "name", "")
-        for col_name, col_type in needed.items():
-            if col_name in cols:
-                continue
-            default_clause = " DEFAULT 0" if col_type == "BOOLEAN" else ""
-            if dialect == "sqlite":
+    missing = {k: v for k, v in needed.items() if k not in cols}
+    if missing and dialect != "sqlite":
+        logger.warning(
+            "trial_balances is missing columns %s on dialect=%s — run Alembic migration "
+            "042_phase345_column_catchup; runtime patch is SQLite-only and will not touch "
+            "this database.", sorted(missing), dialect,
+        )
+    elif missing:
+        try:
+            for col_name, col_type in missing.items():
+                default_clause = " DEFAULT 0" if col_type == "BOOLEAN" else ""
                 db.execute(text(f"ALTER TABLE trial_balances ADD COLUMN {col_name} {col_type}{default_clause}"))
-            else:
-                db.execute(text(f"ALTER TABLE trial_balances ADD COLUMN IF NOT EXISTS {col_name} {col_type}{default_clause}"))
-        db.commit()
-    except Exception:
-        db.rollback()
-        logger.exception("Could not add Phase 3 revision columns to trial_balances")
-        return
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Could not add Phase 3 revision columns to trial_balances")
+            return
 
     try:
         from app.models.adjustment_journal import AdjustmentReconciliationDecision
 
         AdjustmentReconciliationDecision.__table__.create(bind=bind, checkfirst=True)
-        _REVISION_COLS_READY = True
+        if not missing or dialect == "sqlite":
+            _REVISION_COLS_READY = True
     except Exception:
         logger.exception("Could not create adjustment_reconciliation_decisions table")
 
@@ -464,14 +490,19 @@ _ZOHO_COLS_READY = False
 
 
 def ensure_zoho_columns(db: Session) -> None:
-    """Additive schema patch — Phase 4 Zoho Books columns on erp_connections
-    (dev/local SQLite convenience; production path is a real migration)."""
+    """Additive schema patch — Phase 4 Zoho Books columns on erp_connections.
+
+    SQLite only (local/dev/test convenience). On any other dialect (Postgres
+    in staging/production) this deliberately does NOT run ALTER TABLE —
+    schema changes there must go through the reviewed Alembic migration
+    (042_phase345_column_catchup), applied by whoever owns that environment."""
     global _ZOHO_COLS_READY
     if _ZOHO_COLS_READY:
         return
     from sqlalchemy import inspect, text
 
     bind = db.get_bind()
+    dialect = getattr(bind.dialect, "name", "")
     needed = {
         "zoho_organization_id": "VARCHAR(128)",
         "zoho_refresh_token": "VARCHAR(1024)",
@@ -480,15 +511,20 @@ def ensure_zoho_columns(db: Session) -> None:
         cols = {c["name"] for c in inspect(bind).get_columns("erp_connections")}
     except Exception:
         cols = set()
+    missing = {k: v for k, v in needed.items() if k not in cols}
+    if not missing:
+        _ZOHO_COLS_READY = True
+        return
+    if dialect != "sqlite":
+        logger.warning(
+            "erp_connections is missing columns %s on dialect=%s — run Alembic migration "
+            "042_phase345_column_catchup; runtime patch is SQLite-only and will not touch "
+            "this database.", sorted(missing), dialect,
+        )
+        return
     try:
-        dialect = getattr(bind.dialect, "name", "")
-        for col_name, col_type in needed.items():
-            if col_name in cols:
-                continue
-            if dialect == "sqlite":
-                db.execute(text(f"ALTER TABLE erp_connections ADD COLUMN {col_name} {col_type}"))
-            else:
-                db.execute(text(f"ALTER TABLE erp_connections ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+        for col_name, col_type in missing.items():
+            db.execute(text(f"ALTER TABLE erp_connections ADD COLUMN {col_name} {col_type}"))
         db.commit()
         _ZOHO_COLS_READY = True
     except Exception:
@@ -501,17 +537,22 @@ _ERP_SCHEDULE_COLS_READY = False
 
 def ensure_erp_schedule_columns(db: Session) -> None:
     """Additive schema patch — Phase 4 Step 2 scheduler columns on
-    erp_connections (dev/local SQLite convenience; production path is a
-    real migration)."""
+    erp_connections.
+
+    SQLite only (local/dev/test convenience). On any other dialect (Postgres
+    in staging/production) this deliberately does NOT run ALTER TABLE —
+    schema changes there must go through the reviewed Alembic migration
+    (042_phase345_column_catchup), applied by whoever owns that environment."""
     global _ERP_SCHEDULE_COLS_READY
     if _ERP_SCHEDULE_COLS_READY:
         return
     from sqlalchemy import inspect, text
 
     bind = db.get_bind()
+    dialect = getattr(bind.dialect, "name", "")
     needed = {
         "sync_interval_minutes": "INTEGER",
-        "next_sync_at": "DATETIME" if bind.dialect.name == "sqlite" else "TIMESTAMP",
+        "next_sync_at": "DATETIME" if dialect == "sqlite" else "TIMESTAMP",
         "sync_in_progress": "BOOLEAN",
         "sync_retry_count": "INTEGER",
         "last_sync_status": "VARCHAR(16)",
@@ -520,22 +561,27 @@ def ensure_erp_schedule_columns(db: Session) -> None:
         cols = {c["name"] for c in inspect(bind).get_columns("erp_connections")}
     except Exception:
         cols = set()
+    missing = {k: v for k, v in needed.items() if k not in cols}
+    if not missing:
+        _ERP_SCHEDULE_COLS_READY = True
+        return
+    if dialect != "sqlite":
+        logger.warning(
+            "erp_connections is missing columns %s on dialect=%s — run Alembic migration "
+            "042_phase345_column_catchup; runtime patch is SQLite-only and will not touch "
+            "this database.", sorted(missing), dialect,
+        )
+        return
     try:
-        dialect = getattr(bind.dialect, "name", "")
-        for col_name, col_type in needed.items():
-            if col_name in cols:
-                continue
+        for col_name, col_type in missing.items():
             default_clause = ""
             if col_type == "BOOLEAN":
                 default_clause = " DEFAULT 0"
-            elif col_type == "INTEGER" and col_name == "sync_interval_minutes":
+            elif col_name == "sync_interval_minutes":
                 default_clause = " DEFAULT 60"
             elif col_type == "INTEGER":
                 default_clause = " DEFAULT 0"
-            if dialect == "sqlite":
-                db.execute(text(f"ALTER TABLE erp_connections ADD COLUMN {col_name} {col_type}{default_clause}"))
-            else:
-                db.execute(text(f"ALTER TABLE erp_connections ADD COLUMN IF NOT EXISTS {col_name} {col_type}{default_clause}"))
+            db.execute(text(f"ALTER TABLE erp_connections ADD COLUMN {col_name} {col_type}{default_clause}"))
         db.commit()
         _ERP_SCHEDULE_COLS_READY = True
     except Exception:
