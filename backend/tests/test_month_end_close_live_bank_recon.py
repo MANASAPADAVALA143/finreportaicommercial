@@ -28,7 +28,9 @@ TENANT = "aaaaaaaa-0000-4000-8000-000000000001"
 @pytest.fixture()
 def factory():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    tables = [t for t in Base.metadata.sorted_tables if t.name in {"recon_workspaces", "close_runs"}]
+    tables = [t for t in Base.metadata.sorted_tables if t.name in {
+        "recon_workspaces", "close_runs", "uae_journal_entries", "uae_journal_lines",
+    }]
     Base.metadata.create_all(engine, tables=tables)
     return sessionmaker(bind=engine)
 
