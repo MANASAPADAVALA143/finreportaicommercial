@@ -1209,7 +1209,6 @@ export function InvoiceList() {
         vendor_email: null,
         vendor_phone: null,
         vendor_address: null,
-        customer_name: values.customer_name.trim() || null,
         total_amount: values.total_amount,
         currency: values.currency || 'INR',
         gstin: values.gstin.trim() || null,
