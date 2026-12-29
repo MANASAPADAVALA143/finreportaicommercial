@@ -458,6 +458,57 @@ export const ifrsService = {
     return data as { recalculated: boolean; reason?: string } & Record<string, unknown>;
   },
 
+  // Phase 3 — revised Trial Balance workflow
+  async getRevisionDiff(tbId: number) {
+    const { data } = await axios.get(`${BASE_URL}/trial-balance/${tbId}/revision-diff`, { headers: headers() });
+    return data as {
+      revised_trial_balance_id: number;
+      revises_trial_balance_id: number;
+      new_accounts: string[];
+      removed_accounts: string[];
+      changed_accounts: { gl_code: string; gl_description: string; predecessor_net_amount: number; revised_net_amount: number }[];
+      mappings_carried_forward: string[];
+      accounts_needing_mapping_review: string[];
+    };
+  },
+
+  async getRevisionReadiness(tbId: number) {
+    const { data } = await axios.get(`${BASE_URL}/trial-balance/${tbId}/revision-readiness`, { headers: headers() });
+    return data as { ready: boolean; blocking_reasons: string[]; is_revision: boolean };
+  },
+
+  async getAdjustmentReconciliation(tbId: number) {
+    const { data } = await axios.get(`${BASE_URL}/trial-balance/${tbId}/adjustment-reconciliation`, { headers: headers() });
+    return data as {
+      items: {
+        source_adjustment_journal_id: number;
+        reference: string;
+        category: string;
+        description: string;
+        decision_id: number;
+        status: "pending" | "already_incorporated" | "still_required" | "needs_review";
+        decided_by: string | null;
+        decided_at: string | null;
+        notes: string | null;
+      }[];
+    };
+  },
+
+  async setReconciliationDecision(
+    tbId: number,
+    sourceAdjustmentJournalId: number,
+    status: "already_incorporated" | "still_required" | "needs_review",
+    decidedBy: string,
+    notes?: string
+  ) {
+    const { data } = await axios.post(
+      `${BASE_URL}/trial-balance/${tbId}/adjustment-reconciliation/${sourceAdjustmentJournalId}`,
+      { status, decided_by: decidedBy, notes },
+      { headers: headers() }
+    );
+    return data as { decision_id: number; status: string; decided_by: string; decided_at: string };
+  },
+
   async getSingleStatement(statementId: number) {
     const { data } = await axios.get(`${BASE_URL}/statements/${statementId}`, { headers: headers() });
     return data as { statement: StatementVersionInfo; sections: Record<string, unknown[]> };

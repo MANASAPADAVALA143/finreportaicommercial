@@ -101,6 +101,16 @@ def _trigger_recalculation_for_tb(trial_balance_id: int, db: Session, reason: st
         from app.services.statement_generator import recalculate_if_stale
 
         recalculate_if_stale(trial_balance_id, db, reason)
+
+        # Also covers the FIRST generation for a revised trial balance: a
+        # brand-new revision has no statements yet, so recalculate_if_stale
+        # above is a no-op for it; this handles "the last missing mapping
+        # just got confirmed, so the revision is now ready" instead.
+        tb = db.query(TrialBalance).filter(TrialBalance.id == trial_balance_id).first()
+        if tb is not None and getattr(tb, "revises_trial_balance_id", None):
+            from app.services.revision_service import try_auto_generate_revision
+
+            try_auto_generate_revision(trial_balance_id, tb.tenant_id, db, reason)
     except Exception:
         logger.exception(
             "Phase 3 auto-recalculation trigger failed for trial_balance_id=%s (%s)",
@@ -379,6 +389,10 @@ async def trial_balance_upload(
     currency: Optional[str] = Form(default=None),
     auto_map: bool = Form(True),
     link_as_prior_for: Optional[int] = Form(None),
+    # Phase 3 — a revised upload for the SAME reporting period, superseding
+    # an earlier trial balance. Distinct from link_as_prior_for, which links
+    # a different period's TB for comparative figures.
+    revises_trial_balance_id: Optional[int] = Form(None),
     tenant_id: str = Depends(tenant_id_header),
     db: Session = Depends(get_db),
 ):
@@ -491,12 +505,41 @@ async def trial_balance_upload(
         linked_prior_to = current.id
         auto_map = False
 
+    revision_diff = None
+    if revises_trial_balance_id:
+        from app.services.revision_service import RevisionError, diff_against_predecessor, link_as_revision
+
+        try:
+            link_as_revision(tb.id, int(revises_trial_balance_id), tenant_id, db)
+            revision_diff = diff_against_predecessor(tb.id, tenant_id, db)
+        except RevisionError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        auto_map = False  # new accounts (if any) still get AI mapping below; carried-forward ones are already confirmed
+
     existing_maps = (
         db.query(GLMapping)
         .filter(GLMapping.trial_balance_id == tb.id, GLMapping.tenant_id == tenant_id)
         .count()
     )
-    if auto_map and existing_maps == 0:
+    needs_ai_mapping = revision_diff is not None and bool(revision_diff["new_accounts"])
+    if needs_ai_mapping:
+        background_tasks.add_task(run_ai_mapping_job, tb.id, tenant_id)
+        map_msg = (
+            f"{len(revision_diff['mappings_carried_forward'])} mapping(s) carried forward; "
+            f"AI mapping started in background for {len(revision_diff['new_accounts'])} new account(s)"
+        )
+    elif revision_diff is not None:
+        map_msg = "All accounts matched the predecessor; mappings carried forward, no AI mapping needed"
+        # No new accounts to map -- try auto-generation now in case adjustment
+        # reconciliation is also already clear (e.g. the predecessor had no
+        # approved adjustments to reconcile).
+        from app.services.revision_service import try_auto_generate_revision
+
+        try:
+            try_auto_generate_revision(tb.id, tenant_id, db, "Revised trial balance uploaded, no new accounts")
+        except Exception:
+            logger.exception("Phase 3 revision auto-generate check failed at upload for trial_balance_id=%s", tb.id)
+    elif auto_map and existing_maps == 0:
         background_tasks.add_task(run_ai_mapping_job, tb.id, tenant_id)
         map_msg = "AI mapping started in background"
     elif auto_map:
@@ -511,6 +554,7 @@ async def trial_balance_upload(
         "currency": resolved_currency,
         "auto_map": auto_map,
         "linked_as_prior_for": linked_prior_to,
+        "revision_diff": revision_diff,
         "message": f"Upload stored; {map_msg}",
     }
 
@@ -546,6 +590,12 @@ def get_trial_balance(
             "file_name": tb.file_name,
             "uploaded_at": tb.uploaded_at.isoformat() if tb.uploaded_at else None,
             "prior_trial_balance_id": getattr(tb, "prior_trial_balance_id", None),
+            "revises_trial_balance_id": getattr(tb, "revises_trial_balance_id", None),
+            "revision_auto_generated_at": (
+                tb.revision_auto_generated_at.isoformat()
+                if getattr(tb, "revision_auto_generated_at", None)
+                else None
+            ),
         },
         "lines": [
             {
@@ -1198,8 +1248,96 @@ def trigger_manual_recalculation(
     if result is None:
         return {"recalculated": False, "reason": "Nothing is stale; no statements regenerated."}
     if result.get("recalculation_failed"):
-        raise HTTPException(status_code=500, detail="Recalculation failed; see server logs.")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Recalculation failed: {result.get('error', 'see server logs')}",
+        )
     return {"recalculated": True, **result}
+
+
+class ReconciliationDecisionBody(BaseModel):
+    status: str
+    decided_by: str
+    notes: Optional[str] = None
+
+
+@router.get("/trial-balance/{trial_balance_id}/revision-diff")
+def get_revision_diff(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 3 — what changed vs. the predecessor this trial balance revises:
+    new/removed/changed accounts and which GL mappings were carried forward.
+    Safe to call repeatedly (mapping carry-forward only fills gaps, never
+    overwrites an existing mapping)."""
+    from app.services.revision_service import RevisionError, diff_against_predecessor
+
+    try:
+        return diff_against_predecessor(trial_balance_id, tenant_id, db)
+    except RevisionError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.get("/trial-balance/{trial_balance_id}/revision-readiness")
+def get_revision_readiness(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 3 — the exact outstanding requirements before a revision's
+    statements can be auto-generated: unmapped accounts and/or unresolved
+    adjustment-reconciliation decisions. Never generates misleading
+    statements while anything here is outstanding."""
+    from app.services.revision_service import RevisionError, revision_readiness
+
+    try:
+        return revision_readiness(trial_balance_id, tenant_id, db)
+    except RevisionError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.get("/trial-balance/{trial_balance_id}/adjustment-reconciliation")
+def get_adjustment_reconciliation(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 3 — every approved adjustment journal from the predecessor
+    trial balance, with its reconciliation decision (pending until a human
+    explicitly decides). Empty list if this trial balance is not a revision
+    or its predecessor had no approved adjustments."""
+    from app.services.revision_service import adjustment_reconciliation_checklist
+
+    return {"items": adjustment_reconciliation_checklist(trial_balance_id, tenant_id, db)}
+
+
+@router.post("/trial-balance/{trial_balance_id}/adjustment-reconciliation/{source_adjustment_journal_id}")
+def post_adjustment_reconciliation_decision(
+    trial_balance_id: int,
+    source_adjustment_journal_id: int,
+    body: ReconciliationDecisionBody,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 3 — record an explicit human decision about one predecessor
+    adjustment: already_incorporated / still_required / needs_review. Once
+    every outstanding decision is made (and mapping is complete), this may
+    trigger the revision's first automatic statement generation."""
+    from app.services.revision_service import RevisionError, set_reconciliation_decision
+
+    try:
+        return set_reconciliation_decision(
+            trial_balance_id,
+            source_adjustment_journal_id,
+            body.status,
+            body.decided_by,
+            body.notes,
+            tenant_id,
+            db,
+        )
+    except RevisionError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @router.get("/statements/{statement_id}")

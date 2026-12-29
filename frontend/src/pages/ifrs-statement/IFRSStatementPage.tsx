@@ -64,6 +64,11 @@ export default function IFRSStatementPage() {
   const [statementVersions, setStatementVersions] = useState<Record<string, StatementVersionInfo>>({});
   const [recalcStatus, setRecalcStatus] = useState<Record<string, RecalculationStatusEntry>>({});
   const [recalculating, setRecalculating] = useState(false);
+  // Phase 3 — revised Trial Balance workflow
+  const [revisionDiff, setRevisionDiff] = useState<Awaited<ReturnType<typeof ifrsService.getRevisionDiff>> | null>(null);
+  const [revisionReadiness, setRevisionReadiness] = useState<Awaited<ReturnType<typeof ifrsService.getRevisionReadiness>> | null>(null);
+  const [reconciliationItems, setReconciliationItems] = useState<Awaited<ReturnType<typeof ifrsService.getAdjustmentReconciliation>>["items"]>([]);
+  const [decidingJournalId, setDecidingJournalId] = useState<number | null>(null);
   /** Require an explicit harness payload with ready_to_generate true (null harness = not loaded / not ready). */
   const harnessAllowsGenerate = harness?.ready_to_generate === true;
   const canGenerateStatements =
@@ -112,6 +117,48 @@ export default function IFRSStatementPage() {
       })
       .catch(() => setModulePreview(null));
   }, [tbId]);
+
+  const refreshRevisionInfo = async () => {
+    if (!tbId) return;
+    try {
+      const diff = await ifrsService.getRevisionDiff(tbId);
+      setRevisionDiff(diff);
+      const [readiness, reconciliation] = await Promise.all([
+        ifrsService.getRevisionReadiness(tbId),
+        ifrsService.getAdjustmentReconciliation(tbId),
+      ]);
+      setRevisionReadiness(readiness);
+      setReconciliationItems(reconciliation.items);
+    } catch {
+      // Not a revision (400) or not found -- not an error worth surfacing; the panel simply doesn't render.
+      setRevisionDiff(null);
+      setRevisionReadiness(null);
+      setReconciliationItems([]);
+    }
+  };
+
+  useEffect(() => {
+    if (!tbId) return;
+    void refreshRevisionInfo();
+  }, [tbId]);
+
+  const decideReconciliation = async (
+    journalId: number,
+    status: "already_incorporated" | "still_required" | "needs_review"
+  ) => {
+    if (!tbId) return;
+    setDecidingJournalId(journalId);
+    try {
+      await ifrsService.setReconciliationDecision(tbId, journalId, status, "current_user");
+      await refreshRevisionInfo();
+      await refreshStatements();
+      toast.success("Reconciliation decision recorded");
+    } catch (e: unknown) {
+      toast.error(formatApiError(e) || "Failed to record reconciliation decision");
+    } finally {
+      setDecidingJournalId(null);
+    }
+  };
 
   const refreshStatements = async () => {
     if (!tbId) return;
@@ -508,6 +555,91 @@ export default function IFRSStatementPage() {
                 ? "Generating from the Adjusted Trial Balance — approved adjustment journals are included in these figures."
                 : "Generating from the original Trial Balance — no approved adjustment journals yet for this period."}
             </div>
+            {revisionDiff && (
+              <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-3 text-sm text-indigo-950">
+                <div className="font-semibold">
+                  📋 Revised Trial Balance — revises TB #{revisionDiff.revises_trial_balance_id}
+                </div>
+                <ul className="mt-2 list-disc pl-5 text-xs">
+                  <li>{revisionDiff.mappings_carried_forward.length} mapping(s) carried forward from the prior version</li>
+                  {revisionDiff.new_accounts.length > 0 && (
+                    <li>New accounts needing a mapping review: {revisionDiff.new_accounts.join(", ")}</li>
+                  )}
+                  {revisionDiff.removed_accounts.length > 0 && (
+                    <li>Accounts removed vs. the prior version: {revisionDiff.removed_accounts.join(", ")}</li>
+                  )}
+                  {revisionDiff.changed_accounts.length > 0 && (
+                    <li>{revisionDiff.changed_accounts.length} account(s) changed balance vs. the prior version</li>
+                  )}
+                </ul>
+                {reconciliationItems.length > 0 && (
+                  <div className="mt-3 border-t border-indigo-200 pt-2">
+                    <div className="font-semibold">Adjustment reconciliation (prior version's approved adjustments)</div>
+                    <p className="mt-1 text-xs text-indigo-900">
+                      Each must be explicitly decided — incorporation is never inferred from matching amounts.
+                    </p>
+                    <ul className="mt-2 space-y-2">
+                      {reconciliationItems.map((item) => (
+                        <li key={item.source_adjustment_journal_id} className="rounded border border-indigo-200 bg-white px-3 py-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-medium">{item.reference} — {item.category}</span>
+                            <span
+                              className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                                item.status === "pending"
+                                  ? "bg-amber-100 text-amber-800"
+                                  : "bg-emerald-100 text-emerald-800"
+                              }`}
+                            >
+                              {item.status.replace(/_/g, " ")}
+                            </span>
+                          </div>
+                          {item.status === "pending" && (
+                            <div className="mt-2 flex gap-2">
+                              <button
+                                disabled={decidingJournalId === item.source_adjustment_journal_id}
+                                onClick={() => void decideReconciliation(item.source_adjustment_journal_id, "already_incorporated")}
+                                className="rounded bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                              >
+                                Already incorporated
+                              </button>
+                              <button
+                                disabled={decidingJournalId === item.source_adjustment_journal_id}
+                                onClick={() => void decideReconciliation(item.source_adjustment_journal_id, "still_required")}
+                                className="rounded bg-blue-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                              >
+                                Still required
+                              </button>
+                              <button
+                                disabled={decidingJournalId === item.source_adjustment_journal_id}
+                                onClick={() => void decideReconciliation(item.source_adjustment_journal_id, "needs_review")}
+                                className="rounded bg-amber-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                              >
+                                Needs review
+                              </button>
+                            </div>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {revisionReadiness && !revisionReadiness.ready && (
+                  <div className="mt-3 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    <div className="font-semibold">Not ready to auto-generate yet:</div>
+                    <ul className="mt-1 list-disc pl-5">
+                      {revisionReadiness.blocking_reasons.map((r, i) => (
+                        <li key={i}>{r}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {revisionReadiness?.ready && (
+                  <div className="mt-3 rounded border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-900">
+                    ✅ Validation, mapping, and adjustment reconciliation complete — ready for automatic generation
+                  </div>
+                )}
+              </div>
+            )}
             {Object.keys(recalcStatus).length > 0 && (
               <div
                 className={`rounded-lg border px-4 py-3 text-sm ${

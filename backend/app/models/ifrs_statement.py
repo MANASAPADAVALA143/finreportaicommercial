@@ -57,6 +57,7 @@ class MappingSourceEnum(str, enum.Enum):
     user_overridden = "user_overridden"
     tally_suggested = "tally_suggested"
     template_suggested = "template_suggested"
+    carried_forward = "carried_forward"
 
 
 def _enum_str(e: type[enum.Enum]) -> SAEnum:
@@ -102,6 +103,20 @@ class TrialBalance(Base):
     file_name = Column(String(512), nullable=False)
     file_path = Column(String(1024), nullable=True)
     prior_trial_balance_id = Column(Integer, nullable=True, index=True)
+
+    # Phase 3 — revised Trial Balance workflow. Deliberately a SEPARATE field
+    # from prior_trial_balance_id: that one links a different reporting
+    # PERIOD's trial balance for comparative figures (last year's column on
+    # the balance sheet). revises_trial_balance_id links a revised upload for
+    # the SAME period back to the earlier draft it supersedes -- conflating
+    # the two would make the comparative-period column silently show the
+    # same period's own earlier draft instead of last year's figures.
+    revises_trial_balance_id = Column(Integer, nullable=True, index=True)
+    revision_auto_generated_at = Column(DateTime, nullable=True)
+    last_recalculation_status = Column(String(16), nullable=True)
+    last_recalculation_error = Column(Text, nullable=True)
+    last_recalculation_at = Column(DateTime, nullable=True)
+    recalculation_in_progress = Column(Boolean, nullable=False, default=False)
 
     lines = relationship("TrialBalanceLine", back_populates="trial_balance", cascade="all, delete-orphan")
     gl_mappings = relationship("GLMapping", back_populates="trial_balance", viewonly=True)

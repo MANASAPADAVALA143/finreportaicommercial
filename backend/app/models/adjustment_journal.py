@@ -135,3 +135,53 @@ class AdjustmentJournalLine(Base):
     credit_amount = Column(Numeric(18, 2), nullable=False, default=0)
 
     journal = relationship("AdjustmentJournal", back_populates="lines")
+
+
+class AdjustmentReconciliationStatus(str, enum.Enum):
+    """Phase 3 — revised Trial Balance workflow. An explicit human decision
+    about whether an adjustment journal approved against the PRIOR trial
+    balance has already been incorporated into the REVISED one, or still
+    needs to be reapplied. Never inferred automatically from matching
+    amounts: a coincidental amount match is not evidence of incorporation,
+    so the revised TB's automatic statement generation is gated on every
+    one of these being explicitly decided."""
+
+    pending = "pending"
+    already_incorporated = "already_incorporated"
+    still_required = "still_required"
+    needs_review = "needs_review"
+
+
+class AdjustmentReconciliationDecision(Base):
+    """One explicit decision per (revised trial balance, source adjustment
+    journal from the prior trial balance it revises). Created as `pending`
+    the first time the revision's reconciliation checklist is read; updated
+    only by an explicit user action via the reconciliation API -- never by
+    the system inferring incorporation from amounts."""
+
+    __tablename__ = "adjustment_reconciliation_decisions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(String(64), nullable=False, index=True)
+    revised_trial_balance_id = Column(Integer, nullable=False, index=True)
+    source_adjustment_journal_id = Column(
+        Integer, ForeignKey("adjustment_journals.id"), nullable=False, index=True
+    )
+    status = Column(
+        _enum_str(AdjustmentReconciliationStatus),
+        nullable=False,
+        default=AdjustmentReconciliationStatus.pending,
+    )
+    decided_by = Column(String(200), nullable=True)
+    decided_at = Column(DateTime, nullable=True)
+    notes = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "revised_trial_balance_id", "source_adjustment_journal_id",
+            name="uq_adj_reconciliation_tb_journal",
+        ),
+    )
+
+    source_journal = relationship("AdjustmentJournal")

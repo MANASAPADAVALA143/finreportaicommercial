@@ -376,6 +376,57 @@ def ensure_prior_tb_column(db: Session) -> None:
         logger.exception("Could not add trial_balances.prior_trial_balance_id")
 
 
+_REVISION_COLS_READY = False
+
+
+def ensure_revision_columns(db: Session) -> None:
+    """Additive schema patch — Phase 3 revised-Trial-Balance tracking columns
+    on trial_balances, plus the adjustment_reconciliation_decisions table.
+    Dev/local SQLite convenience (same pattern as ensure_prior_tb_column /
+    ensure_statement_version_columns); the real path is an Alembic migration."""
+    global _REVISION_COLS_READY
+    if _REVISION_COLS_READY:
+        return
+    from sqlalchemy import inspect, text
+
+    bind = db.get_bind()
+    needed = {
+        "revises_trial_balance_id": "INTEGER",
+        "revision_auto_generated_at": "DATETIME" if bind.dialect.name == "sqlite" else "TIMESTAMP",
+        "last_recalculation_status": "VARCHAR(16)",
+        "last_recalculation_error": "TEXT",
+        "last_recalculation_at": "DATETIME" if bind.dialect.name == "sqlite" else "TIMESTAMP",
+        "recalculation_in_progress": "BOOLEAN",
+    }
+    try:
+        cols = {c["name"] for c in inspect(bind).get_columns("trial_balances")}
+    except Exception:
+        cols = set()
+    try:
+        dialect = getattr(bind.dialect, "name", "")
+        for col_name, col_type in needed.items():
+            if col_name in cols:
+                continue
+            default_clause = " DEFAULT 0" if col_type == "BOOLEAN" else ""
+            if dialect == "sqlite":
+                db.execute(text(f"ALTER TABLE trial_balances ADD COLUMN {col_name} {col_type}{default_clause}"))
+            else:
+                db.execute(text(f"ALTER TABLE trial_balances ADD COLUMN IF NOT EXISTS {col_name} {col_type}{default_clause}"))
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Could not add Phase 3 revision columns to trial_balances")
+        return
+
+    try:
+        from app.models.adjustment_journal import AdjustmentReconciliationDecision
+
+        AdjustmentReconciliationDecision.__table__.create(bind=bind, checkfirst=True)
+        _REVISION_COLS_READY = True
+    except Exception:
+        logger.exception("Could not create adjustment_reconciliation_decisions table")
+
+
 _STATEMENT_VERSION_COLS_READY = False
 
 _STATEMENT_VERSION_COLUMNS = {
@@ -503,6 +554,18 @@ def recalculation_status(trial_balance_id: int, db: Session) -> dict[str, Any]:
                 else None
             ),
         }
+    ensure_revision_columns(db)
+    tb = db.query(TrialBalance).filter(TrialBalance.id == trial_balance_id).first()
+    out["_trial_balance"] = {
+        "last_recalculation_status": getattr(tb, "last_recalculation_status", None) if tb else None,
+        "last_recalculation_error": getattr(tb, "last_recalculation_error", None) if tb else None,
+        "last_recalculation_at": (
+            tb.last_recalculation_at.isoformat()
+            if tb is not None and getattr(tb, "last_recalculation_at", None)
+            else None
+        ),
+        "recalculation_in_progress": bool(getattr(tb, "recalculation_in_progress", False)) if tb else False,
+    }
     return out
 
 
@@ -535,36 +598,87 @@ def recalculate_if_stale(
         "Phase 3 auto-recalculation triggered for trial_balance_id=%s (%s)",
         trial_balance_id, reason,
     )
-    from sqlalchemy.exc import IntegrityError
+    def _do() -> dict[str, Any]:
+        from sqlalchemy.exc import IntegrityError
 
-    attempts = 0
-    while True:
-        attempts += 1
-        try:
-            result = generate_all_statements(
-                trial_balance_id, db, apply_ifrs16=False, apply_ifrs15=False, apply_ifrs9=False
-            )
-            result["recalculation_reason"] = reason
-            return result
-        except IntegrityError:
-            # Concurrent caller already generated the next version number.
-            # Roll back and retry once against the now-current state; a
-            # second collision is treated as a real failure rather than
-            # retried indefinitely.
-            db.rollback()
-            if attempts >= 2:
-                logger.exception(
-                    "Phase 3 auto-recalculation failed (repeated version conflict) "
-                    "for trial_balance_id=%s (%s)", trial_balance_id, reason,
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                result = generate_all_statements(
+                    trial_balance_id, db, apply_ifrs16=False, apply_ifrs15=False, apply_ifrs9=False
                 )
-                return {"recalculation_failed": True, "recalculation_reason": reason}
-            continue
-        except Exception:
-            logger.exception(
-                "Phase 3 auto-recalculation failed for trial_balance_id=%s (%s)",
-                trial_balance_id, reason,
-            )
-            return {"recalculation_failed": True, "recalculation_reason": reason}
+                result["recalculation_reason"] = reason
+                return result
+            except IntegrityError:
+                # Concurrent caller already generated the next version number.
+                # Roll back and retry once against the now-current state; a
+                # second collision is raised up as a real failure rather than
+                # retried indefinitely.
+                db.rollback()
+                if attempts >= 2:
+                    raise
+                continue
+
+    return _with_recalculation_tracking(trial_balance_id, db, reason, _do)
+
+
+def _with_recalculation_tracking(trial_balance_id: int, db: Session, reason: str, run_fn):
+    """Phase 3 reliability hardening — wraps a statement-generation call with:
+    (1) a same-process concurrency guard (recalculation_in_progress), so two
+    triggers landing at once don't both run generate_all_statements against
+    the same trial balance; (2) persisted success/failure tracking on the
+    TrialBalance row itself (last_recalculation_status/_error/_at), so a
+    failure is never only a log line -- it is readable via
+    recalculation_status() and the trial balance stays visibly stale/failed
+    until a retry succeeds. Never raises: the caller (an approval, a mapping
+    change, a reconciliation decision) has already committed its own change
+    successfully and must not be rolled back by a recalculation problem."""
+    ensure_revision_columns(db)
+    tb = db.query(TrialBalance).filter(TrialBalance.id == trial_balance_id).first()
+    if tb is None:
+        return None
+    if getattr(tb, "recalculation_in_progress", False):
+        logger.info(
+            "Phase 3 recalculation skipped (already in progress) for trial_balance_id=%s (%s)",
+            trial_balance_id, reason,
+        )
+        return {"recalculation_failed": False, "skipped_in_progress": True, "recalculation_reason": reason}
+
+    tb.recalculation_in_progress = True
+    db.add(tb)
+    db.commit()
+    try:
+        result = run_fn()
+        tb.last_recalculation_status = "success"
+        tb.last_recalculation_error = None
+        tb.last_recalculation_at = datetime.utcnow()
+        return result
+    except Exception as exc:
+        db.rollback()
+        # Re-fetch: the rollback above discards the in-progress flag we set,
+        # so it and the failure fields are written in a fresh, small commit.
+        tb = db.query(TrialBalance).filter(TrialBalance.id == trial_balance_id).first()
+        logger.exception(
+            "Phase 3 recalculation failed for trial_balance_id=%s (%s)", trial_balance_id, reason,
+        )
+        if tb is not None:
+            tb.last_recalculation_status = "failed"
+            tb.last_recalculation_error = str(exc)[:2000]
+            tb.last_recalculation_at = datetime.utcnow()
+            tb.recalculation_in_progress = False
+            db.add(tb)
+            db.commit()
+        return {
+            "recalculation_failed": True,
+            "recalculation_reason": reason,
+            "error": str(exc)[:500],
+        }
+    finally:
+        if tb is not None:
+            tb.recalculation_in_progress = False
+            db.add(tb)
+            db.commit()
 
 
 def ensure_statement_version_columns(db: Session) -> None:
