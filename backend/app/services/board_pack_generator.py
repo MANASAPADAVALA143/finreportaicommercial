@@ -663,6 +663,85 @@ class BoardPackGenerator:
         story.append(PageBreak())
         return story
 
+    def _build_supporting_schedules(self, data: dict[str, Any]) -> list:
+        """Phase 5 — net movement per category (opening, closing, net), reusing
+        the same schedules build_tb_data_from_db / board_pack_data already
+        computed. Net movement only, by design: a trial balance carries no
+        transaction-level detail, so a gross additions/disposals or new-
+        borrowings/repayments split is not shown here because it is not
+        verifiable from the data on file."""
+        story: list = []
+        story.append(Paragraph("04B — SUPPORTING SCHEDULES (NET MOVEMENT)", self.style_h1))
+        story.append(HRFlowable(width="100%", thickness=1, color=ORANGE, spaceAfter=8))
+        schedules = data.get("supporting_schedules") or []
+        if not data.get("supporting_schedules_has_comparative"):
+            story.append(
+                Paragraph(
+                    "No comparative (prior period) trial balance is linked to this period, so no movement "
+                    "schedule can be shown. This is not the same as a confirmed zero movement.",
+                    self.style_body,
+                )
+            )
+        elif not schedules:
+            story.append(
+                Paragraph("No category had a balance in either period.", self.style_body)
+            )
+        else:
+            sched_data = [["Category", "Opening", "Closing", "Net movement"]]
+            for row in schedules:
+                net = float(row.get("net_movement") or 0)
+                net_color = GREEN if net > 0 else (RED if net < 0 else MID_GREY)
+                sched_data.append(
+                    [
+                        Paragraph(str(row.get("category", "")), ParagraphStyle("SC", fontSize=8)),
+                        Paragraph(
+                            self._fmt(row.get("opening_balance", 0), ""),
+                            ParagraphStyle("SO", fontSize=8, alignment=TA_RIGHT),
+                        ),
+                        Paragraph(
+                            self._fmt(row.get("closing_balance", 0), ""),
+                            ParagraphStyle("SCl", fontSize=8, alignment=TA_RIGHT),
+                        ),
+                        Paragraph(
+                            f"{'+' if net > 0 else ''}{self._fmt(net, '')}",
+                            ParagraphStyle(
+                                "SN", fontSize=8, fontName="Helvetica-Bold", textColor=net_color, alignment=TA_RIGHT
+                            ),
+                        ),
+                    ]
+                )
+            sched_table = Table(sched_data, colWidths=[6 * cm, 3.5 * cm, 3.5 * cm, 3.5 * cm])
+            sched_table.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, 0), DARK_BLUE),
+                        ("TEXTCOLOR", (0, 0), (-1, 0), WHITE),
+                        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                        ("FONTSIZE", (0, 0), (-1, 0), 9),
+                        ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
+                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                        ("TOPPADDING", (0, 0), (-1, -1), 4),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [WHITE, colors.HexColor("#F8FAFC")]),
+                        ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#E2E8F0")),
+                    ]
+                )
+            )
+            story.append(sched_table)
+            story.append(Spacer(1, 0.3 * cm))
+            story.append(
+                Paragraph(
+                    "Net movement only: a trial balance holds closing balances, not transaction detail, so a "
+                    "breakdown into specific causes (e.g. additions vs. disposals, new borrowings vs. "
+                    "repayments) is not available from this data and is not estimated.",
+                    self.style_caption,
+                )
+            )
+        story.append(PageBreak())
+        return story
+
     def _build_risk(self, data: dict[str, Any]) -> list:
         story: list = []
         story.append(Paragraph("05 — RISK & COMPLIANCE DASHBOARD", self.style_h1))
@@ -847,6 +926,7 @@ class BoardPackGenerator:
         story += self._build_executive_summary(data)
         story += self._build_pl(data)
         story += self._build_balance_sheet(data)
+        story += self._build_supporting_schedules(data)
         story += self._build_variance(data)
         story += self._build_risk(data)
         story += self._build_recommendations(data)

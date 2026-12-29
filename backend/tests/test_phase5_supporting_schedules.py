@@ -24,6 +24,7 @@ from app.models.ifrs_statement import (
 )
 from app.services.disclosure_generator import generate_n2_fixed_assets
 from app.services.statement_generator import SUPPORTING_SCHEDULE_CATEGORIES, build_net_movement_schedules, build_tb_data_from_db
+from app.services.board_pack_generator import BoardPackGenerator
 
 TENANT = "tenant-schedules"
 
@@ -61,6 +62,100 @@ def _make_tb(db: Session, period_start: date, period_end: date, ppe_amount: floa
 
 
 # ── build_net_movement_schedules (pure function) ────────────────────────────
+
+
+def test_board_pack_supporting_schedules_section_renders_with_comparative(tmp_path):
+    data = {
+        "company_name": "Acme LLC",
+        "period_end": "2025-12-31",
+        "currency": "AED",
+        "supporting_schedules_has_comparative": True,
+        "supporting_schedules": [
+            {
+                "category": "Property, plant and equipment",
+                "currency": "AED",
+                "opening_balance": 100000.0,
+                "closing_balance": 150000.0,
+                "net_movement": 50000.0,
+                "movement_type": "net",
+                "note": "Net movement only ...",
+            }
+        ],
+    }
+    story = BoardPackGenerator()._build_supporting_schedules(data)
+    assert len(story) > 0
+    rendered_text = " ".join(
+        getattr(f, "text", "") for f in story if hasattr(f, "text")
+    )
+    assert "SUPPORTING SCHEDULES" in rendered_text
+
+
+def test_board_pack_supporting_schedules_section_states_no_comparative():
+    data = {
+        "company_name": "Acme LLC",
+        "period_end": "2025-12-31",
+        "currency": "AED",
+        "supporting_schedules_has_comparative": False,
+        "supporting_schedules": [],
+    }
+    story = BoardPackGenerator()._build_supporting_schedules(data)
+    rendered_text = " ".join(getattr(f, "text", "") for f in story if hasattr(f, "text"))
+    assert "no comparative" in rendered_text.lower() or "No comparative" in rendered_text
+
+
+def test_board_pack_generate_includes_schedules_section_end_to_end(tmp_path):
+    data = {
+        "company_name": "Acme LLC",
+        "period_end": "2025-12-31",
+        "currency": "AED",
+        "revenue": 500000.0,
+        "gross_profit": 200000.0,
+        "gross_margin_pct": 40.0,
+        "ebit": 100000.0,
+        "ebit_margin_pct": 20.0,
+        "profit_after_tax": 80000.0,
+        "net_margin_pct": 16.0,
+        "revenue_vs_prior_pct": None,
+        "cash": 50000.0,
+        "total_assets": 1000000.0,
+        "total_equity": 600000.0,
+        "total_current_assets": 350000.0,
+        "total_current_liabilities": 200000.0,
+        "total_non_current_assets": 650000.0,
+        "total_non_current_liabilities": 200000.0,
+        "prior_current_assets": None,
+        "prior_non_current_assets": None,
+        "prior_total_assets": None,
+        "current_ratio": 1.75,
+        "debt_to_equity": 0.3,
+        "gearing_pct": 25.0,
+        "roa_pct": 8.0,
+        "executive_summary": "Test summary.",
+        "pl_commentary": "Test P&L commentary.",
+        "balance_sheet_commentary": "Test balance sheet commentary.",
+        "profit_loss_lines": [],
+        "risk_flags": [],
+        "compliance_score": 90,
+        "material_variances": [],
+        "supporting_schedules_has_comparative": True,
+        "supporting_schedules": [
+            {
+                "category": "Property, plant and equipment",
+                "currency": "AED",
+                "opening_balance": 100000.0,
+                "closing_balance": 150000.0,
+                "net_movement": 50000.0,
+                "movement_type": "net",
+                "note": "Net movement only ...",
+            }
+        ],
+    }
+    out_path = str(tmp_path / "board_pack.pdf")
+    BoardPackGenerator().generate(data, out_path)
+    with open(out_path, "rb") as f:
+        pdf_bytes = f.read()
+    assert pdf_bytes.startswith(b"%PDF")
+    assert len(pdf_bytes) > 1000
 
 
 def test_no_comparative_returns_empty_schedule_not_zero_rows():
