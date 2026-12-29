@@ -147,7 +147,7 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from app.db import init_db
-from app.scheduler import run_daily_watchdog, scheduler, setup_agent_scheduler, setup_close_scheduler, setup_scheduler, setup_ses_intake_scheduler
+from app.scheduler import run_daily_watchdog, scheduler, setup_agent_scheduler, setup_close_scheduler, setup_erp_gl_scheduler, setup_scheduler, setup_ses_intake_scheduler
 # excel_addin loaded lazily inside Excel add-in endpoints to reduce startup memory
 
 _BOARD_PACK_DIR = Path(__file__).resolve().parent.parent / "board_packs"
@@ -472,6 +472,10 @@ async def lifespan(app: FastAPI):
         setup_agent_scheduler()
     except Exception as exc:
         logger.warning("Agent scheduler not started: %s", exc)
+    try:
+        setup_erp_gl_scheduler()
+    except Exception as exc:
+        logger.warning("ERP GL sync scheduler not started: %s", exc)
     yield
 
 

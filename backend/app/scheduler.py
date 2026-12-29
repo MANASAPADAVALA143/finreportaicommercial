@@ -113,6 +113,45 @@ def setup_agent_scheduler():
     return scheduler
 
 
+async def run_erp_gl_sync_job():
+    """Phase 4 Step 2 — tick for the recurring live GL sync (Tally / Zoho).
+    Claims and runs whatever connections are due; a no-op tick (nothing due,
+    or the feature is on but no connection has auto_sync enabled) is the
+    common case and logs nothing."""
+    from app.services.erp_gl_scheduler_service import run_due_erp_gl_syncs
+
+    db = SessionLocal()
+    try:
+        result = await run_due_erp_gl_syncs(db)
+        if result["synced"]:
+            print(f"[{datetime.now()}] Scheduled GL sync: {result['synced']} connection(s) synced")
+    except Exception as exc:
+        print(f"Scheduled GL sync job error: {exc}")
+    finally:
+        db.close()
+
+
+def setup_erp_gl_scheduler():
+    """Off by default (settings.ENABLE_ERP_GL_SCHEDULER); even when on, a
+    given connection only syncs if its own auto_sync flag is set."""
+    if not settings.ENABLE_ERP_GL_SCHEDULER:
+        return None
+    if not scheduler.running:
+        scheduler.configure(timezone=settings.CFO_SCHEDULER_TZ)
+        scheduler.start()
+    minutes = max(1, int(settings.ERP_GL_SCHEDULER_TICK_MINUTES or 15))
+    scheduler.add_job(
+        run_erp_gl_sync_job,
+        IntervalTrigger(minutes=minutes),
+        id="erp_gl_sync",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+    print(f"ERP GL sync scheduler started (checking every {minutes} min)")
+    return scheduler
+
+
 def _row_to_dict(row: Any) -> dict[str, Any]:
     if row is None:
         return {}

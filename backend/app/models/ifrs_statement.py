@@ -418,6 +418,16 @@ class ERPConnection(Base):
     # consistent with erp_type already discriminating the connector kind.
     zoho_organization_id = Column(String(128), nullable=True)
     zoho_refresh_token = Column(String(1024), nullable=True)
+    # Phase 4 Step 2 — background scheduler. auto_sync (above, pre-existing)
+    # is the per-connection enablement switch; these configure and track
+    # the recurring job. Disabled (auto_sync=False) by default on every
+    # connection, and the job that acts on these is itself gated by a
+    # global settings.ENABLE_ERP_GL_SCHEDULER kill switch that defaults off.
+    sync_interval_minutes = Column(Integer, nullable=False, default=60)
+    next_sync_at = Column(DateTime, nullable=True)
+    sync_in_progress = Column(Boolean, nullable=False, default=False)
+    sync_retry_count = Column(Integer, nullable=False, default=0)
+    last_sync_status = Column(String(16), nullable=True)
     status = Column(_enum_str(ErpConnectionStatus), nullable=False, default=ErpConnectionStatus.not_tested)
     last_connected_at = Column(DateTime, nullable=True)
     last_sync_at = Column(DateTime, nullable=True)

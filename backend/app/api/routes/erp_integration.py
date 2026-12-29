@@ -542,6 +542,10 @@ def list_connections(
     tenant_id: str = Depends(_tenant_id),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    from app.services.statement_generator import ensure_erp_schedule_columns, ensure_zoho_columns
+
+    ensure_erp_schedule_columns(db)
+    ensure_zoho_columns(db)
     rows = (
         db.query(ERPConnection)
         .filter(ERPConnection.tenant_id == tenant_id)
@@ -560,6 +564,13 @@ def list_connections(
                 "status": r.status.value,
                 "default_currency": r.default_currency,
                 "last_sync_at": r.last_sync_at.isoformat() if r.last_sync_at else None,
+                "auto_sync": bool(r.auto_sync),
+                "sync_interval_minutes": getattr(r, "sync_interval_minutes", None),
+                "next_sync_at": r.next_sync_at.isoformat() if getattr(r, "next_sync_at", None) else None,
+                "sync_in_progress": bool(getattr(r, "sync_in_progress", False)),
+                "sync_retry_count": getattr(r, "sync_retry_count", 0),
+                "last_sync_status": getattr(r, "last_sync_status", None),
+                "last_error": r.last_error,
             }
             for r in rows
         ]
@@ -588,6 +599,81 @@ def delete_connection(
     db.delete(conn)
     db.commit()
     return {"status": "deleted"}
+
+
+class ScheduleConfigRequest(BaseModel):
+    auto_sync: bool
+    sync_interval_minutes: int = 60
+
+
+@router.patch("/connections/{connection_id}/schedule")
+def configure_connection_schedule(
+    connection_id: int,
+    body: ScheduleConfigRequest,
+    tenant_id: str = Depends(_tenant_id),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Phase 4 Step 2 — per-company/per-connector enablement and interval.
+    Turning auto_sync off is this connection's kill switch; the global
+    settings.ENABLE_ERP_GL_SCHEDULER kill switch is separate and only an
+    operator can flip it. A change takes effect on the next scheduler tick
+    (next_sync_at is reset to now so it's picked up immediately rather than
+    waiting out whatever interval was previously set)."""
+    from app.services.statement_generator import ensure_erp_schedule_columns
+
+    ensure_erp_schedule_columns(db)
+    conn = (
+        db.query(ERPConnection)
+        .filter(ERPConnection.id == connection_id, ERPConnection.tenant_id == tenant_id)
+        .first()
+    )
+    if not conn:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    if body.sync_interval_minutes < 5:
+        raise HTTPException(status_code=400, detail="sync_interval_minutes must be at least 5")
+
+    conn.auto_sync = body.auto_sync
+    conn.sync_interval_minutes = body.sync_interval_minutes
+    conn.next_sync_at = datetime.utcnow() if body.auto_sync else None
+    conn.sync_retry_count = 0
+    db.commit()
+    return {
+        "id": conn.id,
+        "auto_sync": conn.auto_sync,
+        "sync_interval_minutes": conn.sync_interval_minutes,
+        "next_sync_at": conn.next_sync_at.isoformat() if conn.next_sync_at else None,
+    }
+
+
+@router.post("/connections/{connection_id}/sync-now")
+async def sync_connection_now(
+    connection_id: int,
+    tenant_id: str = Depends(_tenant_id),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Phase 4 Step 2 — manual trigger, available regardless of auto_sync
+    or the global scheduler flag. Still goes through the same claim (so it
+    can't run concurrently with a scheduled tick already syncing this
+    connection) and the same sync_one_connection path the scheduler uses."""
+    from app.services.erp_gl_scheduler_service import sync_one_connection
+    from app.services.statement_generator import ensure_erp_schedule_columns, ensure_zoho_columns
+
+    ensure_erp_schedule_columns(db)
+    ensure_zoho_columns(db)
+    conn = (
+        db.query(ERPConnection)
+        .filter(ERPConnection.id == connection_id, ERPConnection.tenant_id == tenant_id)
+        .first()
+    )
+    if not conn:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    if conn.sync_in_progress:
+        raise HTTPException(status_code=409, detail="A sync is already in progress for this connection")
+
+    conn.sync_in_progress = True
+    db.commit()
+    db.refresh(conn)
+    return await sync_one_connection(conn, db)
 
 
 @router.post("/tally/import-tb")

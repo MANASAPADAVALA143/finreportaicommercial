@@ -463,6 +463,53 @@ def ensure_zoho_columns(db: Session) -> None:
         logger.exception("Could not add Phase 4 Zoho columns to erp_connections")
 
 
+_ERP_SCHEDULE_COLS_READY = False
+
+
+def ensure_erp_schedule_columns(db: Session) -> None:
+    """Additive schema patch — Phase 4 Step 2 scheduler columns on
+    erp_connections (dev/local SQLite convenience; production path is a
+    real migration)."""
+    global _ERP_SCHEDULE_COLS_READY
+    if _ERP_SCHEDULE_COLS_READY:
+        return
+    from sqlalchemy import inspect, text
+
+    bind = db.get_bind()
+    needed = {
+        "sync_interval_minutes": "INTEGER",
+        "next_sync_at": "DATETIME" if bind.dialect.name == "sqlite" else "TIMESTAMP",
+        "sync_in_progress": "BOOLEAN",
+        "sync_retry_count": "INTEGER",
+        "last_sync_status": "VARCHAR(16)",
+    }
+    try:
+        cols = {c["name"] for c in inspect(bind).get_columns("erp_connections")}
+    except Exception:
+        cols = set()
+    try:
+        dialect = getattr(bind.dialect, "name", "")
+        for col_name, col_type in needed.items():
+            if col_name in cols:
+                continue
+            default_clause = ""
+            if col_type == "BOOLEAN":
+                default_clause = " DEFAULT 0"
+            elif col_type == "INTEGER" and col_name == "sync_interval_minutes":
+                default_clause = " DEFAULT 60"
+            elif col_type == "INTEGER":
+                default_clause = " DEFAULT 0"
+            if dialect == "sqlite":
+                db.execute(text(f"ALTER TABLE erp_connections ADD COLUMN {col_name} {col_type}{default_clause}"))
+            else:
+                db.execute(text(f"ALTER TABLE erp_connections ADD COLUMN IF NOT EXISTS {col_name} {col_type}{default_clause}"))
+        db.commit()
+        _ERP_SCHEDULE_COLS_READY = True
+    except Exception:
+        db.rollback()
+        logger.exception("Could not add Phase 4 scheduler columns to erp_connections")
+
+
 _STATEMENT_VERSION_COLS_READY = False
 
 _STATEMENT_VERSION_COLUMNS = {
