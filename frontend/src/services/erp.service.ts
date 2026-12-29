@@ -23,7 +23,22 @@ export type ErpConnectionRow = {
   status: string;
   default_currency: string;
   last_sync_at: string | null;
+  auto_sync: boolean;
+  sync_interval_minutes: number | null;
+  next_sync_at: string | null;
+  sync_in_progress: boolean;
+  sync_retry_count: number;
+  last_sync_status: string | null;
+  last_error: string | null;
 };
+
+export type RevisionDiff = {
+  revises_trial_balance_id: number;
+  new_accounts: string[];
+  removed_accounts: string[];
+  changed_accounts: string[];
+  mappings_carried_forward: string[];
+} | null;
 
 export const erpService = {
   async testTallyConnection(host: string, port: number) {
@@ -77,6 +92,7 @@ export const erpService = {
       ai_mappings_created: number;
       sync_log_id: number;
       status: string;
+      revision_diff: RevisionDiff;
     };
   },
 
@@ -116,5 +132,56 @@ export const erpService = {
       params: { limit },
     });
     return data as { logs: Record<string, unknown>[] };
+  },
+
+  async saveZohoConnection(payload: {
+    connection_name: string;
+    zoho_organization_id: string;
+    zoho_refresh_token: string;
+    default_currency?: string;
+    fiscal_year_start?: string;
+  }) {
+    const { data } = await axios.post(`${ERP_BASE}/zoho/connect`, payload, {
+      headers: { ...headers(), "Content-Type": "application/json" },
+    });
+    return data as { id: number; status: string };
+  },
+
+  async importFromZoho(connectionId: number, periodFrom: string, periodTo: string) {
+    const { data } = await axios.post(
+      `${ERP_BASE}/zoho/import-tb`,
+      { connection_id: connectionId, period_from: periodFrom, period_to: periodTo },
+      { headers: { ...headers(), "Content-Type": "application/json" } }
+    );
+    return data as {
+      trial_balance_id: number;
+      lines_count: number;
+      auto_mapped: number;
+      needs_ai_count: number;
+      ai_mappings_created: number;
+      sync_log_id: number;
+      status: string;
+      revision_diff: RevisionDiff;
+    };
+  },
+
+  /** Phase 4 Step 2 — per-connection recurring-sync enablement and interval.
+   * auto_sync defaults to false on every connection; this is its only toggle. */
+  async configureSchedule(connectionId: number, autoSync: boolean, syncIntervalMinutes: number) {
+    const { data } = await axios.patch(
+      `${ERP_BASE}/connections/${connectionId}/schedule`,
+      { auto_sync: autoSync, sync_interval_minutes: syncIntervalMinutes },
+      { headers: { ...headers(), "Content-Type": "application/json" } }
+    );
+    return data as { id: number; auto_sync: boolean; sync_interval_minutes: number; next_sync_at: string | null };
+  },
+
+  async syncNow(connectionId: number) {
+    const { data } = await axios.post(
+      `${ERP_BASE}/connections/${connectionId}/sync-now`,
+      {},
+      { headers: headers() }
+    );
+    return data as { connection_id: number; status: string; revision_diff?: RevisionDiff; error?: string };
   },
 };
