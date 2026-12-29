@@ -32,6 +32,7 @@ from app.services.statement_generator import (
     mark_statement_reviewed,
     next_statement_version,
 )
+from app.api.routes.ifrs_week1 import get_statements_for_trial_balance
 
 
 def _session() -> Session:
@@ -365,3 +366,38 @@ def test_generated_statement_has_source_fingerprint_after_generation(monkeypatch
     for r in rows:
         assert r.source_fingerprint
         assert len(r.source_fingerprint) == 64
+
+
+def test_statements_listing_exposes_approval_status_for_the_frontend(monkeypatch):
+    """Phase 5 — approval workflow. The review/approve endpoints already
+    existed, but the listing endpoint the frontend actually fetches once per
+    trial balance never surfaced is_locked/reviewed_by/approved_by, so a UI
+    built on it alone could not show or act on approval state."""
+    db = _session()
+    tb = _build_tb(db)
+    _generate(tb.id, db, monkeypatch)
+
+    fp_stmt = (
+        db.query(GeneratedStatement)
+        .filter(
+            GeneratedStatement.trial_balance_id == tb.id,
+            GeneratedStatement.statement_type == IFRSStatementKind.financial_position,
+        )
+        .first()
+    )
+
+    before = get_statements_for_trial_balance(tb.id, "co-1", db)
+    fp_info = before["statements"][IFRSStatementKind.financial_position.value]
+    assert fp_info["is_locked"] is False
+    assert fp_info["reviewed_by"] is None
+    assert fp_info["approved_by"] is None
+
+    mark_statement_reviewed(fp_stmt.id, "jane@example.com", db)
+    approve_statement(fp_stmt.id, "john@example.com", db)
+
+    after = get_statements_for_trial_balance(tb.id, "co-1", db)
+    fp_info_after = after["statements"][IFRSStatementKind.financial_position.value]
+    assert fp_info_after["is_locked"] is True
+    assert fp_info_after["reviewed_by"] == "jane@example.com"
+    assert fp_info_after["approved_by"] == "john@example.com"
+    assert fp_info_after["approved_at"] is not None

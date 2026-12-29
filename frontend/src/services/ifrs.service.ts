@@ -242,6 +242,12 @@ export type GeneratedStatementPayload = {
   period_end?: string | null;
   generated_at?: string | null;
   line_items: StatementLineItem[];
+  version?: number;
+  is_locked?: boolean;
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  approved_by?: string | null;
+  approved_at?: string | null;
 };
 
 export type StatementVersionInfo = {

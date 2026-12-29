@@ -1181,6 +1181,12 @@ def get_statements_for_trial_balance(
             "period_end": stmt.period_end.isoformat() if stmt.period_end else None,
             "generated_at": stmt.generated_at.isoformat() if stmt.generated_at else None,
             "line_items": [_line_item_to_dict(li) for li in line_items],
+            "version": stmt.version,
+            "is_locked": stmt.is_locked,
+            "reviewed_by": stmt.reviewed_by,
+            "reviewed_at": stmt.reviewed_at.isoformat() if stmt.reviewed_at else None,
+            "approved_by": stmt.approved_by,
+            "approved_at": stmt.approved_at.isoformat() if stmt.approved_at else None,
         }
     from app.services.statement_generator import (
         _adjustment_cash_flow_limitations,

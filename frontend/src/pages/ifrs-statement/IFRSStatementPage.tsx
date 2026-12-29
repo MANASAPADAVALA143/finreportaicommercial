@@ -6,6 +6,7 @@ import GLMappingReview from "../../components/ifrs/GLMappingReview";
 import StatementViewer from "../../components/ifrs/StatementViewer";
 import DisclosureNotesPage from "../../components/ifrs/DisclosureNotesPage";
 import SupportingSchedulesPanel from "../../components/ifrs/SupportingSchedulesPanel";
+import ApprovalPanel from "../../components/ifrs/ApprovalPanel";
 import AdjustmentsPanel from "../../components/ifrs/AdjustmentsPanel";
 import {
   GeneratedStatementPayload,
@@ -23,7 +24,7 @@ import { formatApiError } from "../../utils/apiError";
 import { validateFS, type FSValidationResult } from "../../services/fsValidation.service";
 import { useSyncIfrsTenant } from "../../hooks/useSyncIfrsTenant";
 
-const steps = ["Upload", "Map GL", "Review", "Adjustments", "Generate", "Disclosures", "Schedules"] as const;
+const steps = ["Upload", "Map GL", "Review", "Adjustments", "Generate", "Disclosures", "Schedules", "Approval"] as const;
 
 export default function IFRSStatementPage() {
   const tenantId = useSyncIfrsTenant();
@@ -955,6 +956,12 @@ export default function IFRSStatementPage() {
         {step === "Schedules" && tbId && (
           <div className="space-y-4">
             <SupportingSchedulesPanel trialBalanceId={tbId} />
+          </div>
+        )}
+
+        {step === "Approval" && tbId && (
+          <div className="space-y-4">
+            <ApprovalPanel trialBalanceId={tbId} />
           </div>
         )}
       </div>
