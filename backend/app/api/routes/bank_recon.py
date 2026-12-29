@@ -521,6 +521,60 @@ async def upload_book(
     }
 
 
+@router.post("/workspace/{workspace_id}/import/book-from-gl")
+def import_book_from_gl(
+    workspace_id: int,
+    bank_gl_account_code: str = Query(...),
+    db: Session = Depends(get_db),
+    tenant_id: str = Depends(_tenant),
+):
+    """Populate the book side from the live, posted GL for the workspace's
+    own period, instead of requiring a manually uploaded book file. AP
+    bills and AR receipts posted against this same bank account are
+    already in the GL, so this is the missing connection to "matching
+    against AP payments, AR receipts and existing GL transactions" --
+    no separate AP/AR join, no new matching logic, just a different
+    source for the same book-side rows upload/book already produces.
+
+    Idempotent: re-running for a workspace that already imported from
+    this account only imports journal lines not already present
+    (matched on reference + gl_account + date + amount)."""
+    ws = (
+        db.query(ReconWorkspace)
+        .filter(ReconWorkspace.id == workspace_id, ReconWorkspace.tenant_id == tenant_id)
+        .first()
+    )
+    if not ws:
+        raise HTTPException(404, "Workspace not found")
+    if not bank_gl_account_code.strip():
+        raise HTTPException(400, "bank_gl_account_code is required")
+
+    rows = recon_engine.book_rows_from_live_gl(db, tenant_id, ws.period_start, ws.period_end, bank_gl_account_code)
+    existing = {
+        (b.reference, b.gl_account, b.txn_date, float(b.amount))
+        for b in db.query(BookTransaction)
+        .filter(BookTransaction.workspace_id == ws.id, BookTransaction.source_system.like("live_gl%"))
+        .all()
+    }
+    new_rows = [r for r in rows if (r["reference"], r["gl_account"], r["txn_date"], float(r["amount"])) not in existing]
+    saved = _save_book_rows(db, ws.id, new_rows)
+    dups = recon_engine.detect_duplicates(saved)
+    dup_n = _persist_duplicate_exceptions(db, ws.id, dups, side="book")
+    _log_audit(
+        db, ws.id, ReconAuditAction.file_uploaded,
+        details={"side": "book", "source": "live_gl", "bank_gl_account_code": bank_gl_account_code,
+                 "lines_imported": len(saved), "lines_already_imported": len(rows) - len(new_rows)},
+    )
+    _recalc_workspace(db, ws)
+    db.commit()
+    return {
+        "lines_imported": len(saved),
+        "lines_skipped_already_imported": len(rows) - len(new_rows),
+        "duplicates_found": dups,
+        "duplicate_exceptions_created": dup_n,
+    }
+
+
 @router.post("/workspace/{workspace_id}/upload/bank")
 async def upload_bank(
     workspace_id: int,
