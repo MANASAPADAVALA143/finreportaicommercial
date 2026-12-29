@@ -830,7 +830,7 @@ export function InvoiceUpload() {
     } catch (err) {
       toast({
         title: 'Save failed',
-        description: err instanceof Error ? err.message : String(err),
+        description: apiErrorMessage(err, 'Save failed'),
         variant: 'destructive',
       });
     } finally {
