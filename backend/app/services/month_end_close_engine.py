@@ -246,6 +246,68 @@ def _bank_unreconciled_estimate(je_df: pd.DataFrame | None, bank_df: pd.DataFram
     return unreconciled, f"{unreconciled} bank line(s) show unmatched/outstanding keywords (heuristic)."
 
 
+def _close_period_bounds(period: str) -> tuple[Any, Any] | None:
+    """Parse a close run's free-text period into a calendar-month range, e.g.
+    "2026-11" or "Nov-2026" -> (date(2026, 11, 1), date(2026, 11, 30)). Returns
+    None when the period cannot be parsed -- the live lookup is then skipped,
+    not guessed at."""
+    from calendar import monthrange
+    from datetime import date
+
+    s = (period or "").strip()
+    m = re.match(r"^(\d{4})-(\d{1,2})$", s)
+    if not m:
+        m = re.match(r"^(\d{1,2})-(\d{4})$", s)
+        if m:
+            month, year = int(m.group(1)), int(m.group(2))
+        else:
+            return None
+    else:
+        year, month = int(m.group(1)), int(m.group(2))
+    if not (1 <= month <= 12):
+        return None
+    last_day = monthrange(year, month)[1]
+    return date(year, month, 1), date(year, month, last_day)
+
+
+def live_bank_reconciliation_status(db: Session, tenant_id: str | None, period: str) -> dict[str, Any] | None:
+    """The real signal for check_3, when this workspace has an actual
+    ReconWorkspace for the close period -- not a keyword scan on whatever
+    bank file happened to get uploaded. Returns None (not "flagged") when
+    there is nothing to check against, so a tenant not yet using bank_recon
+    for this period falls back to the upload-based heuristic unchanged."""
+    if not tenant_id:
+        return None
+    bounds = _close_period_bounds(period)
+    if not bounds:
+        return None
+    month_start, month_end = bounds
+
+    from app.models.bank_recon import ReconWorkspace
+
+    workspaces = (
+        db.query(ReconWorkspace)
+        .filter(
+            ReconWorkspace.tenant_id == tenant_id,
+            ReconWorkspace.period_start <= month_end,
+            ReconWorkspace.period_end >= month_start,
+        )
+        .all()
+    )
+    if not workspaces:
+        return None
+
+    unreconciled = [w for w in workspaces if not w.is_reconciled]
+    not_locked = [w for w in workspaces if w.status.value != "locked"]
+    return {
+        "workspace_count": len(workspaces),
+        "workspace_ids": [w.id for w in workspaces],
+        "unreconciled_count": len(unreconciled),
+        "not_locked_count": len(not_locked),
+        "variances": [float(w.variance or 0) for w in workspaces],
+    }
+
+
 def run_all_checks(db: Session, run: CloseRun) -> None:
     """Mutates run.checks_json and run.snapshot_json; commits handled by caller."""
     snap = dict(run.snapshot_json or {})
@@ -352,17 +414,38 @@ def run_all_checks(db: Session, run: CloseRun) -> None:
     # CHECK 3 — Bank
     t = time.perf_counter()
     try:
-        ur, msg = _bank_unreconciled_estimate(je_df, bank_df)
-        if ur == 0:
-            finish("check_3", "passed", "No unreconciled bank items detected under heuristic rules.", {"unreconciled": 0}, time.perf_counter() - t)
+        live = live_bank_reconciliation_status(db, run.workspace_id, run.period)
+        if live is not None:
+            if live["unreconciled_count"] == 0 and live["not_locked_count"] == 0:
+                finish(
+                    "check_3",
+                    "passed",
+                    f"{live['workspace_count']} bank reconciliation workspace(s) for this period are locked "
+                    "with zero variance (live data from Bank Reconciliation, not a file-upload estimate).",
+                    live,
+                    time.perf_counter() - t,
+                )
+            else:
+                finish(
+                    "check_3",
+                    "flagged",
+                    f"{live['unreconciled_count']} of {live['workspace_count']} bank reconciliation workspace(s) "
+                    f"for this period are not reconciled, or {live['not_locked_count']} not yet locked.",
+                    live,
+                    time.perf_counter() - t,
+                )
         else:
-            finish(
-                "check_3",
-                "flagged",
-                msg,
-                {"unreconciled_items": ur},
-                time.perf_counter() - t,
-            )
+            ur, msg = _bank_unreconciled_estimate(je_df, bank_df)
+            if ur == 0:
+                finish("check_3", "passed", "No unreconciled bank items detected under heuristic rules.", {"unreconciled": 0}, time.perf_counter() - t)
+            else:
+                finish(
+                    "check_3",
+                    "flagged",
+                    msg,
+                    {"unreconciled_items": ur},
+                    time.perf_counter() - t,
+                )
     except Exception as e:
         finish("check_3", "check_error", f"Check error: {e}", {"error": str(e)}, time.perf_counter() - t)
 
