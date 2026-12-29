@@ -22,7 +22,7 @@ from app.models.ifrs_statement import (
     TrialBalance,
     TrialBalanceLine,
 )
-from app.services.disclosure_generator import generate_n2_fixed_assets
+from app.services.disclosure_generator import generate_n2_fixed_assets, generate_n6_borrowings, generate_n7_tax
 from app.services.statement_generator import SUPPORTING_SCHEDULE_CATEGORIES, build_net_movement_schedules, build_tb_data_from_db
 from app.services.board_pack_generator import BoardPackGenerator
 
@@ -296,4 +296,78 @@ def test_fixed_assets_note_prompt_shows_real_net_movement_with_comparative(monke
     prompt = captured["prompt"]
     assert "50,000.00" in prompt
     assert "100,000.00" in prompt
-    assert "Do NOT present a gross" in prompt
+
+
+# ── N6 borrowings and N7 tax notes also no longer invent an opening/cause
+#    breakdown for a movement they have no data for ──────────────────────────
+
+
+def test_borrowings_note_prompt_states_the_limitation_without_comparative(monkeypatch):
+    captured = {}
+
+    def _fake_invoke(*, prompt, system, max_tokens):
+        captured["prompt"] = prompt
+        return "note text"
+
+    monkeypatch.setattr("app.services.disclosure_generator.invoke", _fake_invoke)
+    generate_n6_borrowings({
+        "company_name": "Acme", "period_end": "2025-12-31", "currency": "AED",
+        "has_borrowings": True, "total_borrowings": 200000.0, "has_comparative": False,
+    })
+    prompt = captured["prompt"].lower()
+    assert "no comparative (prior period) trial balance is on file" in prompt
+    assert "cash drawdowns" not in prompt.split("generate:")[0]
+
+
+def test_borrowings_note_prompt_shows_real_net_movement_and_forbids_cash_flow_split(monkeypatch):
+    captured = {}
+
+    def _fake_invoke(*, prompt, system, max_tokens):
+        captured["prompt"] = prompt
+        return "note text"
+
+    monkeypatch.setattr("app.services.disclosure_generator.invoke", _fake_invoke)
+    generate_n6_borrowings({
+        "company_name": "Acme", "period_end": "2025-12-31", "currency": "AED",
+        "has_borrowings": True, "total_borrowings": 200000.0, "prior_total_borrowings": 150000.0,
+        "has_comparative": True,
+    })
+    prompt = captured["prompt"]
+    assert "50,000.00" in prompt
+    assert "150,000.00" in prompt
+    assert "Do NOT present an IAS 7.44A-style" in prompt
+
+
+def test_deferred_tax_note_prompt_states_the_limitation_without_comparative(monkeypatch):
+    captured = {}
+
+    def _fake_invoke(*, prompt, system, max_tokens):
+        captured["prompt"] = prompt
+        return "note text"
+
+    monkeypatch.setattr("app.services.disclosure_generator.invoke", _fake_invoke)
+    generate_n7_tax({
+        "company_name": "Acme", "period_end": "2025-12-31", "currency": "AED",
+        "deferred_tax_liability": 30000.0, "has_comparative": False,
+    })
+    prompt = captured["prompt"].lower()
+    assert "no comparative (prior period) trial balance is on file" in prompt
+
+
+def test_deferred_tax_note_prompt_shows_real_net_movement_and_forbids_cause_breakdown(monkeypatch):
+    captured = {}
+
+    def _fake_invoke(*, prompt, system, max_tokens):
+        captured["prompt"] = prompt
+        return "note text"
+
+    monkeypatch.setattr("app.services.disclosure_generator.invoke", _fake_invoke)
+    generate_n7_tax({
+        "company_name": "Acme", "period_end": "2025-12-31", "currency": "AED",
+        "deferred_tax_liability": 30000.0, "prior_deferred_tax_liability": 20000.0,
+        "has_comparative": True,
+    })
+    prompt = captured["prompt"]
+    assert "10,000.00" in prompt
+    assert "20,000.00" in prompt
+    assert "do not" in prompt.lower() and "breakdown by cause" in prompt.lower()
