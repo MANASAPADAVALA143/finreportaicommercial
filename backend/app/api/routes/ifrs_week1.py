@@ -1297,6 +1297,27 @@ def get_revision_readiness(
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+@router.get("/trial-balance/{trial_balance_id}/supporting-schedules")
+def get_supporting_schedules(
+    trial_balance_id: int,
+    tenant_id: str = Depends(tenant_id_header),
+    db: Session = Depends(get_db),
+):
+    """Phase 5 — net movement (opening, closing, net movement) per category,
+    computed from this trial balance and its linked comparative period only
+    (no transaction-level ledger detail, so no gross additions/disposals
+    split is claimed). Empty list if there is no comparative period on
+    file: that is reported as "no comparative," never as a confirmed zero
+    movement."""
+    tb_data = build_tb_data_from_db(trial_balance_id, db)
+    return {
+        "trial_balance_id": trial_balance_id,
+        "has_comparative": bool(tb_data.get("has_comparative")),
+        "prior_period_end": tb_data.get("prior_period_end"),
+        "schedules": tb_data.get("supporting_schedules") or [],
+    }
+
+
 @router.get("/trial-balance/{trial_balance_id}/adjustment-reconciliation")
 def get_adjustment_reconciliation(
     trial_balance_id: int,

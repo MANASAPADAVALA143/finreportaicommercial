@@ -1775,6 +1775,53 @@ def generate_all_statements(
     }
 
 
+SUPPORTING_SCHEDULE_CATEGORIES: list[tuple[str, str]] = [
+    ("ppe_cost", "Property, plant and equipment"),
+    ("rou_asset", "Right-of-use assets"),
+    ("trade_receivables", "Trade and other receivables"),
+    ("trade_payables", "Trade and other payables"),
+    ("total_borrowings", "Borrowings"),
+    ("deferred_tax_liability", "Deferred tax (net)"),
+    ("total_equity", "Equity"),
+]
+
+
+def build_net_movement_schedules(tb_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Phase 5 — supporting schedules. Opening/closing/net movement per
+    category, built only from the comparative-period figures build_tb_data_from_db
+    already merges in under a prior_ prefix -- no new source of data, no
+    transaction-level detail, so only a net movement is reported. Returns
+    [] if there is no comparative period (nothing to compute a movement
+    from, and reporting a schedule of zeros would misleadingly imply
+    "confirmed no movement" rather than "no prior period on file")."""
+    if not tb_data.get("has_comparative"):
+        return []
+    currency = tb_data.get("currency", "USD")
+    rows: list[dict[str, Any]] = []
+    for key, label in SUPPORTING_SCHEDULE_CATEGORIES:
+        closing = float(tb_data.get(key) or 0.0)
+        opening = float(tb_data.get(f"prior_{key}") or 0.0)
+        if closing == 0.0 and opening == 0.0:
+            continue
+        rows.append(
+            {
+                "category": label,
+                "currency": currency,
+                "opening_balance": round(opening, 2),
+                "closing_balance": round(closing, 2),
+                "net_movement": round(closing - opening, 2),
+                "movement_type": "net",
+                "note": (
+                    "Net movement only — a trial balance holds closing balances, not "
+                    "transaction detail, so a breakdown into specific causes (e.g. "
+                    "additions vs. disposals, new borrowings vs. repayments) is not "
+                    "available from this data and is not estimated."
+                ),
+            }
+        )
+    return rows
+
+
 def build_tb_data_from_db(
     trial_balance_id: int,
     db: Session,
@@ -1865,6 +1912,7 @@ def build_tb_data_from_db(
         "currency": tb.currency or "USD",
         "cash": get("Cash and cash equivalents"),
         "trade_receivables": trade_rec,
+        "trade_payables": get("Trade and other payables") + get("Trade payables"),
         "has_inventory": get("Inventories") > 0,
         "ppe_cost": get("Property plant and equipment (gross)") + get("Property plant and equipment"),
         "ppe_accumulated_depreciation": 0.0,
@@ -1971,6 +2019,28 @@ def build_tb_data_from_db(
             else:
                 out[key] = v
         out["has_comparative"] = True
+
+    # Phase 5 — supporting schedules. Only a *net* movement is computable
+    # from trial-balance-level data (opening vs closing balance); a trial
+    # balance has no transaction-level detail, so a gross split into
+    # additions/disposals, or into specific causes of a borrowings or
+    # deferred-tax movement, is not derivable here without inventing
+    # figures. Each schedule row says so explicitly rather than presenting
+    # a fabricated breakdown as if it were verified.
+    out["supporting_schedules"] = build_net_movement_schedules(out) if out.get("has_comparative") else []
+    out["ppe_net_movement"] = next(
+        (r["net_movement"] for r in out["supporting_schedules"] if r["category"] == "Property, plant and equipment"),
+        0.0,
+    )
+    # ppe_additions/ppe_disposals/dep_on_disposals are deliberately left at
+    # 0.0 above rather than inferred from the net movement: a net increase
+    # in PPE cost does not tell us the actual additions figure (disposals
+    # could still have occurred alongside larger additions), so assigning
+    # any part of the net movement to "additions" would itself be an
+    # invented figure, not a verified one. generate_n2_fixed_assets instead
+    # reads out["ppe_net_movement"] to present the one number this data
+    # grain actually supports, with an explicit caveat, instead of a
+    # fabricated gross rollforward.
 
     try:
         from app.services.ifrs_module_bridge import enrich_tb_data_from_ifrs_modules

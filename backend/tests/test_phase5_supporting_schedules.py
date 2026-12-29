@@ -1,0 +1,165 @@
+"""Phase 5 — supporting schedules: net movement (opening, closing, net
+movement) per category, computed only from a trial balance and its linked
+comparative period. No gross additions/disposals/repayments breakdown is
+ever claimed -- a trial balance has no transaction-level detail to support
+one, so each schedule row says so explicitly rather than presenting a
+fabricated figure as verified."""
+from __future__ import annotations
+
+from datetime import date
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.database import Base
+from app.models.ifrs_statement import (
+    AccountTypeEnum,
+    GLMapping,
+    IFRSStatementKind,
+    MappingSourceEnum,
+    TBStatus,
+    TrialBalance,
+    TrialBalanceLine,
+)
+from app.services.disclosure_generator import generate_n2_fixed_assets
+from app.services.statement_generator import SUPPORTING_SCHEDULE_CATEGORIES, build_net_movement_schedules, build_tb_data_from_db
+
+TENANT = "tenant-schedules"
+
+
+def _session() -> Session:
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine, tables=[TrialBalance.__table__, TrialBalanceLine.__table__, GLMapping.__table__])
+    return sessionmaker(bind=engine)()
+
+
+def _make_tb(db: Session, period_start: date, period_end: date, ppe_amount: float) -> TrialBalance:
+    tb = TrialBalance(
+        tenant_id=TENANT, company_name="Acme LLC", period_start=period_start, period_end=period_end,
+        currency="AED", status=TBStatus.mapped, file_name="tb.xlsx",
+    )
+    db.add(tb)
+    db.flush()
+    line = TrialBalanceLine(
+        trial_balance_id=tb.id, tenant_id=TENANT, gl_code="1500", gl_description="PPE",
+        debit_amount=ppe_amount, credit_amount=0, net_amount=ppe_amount, account_type=AccountTypeEnum.asset,
+    )
+    db.add(line)
+    db.flush()
+    db.add(
+        GLMapping(
+            tenant_id=TENANT, trial_balance_id=tb.id, trial_balance_line_id=line.id,
+            gl_code="1500", gl_description="PPE", ifrs_statement=IFRSStatementKind.financial_position,
+            ifrs_line_item="Property plant and equipment", ifrs_section="Non-current Assets",
+            mapping_source=MappingSourceEnum.user_confirmed, ai_confidence_score=1.0, is_confirmed=True,
+        )
+    )
+    db.commit()
+    db.refresh(tb)
+    return tb
+
+
+# ── build_net_movement_schedules (pure function) ────────────────────────────
+
+
+def test_no_comparative_returns_empty_schedule_not_zero_rows():
+    assert build_net_movement_schedules({"has_comparative": False}) == []
+
+
+def test_movement_schedule_reports_real_net_movement():
+    tb_data = {
+        "has_comparative": True,
+        "currency": "AED",
+        "ppe_cost": 150000.0,
+        "prior_ppe_cost": 100000.0,
+        "total_equity": 0.0,
+        "prior_total_equity": 0.0,
+    }
+    rows = build_net_movement_schedules(tb_data)
+    ppe_row = next(r for r in rows if r["category"] == "Property, plant and equipment")
+    assert ppe_row["opening_balance"] == 100000.0
+    assert ppe_row["closing_balance"] == 150000.0
+    assert ppe_row["net_movement"] == 50000.0
+    assert ppe_row["movement_type"] == "net"
+    assert "not" in ppe_row["note"].lower()  # states the limitation, doesn't hide it
+
+
+def test_movement_schedule_skips_categories_with_no_activity_at_all():
+    tb_data = {"has_comparative": True, "currency": "AED", "ppe_cost": 0.0, "prior_ppe_cost": 0.0}
+    rows = build_net_movement_schedules(tb_data)
+    assert all(r["category"] != "Property, plant and equipment" for r in rows)
+
+
+def test_every_declared_category_is_covered_when_all_are_nonzero():
+    tb_data = {"has_comparative": True, "currency": "AED"}
+    for key, _label in SUPPORTING_SCHEDULE_CATEGORIES:
+        tb_data[key] = 100.0
+        tb_data[f"prior_{key}"] = 80.0
+    rows = build_net_movement_schedules(tb_data)
+    assert len(rows) == len(SUPPORTING_SCHEDULE_CATEGORIES)
+    assert all(r["net_movement"] == 20.0 for r in rows)
+
+
+# ── build_tb_data_from_db wiring ─────────────────────────────────────────────
+
+
+def test_build_tb_data_from_db_has_no_schedules_for_a_first_period_tb():
+    db = _session()
+    tb = _make_tb(db, date(2025, 1, 1), date(2025, 12, 31), 150000.0)
+    tb_data = build_tb_data_from_db(tb.id, db)
+    assert tb_data["has_comparative"] is False
+    assert tb_data["supporting_schedules"] == []
+    assert tb_data["ppe_net_movement"] == 0.0
+
+
+def test_build_tb_data_from_db_computes_real_ppe_movement_with_a_prior_tb():
+    db = _session()
+    prior_tb = _make_tb(db, date(2024, 1, 1), date(2024, 12, 31), 100000.0)
+    current_tb = _make_tb(db, date(2025, 1, 1), date(2025, 12, 31), 150000.0)
+
+    tb_data = build_tb_data_from_db(current_tb.id, db, prior_trial_balance_id=prior_tb.id)
+    assert tb_data["has_comparative"] is True
+    assert tb_data["ppe_net_movement"] == 50000.0
+    ppe_row = next(r for r in tb_data["supporting_schedules"] if r["category"] == "Property, plant and equipment")
+    assert ppe_row["net_movement"] == 50000.0
+
+    # The previous hardcoded placeholders stay at 0 -- never inferred from
+    # the net movement, since that would itself be an unverified figure.
+    assert tb_data["ppe_additions"] == 0.0
+    assert tb_data["ppe_disposals"] == 0.0
+
+
+# ── the note itself no longer claims a fabricated gross rollforward ─────────
+
+
+def test_fixed_assets_note_prompt_states_the_limitation_without_comparative(monkeypatch):
+    captured = {}
+
+    def _fake_invoke(*, prompt, system, max_tokens):
+        captured["prompt"] = prompt
+        return "note text"
+
+    monkeypatch.setattr("app.services.disclosure_generator.invoke", _fake_invoke)
+    generate_n2_fixed_assets({"company_name": "Acme", "period_end": "2025-12-31", "ppe_cost": 150000.0, "has_comparative": False})
+    assert "no comparative (prior period) trial balance is on file" in captured["prompt"].lower()
+    assert "additions" not in captured["prompt"].split("Numbers")[1].split("Generate:")[0].lower()
+
+
+def test_fixed_assets_note_prompt_shows_real_net_movement_with_comparative(monkeypatch):
+    captured = {}
+
+    def _fake_invoke(*, prompt, system, max_tokens):
+        captured["prompt"] = prompt
+        return "note text"
+
+    monkeypatch.setattr("app.services.disclosure_generator.invoke", _fake_invoke)
+    generate_n2_fixed_assets({
+        "company_name": "Acme", "period_end": "2025-12-31", "currency": "AED",
+        "ppe_cost": 150000.0, "prior_ppe_cost": 100000.0, "ppe_net_movement": 50000.0,
+        "has_comparative": True,
+    })
+    prompt = captured["prompt"]
+    assert "50,000.00" in prompt
+    assert "100,000.00" in prompt
+    assert "Do NOT present a gross" in prompt
