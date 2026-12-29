@@ -477,6 +477,26 @@ export const ifrsService = {
     return data as { ready: boolean; blocking_reasons: string[]; is_revision: boolean };
   },
 
+  // Phase 5 — supporting schedules (net movement only; see the note field
+  // on each row for why no gross additions/disposals split is shown)
+  async getSupportingSchedules(tbId: number) {
+    const { data } = await axios.get(`${BASE_URL}/trial-balance/${tbId}/supporting-schedules`, { headers: headers() });
+    return data as {
+      trial_balance_id: number;
+      has_comparative: boolean;
+      prior_period_end: string | null;
+      schedules: {
+        category: string;
+        currency: string;
+        opening_balance: number;
+        closing_balance: number;
+        net_movement: number;
+        movement_type: "net";
+        note: string;
+      }[];
+    };
+  },
+
   async getAdjustmentReconciliation(tbId: number) {
     const { data } = await axios.get(`${BASE_URL}/trial-balance/${tbId}/adjustment-reconciliation`, { headers: headers() });
     return data as {

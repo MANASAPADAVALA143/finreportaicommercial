@@ -104,6 +104,45 @@ def test_every_declared_category_is_covered_when_all_are_nonzero():
 # ── build_tb_data_from_db wiring ─────────────────────────────────────────────
 
 
+def _add_mapped_line(db: Session, tb: TrialBalance, gl_code: str, amount: float, ifrs_line_item: str, section: str) -> None:
+    line = TrialBalanceLine(
+        trial_balance_id=tb.id, tenant_id=TENANT, gl_code=gl_code, gl_description=ifrs_line_item,
+        debit_amount=amount, credit_amount=0, net_amount=amount, account_type=AccountTypeEnum.asset,
+    )
+    db.add(line)
+    db.flush()
+    db.add(
+        GLMapping(
+            tenant_id=TENANT, trial_balance_id=tb.id, trial_balance_line_id=line.id,
+            gl_code=gl_code, gl_description=ifrs_line_item, ifrs_statement=IFRSStatementKind.financial_position,
+            ifrs_line_item=ifrs_line_item, ifrs_section=section,
+            mapping_source=MappingSourceEnum.user_confirmed, ai_confidence_score=1.0, is_confirmed=True,
+        )
+    )
+    db.commit()
+
+
+def test_build_tb_data_from_db_computes_inventories_and_provisions_movement():
+    db = _session()
+    prior_tb = _make_tb(db, date(2024, 1, 1), date(2024, 12, 31), 100000.0)
+    _add_mapped_line(db, prior_tb, "1600", 20000.0, "Inventories", "Current Assets")
+    _add_mapped_line(db, prior_tb, "3100", 5000.0, "Provisions", "Non-current Liabilities")
+
+    current_tb = _make_tb(db, date(2025, 1, 1), date(2025, 12, 31), 150000.0)
+    _add_mapped_line(db, current_tb, "1600", 35000.0, "Inventories", "Current Assets")
+    _add_mapped_line(db, current_tb, "3100", 7000.0, "Provisions", "Non-current Liabilities")
+
+    tb_data = build_tb_data_from_db(current_tb.id, db, prior_trial_balance_id=prior_tb.id)
+    assert tb_data["inventories"] == 35000.0
+    assert tb_data["provisions"] == 7000.0
+
+    inv_row = next(r for r in tb_data["supporting_schedules"] if r["category"] == "Inventories")
+    assert inv_row["opening_balance"] == 20000.0
+    assert inv_row["net_movement"] == 15000.0
+    prov_row = next(r for r in tb_data["supporting_schedules"] if r["category"] == "Provisions")
+    assert prov_row["net_movement"] == 2000.0
+
+
 def test_build_tb_data_from_db_has_no_schedules_for_a_first_period_tb():
     db = _session()
     tb = _make_tb(db, date(2025, 1, 1), date(2025, 12, 31), 150000.0)

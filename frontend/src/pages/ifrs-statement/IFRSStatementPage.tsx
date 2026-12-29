@@ -5,6 +5,7 @@ import TrialBalanceUpload from "../../components/ifrs/TrialBalanceUpload";
 import GLMappingReview from "../../components/ifrs/GLMappingReview";
 import StatementViewer from "../../components/ifrs/StatementViewer";
 import DisclosureNotesPage from "../../components/ifrs/DisclosureNotesPage";
+import SupportingSchedulesPanel from "../../components/ifrs/SupportingSchedulesPanel";
 import AdjustmentsPanel from "../../components/ifrs/AdjustmentsPanel";
 import {
   GeneratedStatementPayload,
@@ -22,7 +23,7 @@ import { formatApiError } from "../../utils/apiError";
 import { validateFS, type FSValidationResult } from "../../services/fsValidation.service";
 import { useSyncIfrsTenant } from "../../hooks/useSyncIfrsTenant";
 
-const steps = ["Upload", "Map GL", "Review", "Adjustments", "Generate", "Disclosures"] as const;
+const steps = ["Upload", "Map GL", "Review", "Adjustments", "Generate", "Disclosures", "Schedules"] as const;
 
 export default function IFRSStatementPage() {
   const tenantId = useSyncIfrsTenant();
@@ -948,6 +949,12 @@ export default function IFRSStatementPage() {
               Generate notes after statements exist. First run can take 1–2 minutes (multiple LLM calls).
             </div>
             <DisclosureNotesPage trialBalanceId={tbId} />
+          </div>
+        )}
+
+        {step === "Schedules" && tbId && (
+          <div className="space-y-4">
+            <SupportingSchedulesPanel trialBalanceId={tbId} />
           </div>
         )}
       </div>
