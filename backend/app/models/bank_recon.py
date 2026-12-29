@@ -129,6 +129,7 @@ class ReconAuditAction(str, enum.Enum):
     preparer_signoff = "preparer_signoff"
     reviewer_signoff = "reviewer_signoff"
     workspace_locked = "workspace_locked"
+    adjustment_posted_to_gl = "adjustment_posted_to_gl"
 
 
 def _enum_str(e: type[enum.Enum]) -> SAEnum:
@@ -296,6 +297,7 @@ class ReconciliationAdjustment(Base):
     je_posted = Column(Boolean, nullable=False, default=False)
     posted_by = Column(String(256), nullable=True)
     posted_at = Column(DateTime, nullable=True)
+    journal_entry_id = Column(String(36), nullable=True)  # UAEJournalEntry.id once actually posted
     created_by = Column(String(256), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 

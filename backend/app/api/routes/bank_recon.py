@@ -180,6 +180,25 @@ class AdjustmentCreate(BaseModel):
     journal_entry_required: bool = False
 
 
+class PostAdjustmentToGlBody(BaseModel):
+    bank_gl_account_code: str
+    bank_gl_account_name: str | None = None
+    posted_by: str | None = None
+
+
+# A reconciliation adjustment that needs recording has one side on the bank
+# GL account (supplied by the caller -- the workspace itself does not pin a
+# specific bank account) and a contra side. Types with a clear, standard
+# treatment get the real account; anything else goes to Suspense so it is
+# still balanced and auditable rather than guessed.
+_ADJUSTMENT_CONTRA_ACCOUNT: dict[AdjustmentType, tuple[str, str]] = {
+    AdjustmentType.bank_charges: ("7160", "Bank Charges"),
+    AdjustmentType.interest_income: ("6021", "Interest Income"),
+    AdjustmentType.nsf_cheque: ("1100", "Trade Receivables"),
+}
+_SUSPENSE_ACCOUNT = ("39999", "Suspense — pending allocation")
+
+
 class ManualMatchBody(BaseModel):
     book_txn_ids: list[int] = Field(default_factory=list)
     bank_txn_ids: list[int] = Field(default_factory=list)
@@ -1038,6 +1057,78 @@ def add_adjustment(
     return adj
 
 
+@router.post("/workspace/{workspace_id}/adjustment/{adjustment_id}/post-to-gl")
+def post_adjustment_to_gl(
+    workspace_id: int,
+    adjustment_id: int,
+    body: PostAdjustmentToGlBody,
+    db: Session = Depends(get_db),
+    tenant_id: str = Depends(_tenant),
+):
+    """The explicit human action that actually records a reconciliation
+    adjustment in the GL. journal_entry_required / je_posted already
+    existed on the model, but nothing ever set je_posted -- a reviewed
+    adjustment never reached the ledger. This reuses the same
+    create_journal_entry service AP/AR post through; no parallel posting
+    logic, and AI never calls this on its own."""
+    from app.services.uae_journal_service import create_journal_entry
+
+    ws = (
+        db.query(ReconWorkspace)
+        .filter(ReconWorkspace.id == workspace_id, ReconWorkspace.tenant_id == tenant_id)
+        .first()
+    )
+    if not ws:
+        raise HTTPException(404, "Workspace not found")
+    adj = (
+        db.query(ReconciliationAdjustment)
+        .filter(ReconciliationAdjustment.id == adjustment_id, ReconciliationAdjustment.workspace_id == workspace_id)
+        .first()
+    )
+    if not adj:
+        raise HTTPException(404, "Adjustment not found")
+    if not adj.journal_entry_required:
+        raise HTTPException(422, "This adjustment is not flagged journal_entry_required")
+    if adj.je_posted:
+        raise HTTPException(409, f"Already posted (journal_entry_id={adj.journal_entry_id})")
+    if not body.bank_gl_account_code.strip():
+        raise HTTPException(400, "bank_gl_account_code is required")
+
+    amt = abs(float(adj.amount))
+    contra_code, contra_name = _ADJUSTMENT_CONTRA_ACCOUNT.get(adj.adjustment_type, _SUSPENSE_ACCOUNT)
+    desc = adj.description or f"Bank reconciliation adjustment: {adj.adjustment_type.value}"
+    bank_name = body.bank_gl_account_name or "Bank"
+    # Interest income increases the bank balance (debit bank, credit income);
+    # everything else here (bank charges, NSF, direct debits, error
+    # corrections) decreases it (credit bank, debit the contra/suspense side).
+    if adj.adjustment_type == AdjustmentType.interest_income:
+        lines = [
+            {"account_code": body.bank_gl_account_code, "account_name": bank_name, "debit": amt, "credit": 0, "description": desc},
+            {"account_code": contra_code, "account_name": contra_name, "debit": 0, "credit": amt, "description": desc},
+        ]
+    else:
+        lines = [
+            {"account_code": contra_code, "account_name": contra_name, "debit": amt, "credit": 0, "description": desc},
+            {"account_code": body.bank_gl_account_code, "account_name": bank_name, "debit": 0, "credit": amt, "description": desc},
+        ]
+
+    je = create_journal_entry(
+        tenant_id=tenant_id, entry_date=date.today(), description=desc, lines=lines,
+        reference=f"recon-adj-{adj.id}", source="bank_recon", db=db, auto_post=True, commit=False,
+    )
+    adj.je_posted = True
+    adj.journal_entry_id = je.id
+    adj.posted_by = body.posted_by
+    adj.posted_at = datetime.utcnow()
+    db.add(adj)
+    _log_audit(
+        db, workspace_id, ReconAuditAction.adjustment_posted_to_gl, performed_by=body.posted_by,
+        details={"adjustment_id": adj.id, "journal_entry_id": je.id, "amount": float(adj.amount)},
+    )
+    db.commit()
+    return {"adjustment_id": adj.id, "journal_entry_id": je.id, "je_posted": True}
+
+
 @router.get("/workspace/{workspace_id}/adjustments")
 def list_adjustments(workspace_id: int, db: Session = Depends(get_db), tenant_id: str = Depends(_tenant)):
     ws = (
@@ -1059,6 +1150,7 @@ def list_adjustments(workspace_id: int, db: Session = Depends(get_db), tenant_id
                 "affects_side": a.affects_side.value,
                 "journal_entry_required": a.journal_entry_required,
                 "je_posted": a.je_posted,
+                "journal_entry_id": a.journal_entry_id,
             }
             for a in ws.adjustments
         ],
