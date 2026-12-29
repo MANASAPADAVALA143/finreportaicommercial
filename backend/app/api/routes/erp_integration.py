@@ -115,7 +115,27 @@ def _persist_trial_balance_from_df(
     currency: str,
     df: pd.DataFrame,
     file_label: str,
-) -> TrialBalance:
+) -> tuple[TrialBalance, dict[str, Any] | None]:
+    """Phase 4 — live GL pull (Tally). Persists the pulled ledger balances as
+    a new TrialBalance. If a TrialBalance already exists for this exact
+    tenant/company/period (i.e. this is a re-pull after the GL changed, or a
+    scheduled re-sync), links the new one as a Phase 3 revision of it instead
+    of leaving two disconnected trial balances for the same period: mappings
+    are carried forward for unchanged accounts, and any approved adjustments
+    on the predecessor must still go through explicit reconciliation before
+    statements regenerate. Returns (tb, revision_diff_or_None)."""
+    predecessor = (
+        db.query(TrialBalance)
+        .filter(
+            TrialBalance.tenant_id == tenant_id,
+            TrialBalance.company_name == company_name,
+            TrialBalance.period_start == period_start,
+            TrialBalance.period_end == period_end,
+        )
+        .order_by(TrialBalance.id.desc())
+        .first()
+    )
+
     tb = TrialBalance(
         tenant_id=tenant_id,
         company_name=company_name,
@@ -148,7 +168,21 @@ def _persist_trial_balance_from_df(
         )
     db.commit()
     db.refresh(tb)
-    return tb
+
+    revision_diff = None
+    if predecessor is not None:
+        from app.services.revision_service import RevisionError, diff_against_predecessor, link_as_revision
+
+        try:
+            link_as_revision(tb.id, predecessor.id, tenant_id, db)
+            revision_diff = diff_against_predecessor(tb.id, tenant_id, db)
+        except RevisionError:
+            logger.exception(
+                "Phase 4 live GL pull could not link trial_balance_id=%s as a revision of %s "
+                "(unexpected period/currency mismatch on an exact company/period match)",
+                tb.id, predecessor.id,
+            )
+    return tb, revision_diff
 
 
 def _apply_tally_prefill(
@@ -159,11 +193,20 @@ def _apply_tally_prefill(
     df: pd.DataFrame,
 ) -> int:
     lines_sorted = sorted(lines, key=lambda x: x.id)
+    already_mapped_codes = {
+        m.gl_code
+        for m in db.query(GLMapping).filter(GLMapping.trial_balance_id == tb.id)
+    }
     prefilled = 0
     for line, (_, srow) in zip(lines_sorted, df.iterrows()):
         src = str(srow.get("mapping_source") or "tally_group")
         item = str(srow.get("ifrs_line_item") or "").strip()
         if src == "needs_ai" or not item:
+            continue
+        if line.gl_code in already_mapped_codes:
+            # Already has a mapping -- either carried forward from the
+            # revision this TB supersedes, or applied earlier in this same
+            # pass. Never add a second mapping for the same account.
             continue
         conf = float(srow.get("mapping_confidence") or 0.9)
         stmt, sec = _ifrs_section_for_item(db, item)
@@ -398,7 +441,7 @@ def tally_import_trial_balance(
     try:
         raw_df = svc.import_trial_balance(conn.tally_company_name, p_from, p_to)
         df = svc.auto_map_from_tally_groups(raw_df)
-        tb = _persist_trial_balance_from_df(
+        tb, revision_diff = _persist_trial_balance_from_df(
             db,
             tenant_id,
             conn.tally_company_name or conn.connection_name,
@@ -421,6 +464,17 @@ def tally_import_trial_balance(
         if tb:
             tb.status = TBStatus.mapped
             db.commit()
+
+        if revision_diff is not None and not revision_diff["new_accounts"]:
+            # Phase 4 — all accounts matched the predecessor's, so there's
+            # nothing new to map; try auto-generation now in case adjustment
+            # reconciliation is also already clear.
+            from app.services.revision_service import try_auto_generate_revision
+
+            try:
+                try_auto_generate_revision(tb.id, tenant_id, db, f"Live GL pull via Tally connection {conn.id}")
+            except Exception:
+                logger.exception("Phase 4 revision auto-generate check failed for trial_balance_id=%s", tb.id)
 
         log.rows_imported = len(df)
         log.trial_balance_id = tb.id
@@ -446,6 +500,7 @@ def tally_import_trial_balance(
         "ai_mappings_created": ai_created,
         "sync_log_id": log.id,
         "status": "success",
+        "revision_diff": revision_diff,
     }
 
 
@@ -475,7 +530,7 @@ def tally_import_multi_year(
         try:
             raw_df = svc.import_trial_balance(body.company_name, p_from, p_to)
             df = svc.auto_map_from_tally_groups(raw_df)
-            tb = _persist_trial_balance_from_df(
+            tb, _revision_diff = _persist_trial_balance_from_df(
                 db,
                 tenant_id,
                 body.company_name,
@@ -557,7 +612,7 @@ def tally_quick_import(
     p_to = _parse_date(body.period_to)
     raw_df = svc.import_trial_balance(body.company_name, p_from, p_to)
     df = svc.auto_map_from_tally_groups(raw_df)
-    tb = _persist_trial_balance_from_df(
+    tb, revision_diff = _persist_trial_balance_from_df(
         db,
         tenant_id,
         body.company_name,
@@ -581,6 +636,14 @@ def tally_quick_import(
         tbo.status = TBStatus.mapped
         db.commit()
 
+    if revision_diff is not None and not revision_diff["new_accounts"]:
+        from app.services.revision_service import try_auto_generate_revision
+
+        try:
+            try_auto_generate_revision(tb.id, tenant_id, db, "Live GL pull via Tally quick-import")
+        except Exception:
+            logger.exception("Phase 4 revision auto-generate check failed for trial_balance_id=%s", tb.id)
+
     return {
         "trial_balance_id": tb.id,
         "lines_count": len(df),
@@ -589,6 +652,7 @@ def tally_quick_import(
         "ai_mappings_created": ai_created,
         "tally_version": test.get("tally_version"),
         "status": "success",
+        "revision_diff": revision_diff,
     }
 
 
@@ -641,7 +705,7 @@ def tally_connector_sync(
     mapped_count = 0
 
     try:
-        tb = _persist_trial_balance_from_df(
+        tb, revision_diff = _persist_trial_balance_from_df(
             db,
             tenant_id,
             body.company_name,
@@ -666,8 +730,19 @@ def tally_connector_sync(
             db.commit()
 
         if body.auto_generate_statements:
-            generate_all_statements(tb.id, db)
-            statements_generated = True
+            if revision_diff is not None:
+                # Phase 4 — this GL pull revises an earlier trial balance for
+                # the same period. Never bypass Phase 3's readiness gate: an
+                # unattended sync must not generate misleading statements
+                # while a new account is unmapped or a predecessor
+                # adjustment is awaiting reconciliation.
+                from app.services.revision_service import try_auto_generate_revision
+
+                result = try_auto_generate_revision(tb.id, tenant_id, db, f"Unattended Tally connector sync ({body.entity_id})")
+                statements_generated = bool(result and not result.get("recalculation_failed"))
+            else:
+                generate_all_statements(tb.id, db)
+                statements_generated = True
 
         mapped_count = int(
             db.query(GLMapping)
