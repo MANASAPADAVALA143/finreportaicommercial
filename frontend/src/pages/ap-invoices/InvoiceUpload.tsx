@@ -727,6 +727,7 @@ export function InvoiceUpload() {
   const handleSaveFromScanPreview = async (values: NormalizedExtractedInvoice, vatTreatment?: string) => {
     setSavingFromScan(true);
     try {
+      await ensureApMembershipForUpload(accessToken);
       const companyId = await resolveApCompanyId();
       const invKind: 'purchase' | 'sales' = values.invoice_kind;
       const today = new Date().toISOString().slice(0, 10);

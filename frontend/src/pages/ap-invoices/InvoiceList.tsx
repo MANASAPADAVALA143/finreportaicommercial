@@ -64,7 +64,7 @@ import { displayDate } from '@/utils/dateUtils';
 import { useCompanySettings } from '@/hooks/useCompanySettings';
 import { useAuth } from '@/context/AuthContext';
 import { useCompany } from '@/context/CompanyContext';
-import { resolveApSupabaseCompanyId } from '@/lib/ap-invoice/workspaceCompanySync';
+import { resolveApSupabaseCompanyId, ensureApMembershipForUpload } from '@/lib/ap-invoice/workspaceCompanySync';
 import { getStoredWorkspaceId } from '@/services/workspaceService';
 import { useErpSettings, toTallySettings } from '@/hooks/useErpSettings';
 import { downloadTallyXML } from '@/utils/tallyExport';
@@ -1199,6 +1199,7 @@ export function InvoiceList() {
   async function handleSaveExtractedPreview(values: NormalizedExtractedInvoice) {
     setSavingExtract(true);
     try {
+      await ensureApMembershipForUpload(accessToken);
       const company = await getMyCompany();
       const invKind: 'purchase' | 'sales' = values.invoice_kind;
       const row = {
