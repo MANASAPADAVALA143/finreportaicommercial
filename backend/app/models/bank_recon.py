@@ -150,6 +150,11 @@ class ReconWorkspace(Base):
     recon_type = Column(_enum_str(ReconWorkspaceType), nullable=False, default=ReconWorkspaceType.bank_to_gl)
     currency = Column(String(8), nullable=False, default="USD")
     status = Column(_enum_str(ReconWorkspaceStatus), nullable=False, default=ReconWorkspaceStatus.open)
+    # Set at creation, or captured the first time import/book-from-gl or
+    # adjustment/post-to-gl is called with it -- lets reviewer sign-off write
+    # the verified reconciled balance back to the matching UAEBankAccount /
+    # UAEBankStatement once this workspace locks.
+    bank_gl_account_code = Column(String(20), nullable=True)
 
     assigned_preparer_id = Column(String(256), nullable=True)
     assigned_reviewer_id = Column(String(256), nullable=True)
