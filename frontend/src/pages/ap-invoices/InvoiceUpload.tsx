@@ -749,7 +749,6 @@ export function InvoiceUpload() {
         status: 'Processing' as const,
         source: 'camera' as const,
         invoice_type: invKind,
-        ar_due_date: invKind === 'sales' ? values.due_date.slice(0, 10) : null,
         payment_received: false,
         company_id: companyId ?? null,
         file_url: await storeInvoiceFile(scanPreviewFile, companyId, 'scan'),
