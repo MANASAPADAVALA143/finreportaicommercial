@@ -55,6 +55,8 @@ def _tx_out(t: BookkeepingTransaction) -> dict[str, Any]:
         "receipt_url": t.receipt_url,
         "vendor_name": t.vendor_name,
         "bank_account_id": t.bank_account_id,
+        "journal_entry_id": t.journal_entry_id,
+        "posted_by": t.posted_by,
     }
 
 
@@ -398,6 +400,85 @@ def attach_receipt(
         mr.resolved = True
     db.commit()
     return {"success": True}
+
+
+class PostToGlBody(BaseModel):
+    client_id: str
+    expense_account_code: str
+    expense_account_name: str | None = None
+    bank_account_code: str
+    bank_account_name: str | None = None
+    posted_by: str | None = None
+
+
+@router.post("/transactions/{transaction_id}/post-to-gl")
+def post_transaction_to_gl(
+    transaction_id: int,
+    body: PostToGlBody,
+    db: Session = Depends(get_db),
+    ctx: WorkspaceContext = Depends(validate_workspace),
+):
+    """Bookkeeping Autopilot is a separate engine from the UAE GL that
+    AP/AR/bank-recon post through -- this does not merge them. It is the
+    one explicit, human-triggered bridge: a transaction that has already
+    been reviewed (auto-approved or staff-corrected) and has no missing
+    receipt outstanding can be posted as a real journal entry, one at a
+    time, the same way AP's approve-and-post and bank-recon's
+    post-to-gl work. Autopilot itself never calls this."""
+    key = _key(db, ctx, body.client_id, "write")
+    t = _owned_txn(db, key, transaction_id)
+
+    if t.journal_entry_id:
+        raise HTTPException(409, f"Already posted (journal_entry_id={t.journal_entry_id})")
+    if t.flag_for_review and not t.auto_approved:
+        has_staff_correction = any(c.staff_corrected for c in t.categories)
+        if not has_staff_correction:
+            raise HTTPException(422, "This transaction is still flagged for review and has not been approved.")
+    missing = (
+        db.query(MissingReceiptRow)
+        .filter(MissingReceiptRow.transaction_id == transaction_id, MissingReceiptRow.resolved.is_(False))
+        .first()
+    )
+    if missing:
+        raise HTTPException(422, "A receipt for this transaction is outstanding; resolve or attach it before posting.")
+    if not body.expense_account_code.strip() or not body.bank_account_code.strip():
+        raise HTTPException(400, "expense_account_code and bank_account_code are required")
+
+    from app.services.uae_journal_service import create_journal_entry
+
+    amt = abs(float(t.amount))
+    desc = t.description or t.vendor_name or "Bookkeeping Autopilot transaction"
+    expense_name = body.expense_account_name or t.category or body.expense_account_code
+    bank_name = body.bank_account_name or "Bank"
+    if (t.type or "").lower() == "credit":
+        # Money in (e.g. a refund) -- debit bank, credit the expense/category account.
+        lines = [
+            {"account_code": body.bank_account_code, "account_name": bank_name, "debit": amt, "credit": 0, "description": desc},
+            {"account_code": body.expense_account_code, "account_name": expense_name, "debit": 0, "credit": amt, "description": desc},
+        ]
+    else:
+        # Default: money out -- debit the expense/category account, credit bank.
+        lines = [
+            {"account_code": body.expense_account_code, "account_name": expense_name, "debit": amt, "credit": 0, "description": desc},
+            {"account_code": body.bank_account_code, "account_name": bank_name, "debit": 0, "credit": amt, "description": desc},
+        ]
+
+    je = create_journal_entry(
+        tenant_id=ctx.workspace_id,
+        entry_date=t.txn_date.date() if t.txn_date else datetime.utcnow().date(),
+        description=desc,
+        lines=lines,
+        reference=f"bookkeeping-tx-{t.id}",
+        source="bookkeeping_autopilot",
+        db=db,
+        auto_post=True,
+        commit=False,
+    )
+    t.journal_entry_id = je.id
+    t.posted_by = body.posted_by
+    t.posted_at = datetime.utcnow()
+    db.commit()
+    return {"transaction_id": t.id, "journal_entry_id": je.id, "posted": True}
 
 
 @router.post("/verify-receipt")
