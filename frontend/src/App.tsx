@@ -373,6 +373,7 @@ const BookkeepingMonthlyPage = safeLazy(() =>
 );
 const GetDemoPage = safeLazy(() => import('./pages/GetDemoPage'));
 const CommandCenter = safeLazy(() => import('./pages/CommandCenter'));
+const FinanceHub = safeLazy(() => import('./pages/FinanceHub'));
 const AgentStatus = safeLazy(() => import('./pages/AgentStatus'));
 const AuditIntelligencePage = safeLazy(() => import('./pages/audit/AuditIntelligencePage'));
 const AuditCommandCenterPage = safeLazy(() => import('./pages/audit/AuditCommandCenterPage'));
@@ -632,6 +633,7 @@ function App() {
                 <Route path="/unauthorized" element={<Unauthorized />} />
                 <Route path="/dashboard" element={<Dashboard />} />
                 <Route path="/command-center" element={<CommandCenter />} />
+                <Route path="/finance-hub" element={<FinanceHub />} />
                 <Route path="/agent-status" element={<AgentStatus />} />
                 <Route path="/audit" element={<AuditIntelligencePage />} />
                 <Route path="/audit/command-center" element={<AuditCommandCenterPage />} />
