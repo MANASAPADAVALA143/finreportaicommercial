@@ -103,6 +103,7 @@ from app.api.routes import (
     uae_accounting,
     uae_full_routes,
     uae_ar_routes,
+    uae_ap_extract_routes,
     uae_controls_routes,
     india_routes,
     india_excel_routes,
@@ -645,6 +646,7 @@ app.include_router(uae_accounting.router)
 app.include_router(uae_full_routes.router)
 app.include_router(uae_full_routes.fx_router)
 app.include_router(uae_ar_routes.router)
+app.include_router(uae_ap_extract_routes.router)
 app.include_router(ar_collections_router)
 app.include_router(uae_controls_routes.router)
 app.include_router(india_routes.router)
