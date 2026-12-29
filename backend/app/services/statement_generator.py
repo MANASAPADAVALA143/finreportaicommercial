@@ -376,6 +376,39 @@ def ensure_prior_tb_column(db: Session) -> None:
         logger.exception("Could not add trial_balances.prior_trial_balance_id")
 
 
+_COMPANY_ID_COL_READY = False
+
+
+def ensure_company_id_column(db: Session) -> None:
+    """Additive schema patch — company_id on trial_balances (Phase 5,
+    Financial Reporting Agent link). Same pattern as ensure_prior_tb_column;
+    the real path for a managed database is an Alembic migration."""
+    global _COMPANY_ID_COL_READY
+    if _COMPANY_ID_COL_READY:
+        return
+    from sqlalchemy import inspect, text
+
+    bind = db.get_bind()
+    try:
+        cols = {c["name"] for c in inspect(bind).get_columns("trial_balances")}
+        if "company_id" in cols:
+            _COMPANY_ID_COL_READY = True
+            return
+    except Exception:
+        pass
+    try:
+        dialect = getattr(bind.dialect, "name", "")
+        if dialect == "sqlite":
+            db.execute(text("ALTER TABLE trial_balances ADD COLUMN company_id VARCHAR(36)"))
+        else:
+            db.execute(text("ALTER TABLE trial_balances ADD COLUMN IF NOT EXISTS company_id VARCHAR(36)"))
+        db.commit()
+        _COMPANY_ID_COL_READY = True
+    except Exception:
+        db.rollback()
+        logger.exception("Could not add trial_balances.company_id")
+
+
 _REVISION_COLS_READY = False
 
 

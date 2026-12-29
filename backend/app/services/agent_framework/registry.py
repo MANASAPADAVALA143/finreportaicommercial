@@ -88,7 +88,7 @@ AGENTS: dict[str, AgentSpec] = {a.key: a for a in [
               "Checks the statements, explains period movements, compares budget with actual and finds mapping gaps.",
               "Check the latest month's statements and explain the main movements and variances.",
               ("get_data_coverage", "check_statements", "get_financial_statements", "compare_statement_periods", "compare_budget_to_actual",
-               *_LEDGER, "group_transactions", "check_recurrence")),
+               "get_ifrs_prepared_statements", *_LEDGER, "group_transactions", "check_recurrence")),
     AgentSpec("cfo_intelligence", "CFO Intelligence Agent", "Executive",
               "Combines the specialists' results into risks, an executive summary and prioritised actions.",
               "Summarise the company's financial position, the main risks and the actions that matter most this week.",

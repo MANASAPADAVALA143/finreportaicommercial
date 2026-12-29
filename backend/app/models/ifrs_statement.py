@@ -94,6 +94,13 @@ class TrialBalance(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     tenant_id = Column(String(64), nullable=False, index=True)
     company_name = Column(String(512), nullable=False)
+    # Phase 5 — optional link to the UAE company record (same String(36) id
+    # used by UAEBankAccount, UAEPurchaseInvoice, etc. and by the agent
+    # framework's LedgerScope.company_id) so a tool can find the IFRS-
+    # prepared statements for a given company, rather than only its live,
+    # not-yet-locked GL-derived figures. Nullable: most trial balances are
+    # uploaded by company_name alone and have no company_id to set.
+    company_id = Column(String(36), nullable=True, index=True)
     period_start = Column(Date, nullable=True)
     period_end = Column(Date, nullable=True)
     currency = Column(String(8), nullable=False, default="USD")

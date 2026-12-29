@@ -393,12 +393,17 @@ async def trial_balance_upload(
     # an earlier trial balance. Distinct from link_as_prior_for, which links
     # a different period's TB for comparative figures.
     revises_trial_balance_id: Optional[int] = Form(None),
+    # Phase 5 — optional link to a UAE company record (the same id the agent
+    # framework scopes by) so the Financial Reporting Agent can find this
+    # trial balance's prepared statements. Omit when there is no such link.
+    company_id: Optional[str] = Form(None),
     tenant_id: str = Depends(tenant_id_header),
     db: Session = Depends(get_db),
 ):
-    from app.services.statement_generator import ensure_prior_tb_column
+    from app.services.statement_generator import ensure_company_id_column, ensure_prior_tb_column
 
     ensure_prior_tb_column(db)
+    ensure_company_id_column(db)
     content = await file.read()
     try:
         from app.core.aws_config import upload_to_s3
@@ -454,6 +459,7 @@ async def trial_balance_upload(
     tb = TrialBalance(
         tenant_id=tenant_id,
         company_name=company_name,
+        company_id=company_id,
         period_start=_parse_d(period_start),
         period_end=_parse_d(period_end),
         currency=resolved_currency,
