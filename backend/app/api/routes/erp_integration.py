@@ -152,7 +152,7 @@ def _persist_trial_balance_from_df(
         dr = float(row.get("debit") or 0)
         cr = float(row.get("credit") or 0)
         net = dr - cr
-        grp = str(row.get("tally_group") or row.get("zoho_account_type") or "")
+        grp = str(row.get("tally_group") or row.get("zoho_account_type") or row.get("internal_gl_account_type") or "")
         acct = infer_account_type(dr, cr, grp or None)
         db.add(
             TrialBalanceLine(
@@ -361,6 +361,14 @@ class ZohoImportRequest(BaseModel):
     period_to: str
 
 
+class InternalGLImportRequest(BaseModel):
+    company_id: str
+    company_name: str
+    period_from: str
+    period_to: str
+    currency: str = "AED"
+
+
 @router.post("/zoho/connect")
 async def zoho_save_connection(
     body: ZohoConnectionRequest,
@@ -533,6 +541,112 @@ async def zoho_import_trial_balance(
         "ai_mappings_created": ai_created,
         "sync_log_id": log.id,
         "status": "success",
+        "revision_diff": revision_diff,
+    }
+
+
+@router.post("/internal-gl/import-tb")
+def internal_gl_import_trial_balance(
+    body: InternalGLImportRequest,
+    tenant_id: str = Depends(_tenant_id),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Connects FinReportAI's own posted General Ledger (AP, AR, bank
+    settlement and manual journal entries, all already posting into
+    uae_journal_entries/uae_journal_lines) into the same revision pipeline
+    Tally and Zoho use. Builds nothing new: the reconciled trial balance
+    itself comes from app.services.ai_cfo.trial_balance, already used by the
+    AI CFO command centre. company_name must be distinct from any Tally/Zoho
+    connection_name or manually-uploaded TB's company_name used for this
+    same tenant+period -- _persist_trial_balance_from_df links a revision
+    chain by exact (tenant_id, company_name, period_start, period_end), so a
+    distinct label here is what keeps the internal-GL trial balance from
+    being silently treated as a revision of a different source's TB for a
+    same-named company and period."""
+    from app.services.internal_gl_tb_service import (
+        InternalGLNotReconciledError,
+        build_internal_gl_trial_balance,
+        format_internal_gl_for_ifrs,
+    )
+    from app.services.revision_service import try_auto_generate_revision
+
+    p_from = _parse_date(body.period_from)
+    p_to = _parse_date(body.period_to)
+    company_name = f"{body.company_name} (Internal GL)"
+
+    log = TallySyncLog(
+        tenant_id=tenant_id,
+        connection_id=None,
+        sync_type=TallySyncType.trial_balance,
+        period_from=p_from,
+        period_to=p_to,
+        company_name=company_name,
+        rows_imported=0,
+        status=TallySyncStatus.started,
+    )
+    db.add(log)
+    db.commit()
+    db.refresh(log)
+
+    try:
+        tb_result = build_internal_gl_trial_balance(db, tenant_id, body.company_id, p_to, body.currency)
+        df = format_internal_gl_for_ifrs(tb_result)
+        tb, revision_diff = _persist_trial_balance_from_df(
+            db, tenant_id, company_name, p_from, p_to, body.currency, df, f"internal_gl_tb_{log.id}.json",
+        )
+        lines = (
+            db.query(TrialBalanceLine)
+            .filter(TrialBalanceLine.trial_balance_id == tb.id)
+            .order_by(TrialBalanceLine.id)
+            .all()
+        )
+        # Every row from this source is mapping_source="needs_ai" by design
+        # (see internal_gl_tb_service's module docstring) -- _apply_tally_prefill
+        # is still called for revision re-pulls, since it's also how an
+        # already-mapped account from a carried-forward prior internal-GL
+        # pull is recognised and skipped rather than re-added.
+        auto_mapped = _apply_tally_prefill(db, tenant_id, tb, lines, df)
+        needs_ai_count = int((df["mapping_source"] == "needs_ai").sum())
+        ai_created = apply_ai_mappings_only_missing(db, tenant_id, tb, lines)
+        tb = db.query(TrialBalance).filter(TrialBalance.id == tb.id).first()
+        if tb:
+            tb.status = TBStatus.mapped
+            db.commit()
+
+        if revision_diff is not None and not revision_diff["new_accounts"]:
+            try:
+                try_auto_generate_revision(tb.id, tenant_id, db, "Internal GL pull (AP/AR/JE posted ledger)")
+            except Exception:
+                logger.exception("Phase 4 revision auto-generate check failed for trial_balance_id=%s", tb.id)
+
+        log.rows_imported = len(df)
+        log.trial_balance_id = tb.id
+        log.status = TallySyncStatus.completed
+        log.completed_at = datetime.utcnow()
+        db.commit()
+    except InternalGLNotReconciledError as e:
+        log.status = TallySyncStatus.failed
+        log.error_message = str(e)[:4000]
+        log.completed_at = datetime.utcnow()
+        db.commit()
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except Exception as e:
+        logger.exception("Internal GL trial balance import failed")
+        log.status = TallySyncStatus.failed
+        log.error_message = str(e)[:4000]
+        log.completed_at = datetime.utcnow()
+        db.commit()
+        raise HTTPException(status_code=502, detail=str(e)) from e
+
+    return {
+        "trial_balance_id": tb.id,
+        "lines_count": len(df),
+        "auto_mapped": auto_mapped,
+        "needs_ai_count": needs_ai_count,
+        "ai_mappings_created": ai_created,
+        "sync_log_id": log.id,
+        "status": "success",
+        "reconciliation_passed": tb_result["reconciliation_passed"],
         "revision_diff": revision_diff,
     }
 
