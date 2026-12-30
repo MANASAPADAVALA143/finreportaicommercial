@@ -259,8 +259,10 @@ def save_ap_invoice(
 
     Bypasses the invoices RLS policy, which requires a live Supabase Auth
     session in the browser (auth.uid() -> company_members). RBAC auth here
-    (validate_workspace) already proves the caller belongs to this workspace,
-    so there is no security gap in skipping that second, browser-side check.
+    (validate_workspace) already proves the caller belongs to this workspace;
+    the service role has no RLS of its own, so this endpoint additionally
+    checks company_id actually belongs to that workspace below, rather than
+    trusting whatever the client sends.
     """
     if ctx.workspace_id != workspace_id:
         raise HTTPException(status_code=403, detail="Workspace mismatch")
@@ -276,6 +278,14 @@ def save_ap_invoice(
         sb = get_supabase()
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    company_check = (
+        sb.table("companies").select("id, workspace_id").eq("id", company_id).limit(1).execute()
+    )
+    if not company_check.data:
+        raise HTTPException(status_code=404, detail="Company not found")
+    if company_check.data[0].get("workspace_id") not in (None, workspace_id):
+        raise HTTPException(status_code=403, detail="Company does not belong to this workspace")
 
     if invoice_number:
         existing = (

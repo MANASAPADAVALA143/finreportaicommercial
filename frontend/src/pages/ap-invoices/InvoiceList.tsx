@@ -950,6 +950,29 @@ export function InvoiceList() {
         }
       }
 
+      // The banner company (activeCompanyId) can differ from the AP-workspace
+      // company that invoice saves actually resolve to (ensureApMembershipForUpload /
+      // getMyCompany), which made a just-saved invoice invisible here even though it
+      // saved fine. If the banner company has nothing, check the AP-resolved company
+      // before concluding there are no invoices.
+      if (invoiceList.length === 0 && activeCompanyId) {
+        try {
+          const apCompanyId = await resolveApSupabaseCompanyId(accessToken).catch(async () => {
+            const company = await getMyCompany();
+            return company?.id ?? null;
+          });
+          if (apCompanyId && apCompanyId !== companyId) {
+            const apInvoices = await listInvoicesViaApi(apCompanyId, 500);
+            if (apInvoices.length > 0) {
+              companyId = apCompanyId;
+              invoiceList = apInvoices;
+            }
+          }
+        } catch (apErr) {
+          console.warn('[AP] AP-company fallback lookup failed:', apErr);
+        }
+      }
+
       if (invoiceList.length === 0) {
         let q = supabase.from('invoices').select('*').order('created_at', { ascending: false });
         if (companyId) q = q.eq('company_id', companyId);
