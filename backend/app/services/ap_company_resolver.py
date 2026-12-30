@@ -169,9 +169,13 @@ def resolve_company_id_for_reporting(
     )
     target_name = (profile.company_name or "").strip().lower() if profile else None
 
-    # 3) An AP InvoiceFlow Supabase companies.id — read-only name lookup, and
-    #    only trusted when that Supabase row is itself scoped to this workspace
-    #    (or unlinked legacy data), never a bare, unauthenticated name match.
+    # 3) An AP InvoiceFlow Supabase companies.id — read-only name lookup. Its
+    #    own workspace_id column is informational only (AP InvoiceFlow grants
+    #    access via company_members, not that column, and it is not always
+    #    kept in sync with the backend workspace/tenant), so it is logged but
+    #    never used to reject: the real safeguard is below — the name must
+    #    still match exactly one ap_companies row already scoped to this
+    #    tenant, so a company outside this tenant can never be returned.
     if not profile:
         try:
             from app.core.supabase import get_supabase
@@ -181,13 +185,14 @@ def resolve_company_id_for_reporting(
             if res.data:
                 co = res.data[0]
                 if co.get("workspace_id") not in (None, tenant_id):
-                    raise HTTPException(
-                        status_code=403,
-                        detail=f"company_id '{cid}' belongs to a different workspace.",
+                    logger.info(
+                        "Reporting company_id=%s has Supabase workspace_id=%s, differs from "
+                        "tenant=%s; resolving by tenant-scoped name match only.",
+                        cid,
+                        co.get("workspace_id"),
+                        tenant_id,
                     )
                 target_name = (co.get("name") or "").strip().lower() or None
-        except HTTPException:
-            raise
         except Exception:
             logger.warning(
                 "Supabase company lookup failed while resolving reporting company_id=%s tenant=%s",

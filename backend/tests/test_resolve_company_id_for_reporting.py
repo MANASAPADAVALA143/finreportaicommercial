@@ -105,18 +105,22 @@ def test_supabase_ap_invoice_company_id_resolves_to_same_ap_company():
     db.commit.assert_not_called()
 
 
-def test_rejects_supabase_company_from_a_different_workspace():
+def test_mismatched_supabase_workspace_id_is_informational_not_blocking():
+    """companies.workspace_id is AP InvoiceFlow's own, not always kept in sync
+    with the backend tenant — it must not block a genuine resolution. The real
+    safeguard is that the name still has to match exactly one ap_companies
+    row already scoped to this tenant (see the ambiguous/unresolved tests)."""
     from app.services.ap_company_resolver import resolve_company_id_for_reporting
 
-    db = _db_for(ap_company_by_id=None, profile_by_id=None, ap_companies_by_name=[])
+    co = _ap_company("ap-co-1", "Garp Systems")
+    db = _db_for(ap_company_by_id=None, profile_by_id=None, ap_companies_by_name=[co])
     fake_sb = MagicMock()
     fake_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
-        {"id": "supabase-co-2", "name": "Someone Else Ltd", "workspace_id": "other-tenant"}
+        {"id": "supabase-co-2", "name": "Garp Systems", "workspace_id": "some-other-stale-value"}
     ]
     with patch("app.core.supabase.get_supabase", return_value=fake_sb):
-        with pytest.raises(HTTPException) as exc:
-            resolve_company_id_for_reporting(db, "tenant-1", "supabase-co-2")
-    assert exc.value.status_code == 403
+        out = resolve_company_id_for_reporting(db, "tenant-1", "supabase-co-2")
+    assert out == "ap-co-1"
 
 
 def test_unresolvable_company_id_rejected_not_defaulted():
