@@ -19,7 +19,7 @@ from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from sqlalchemy import case, func
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
 from app.models.fpa_master import FpaMasterRow
@@ -47,7 +47,12 @@ def _f(v: Any) -> float:
 def _load_accounts(db: Session, tenant_id: str, company_id: str | None) -> dict[str, dict]:
     q = db.query(UAEAccount).filter(UAEAccount.tenant_id == tenant_id, UAEAccount.is_active == True)  # noqa: E712
     if company_id:
-        q = q.filter(UAEAccount.company_id == company_id)
+        # A NULL company_id predates company-scoped CoA seeding (the default
+        # chart seeded at workspace creation, before any company profile
+        # existed) — it is this tenant's shared CoA, not "no company's", so
+        # it stays visible once a company filter is applied; an account
+        # already tagged to a specific company keeps that exact scope.
+        q = q.filter(or_(UAEAccount.company_id == company_id, UAEAccount.company_id.is_(None)))
     out: dict[str, dict] = {}
     for a in q.all():
         out.setdefault(a.code, {

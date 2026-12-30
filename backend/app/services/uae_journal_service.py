@@ -236,7 +236,10 @@ def get_trial_balance(tenant_id: str, period: str, db: Session, company_id: str 
 
     acct_q = db.query(UAEAccount).filter(UAEAccount.tenant_id == tenant_id, UAEAccount.is_active == True)
     if company_id:
-        acct_q = acct_q.filter(UAEAccount.company_id == company_id)
+        # NULL company_id predates company-scoped CoA seeding (default chart
+        # seeded at workspace creation, before any company profile existed):
+        # this tenant's shared CoA, still visible under a company filter.
+        acct_q = acct_q.filter(or_(UAEAccount.company_id == company_id, UAEAccount.company_id.is_(None)))
     acct_types = {a.code: (a.account_type or "").lower() for a in acct_q.all()}
 
     lines_out = list(accounts.values())
