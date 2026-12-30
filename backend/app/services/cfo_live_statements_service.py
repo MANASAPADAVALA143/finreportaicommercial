@@ -323,7 +323,10 @@ def build_live_financial_statements(
     period: str | None = None,
 ) -> dict[str, Any]:
     """Trial balance, P&L, balance sheet and cash flow from posted GL. period = YYYY-MM (default: now)."""
+    from app.services.ap_company_resolver import resolve_company_id_for_reporting
+
     period = period or date.today().strftime("%Y-%m")
+    company_id = resolve_company_id_for_reporting(db, tenant_id, company_id)
     accounts = _load_accounts(db, tenant_id, company_id)
     agg = _aggregate(db, tenant_id, company_id, period)
 
@@ -397,7 +400,10 @@ def build_budget_vs_actual(
 
     Returns per-line variance: actual, budget, variance, variance_pct, status.
     """
+    from app.services.ap_company_resolver import resolve_company_id_for_reporting
+
     period = period or date.today().strftime("%Y-%m")
+    company_id = resolve_company_id_for_reporting(db, tenant_id, company_id)
     year, month_str = period.split("-")
     month_idx = int(month_str) - 1  # 0-based Jan=0
 

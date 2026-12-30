@@ -211,6 +211,9 @@ def reverse_journal_entry(je_id: str, tenant_id: str, reversal_date: date, db: S
 
 def get_trial_balance(tenant_id: str, period: str, db: Session, company_id: str | None = None) -> dict:
     """Return trial balance for a period with debit/credit totals per account."""
+    from app.services.ap_company_resolver import resolve_company_id_for_reporting
+
+    company_id = resolve_company_id_for_reporting(db, tenant_id, company_id)
     q = (
         db.query(UAEJournalLine, UAEJournalEntry)
         .join(UAEJournalEntry, UAEJournalLine.journal_entry_id == UAEJournalEntry.id)

@@ -114,3 +114,107 @@ def list_ap_companies(db: Session, tenant_id: str) -> list[ApCompany]:
         .order_by(ApCompany.name)
         .all()
     )
+
+
+def resolve_company_id_for_reporting(
+    db: Session,
+    tenant_id: str,
+    company_id: str | None,
+) -> str | None:
+    """Read-only, tenant-scoped company_id resolution for financial reporting.
+
+    AP invoice saves, GL posting and financial reports have each grown their own
+    notion of "the company": AP InvoiceFlow's Supabase ``companies.id``, Company
+    Setup's ``uae_company_profiles.id`` (what the UI calls "active company"), and
+    ``ap_companies.id`` (what GL/CoA rows are actually keyed by). Posting already
+    reconciles these via name-matching (see ``_resolve_company_id_for_je`` in
+    ap_invoice_post_service.py); reporting did not, so a report filtered by the
+    "wrong" id came back looking empty rather than erroring.
+
+    Unlike that posting-side resolver, this is read-only (never creates/updates
+    an ap_companies row) and never silently substitutes a different company:
+    an id that cannot be tied to this tenant/workspace is rejected outright,
+    and a name match is only trusted when it is unique within the tenant.
+
+    Returns:
+      - None, unchanged, when company_id is omitted (caller reports tenant-wide).
+      - The resolved ap_companies.id otherwise — either company_id itself, once
+        confirmed to belong to this tenant (as an ap_companies row, a
+        uae_company_profiles row, or an AP InvoiceFlow Supabase company row),
+        or the ap_companies.id its name uniquely maps to.
+
+    Raises:
+      HTTPException 403 if company_id cannot be tied to this tenant at all.
+      HTTPException 422 if its name matches more than one ap_companies row —
+      ambiguous, so reporting fails explicitly instead of risking the wrong
+      company's balances.
+    """
+    cid = (company_id or "").strip()
+    if not cid or cid.lower() in _INVALID_COMPANY_IDS:
+        return None
+
+    # 1) Already an ap_companies.id for this tenant — authoritative, done.
+    row = db.query(ApCompany).filter(ApCompany.id == cid, ApCompany.tenant_id == tenant_id).first()
+    if row:
+        return row.id
+
+    from app.models.company_setup import UaeCompanyProfile
+
+    # 2) A uae_company_profiles.id (Company Setup / "active company") for this
+    #    tenant/workspace — an authoritative, tenant-scoped relationship.
+    profile = (
+        db.query(UaeCompanyProfile)
+        .filter(UaeCompanyProfile.id == cid, UaeCompanyProfile.workspace_id == tenant_id)
+        .first()
+    )
+    target_name = (profile.company_name or "").strip().lower() if profile else None
+
+    # 3) An AP InvoiceFlow Supabase companies.id — read-only name lookup, and
+    #    only trusted when that Supabase row is itself scoped to this workspace
+    #    (or unlinked legacy data), never a bare, unauthenticated name match.
+    if not profile:
+        try:
+            from app.core.supabase import get_supabase
+
+            sb = get_supabase()
+            res = sb.table("companies").select("id, name, workspace_id").eq("id", cid).limit(1).execute()
+            if res.data:
+                co = res.data[0]
+                if co.get("workspace_id") not in (None, tenant_id):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"company_id '{cid}' belongs to a different workspace.",
+                    )
+                target_name = (co.get("name") or "").strip().lower() or None
+        except HTTPException:
+            raise
+        except Exception:
+            logger.warning(
+                "Supabase company lookup failed while resolving reporting company_id=%s tenant=%s",
+                cid,
+                tenant_id,
+                exc_info=True,
+            )
+
+    if not target_name:
+        raise HTTPException(
+            status_code=403,
+            detail=f"company_id '{cid}' is not recognised for this workspace.",
+        )
+
+    matches = [r for r in list_ap_companies(db, tenant_id) if (r.name or "").strip().lower() == target_name]
+    if len(matches) == 1:
+        return matches[0].id
+    if len(matches) > 1:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Company name for '{cid}' matches {len(matches)} AP companies in this "
+                "workspace — cannot resolve unambiguously for reporting."
+            ),
+        )
+
+    # A confirmed, in-tenant company (profile or Supabase row) with no
+    # ap_companies/GL row yet: a real company with no activity, not a failure.
+    # Report its legitimate zero balances under its own id.
+    return cid
