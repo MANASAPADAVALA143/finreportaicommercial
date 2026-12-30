@@ -512,8 +512,10 @@ export async function seedDemoGstInvoices(): Promise<{ seeded: number; message: 
     };
   });
 
-  const { error } = await supabase.from('invoices').insert(rows);
-  if (error) throw error;
+  const { saveApInvoiceViaBackend } = await import('./workspaceCompanySync');
+  for (const row of rows) {
+    await saveApInvoiceViaBackend(row, [], getStoredAccessToken());
+  }
 
   logAction('invoice.created', 'invoices', null, getInvoiceflowWorkEmail(), { seeded_gst_demo: true, count: rows.length });
   return { seeded: rows.length, message: `Seeded ${rows.length} GST demo invoices` };

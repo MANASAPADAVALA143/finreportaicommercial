@@ -64,7 +64,7 @@ import { displayDate } from '@/utils/dateUtils';
 import { useCompanySettings } from '@/hooks/useCompanySettings';
 import { useAuth } from '@/context/AuthContext';
 import { useCompany } from '@/context/CompanyContext';
-import { resolveApSupabaseCompanyId, ensureApMembershipForUpload } from '@/lib/ap-invoice/workspaceCompanySync';
+import { resolveApSupabaseCompanyId, ensureApMembershipForUpload, saveApInvoiceViaBackend } from '@/lib/ap-invoice/workspaceCompanySync';
 import { getStoredAccessToken } from '@/utils/authToken';
 import { getStoredWorkspaceId } from '@/services/workspaceService';
 import { useErpSettings, toTallySettings } from '@/hooks/useErpSettings';
@@ -1224,8 +1224,7 @@ export function InvoiceList() {
         file_url: await storeInvoiceFile(capturedFile, company?.id, 'camera'),
         updated_at: new Date().toISOString(),
       };
-      const { error } = await supabase.from('invoices').insert(row);
-      if (error) throw error;
+      await saveApInvoiceViaBackend(row, [], getStoredAccessToken() || accessToken);
       toast({ title: 'Invoice saved', description: values.invoice_number });
       setPreviewOpen(false);
       setPreviewNorm(null);
