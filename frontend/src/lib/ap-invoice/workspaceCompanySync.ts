@@ -4,7 +4,7 @@
  */
 import { getStoredWorkspaceId, workspaceHeaders, type Workspace } from '../../services/workspaceService';
 import { backendOrigin } from '../../utils/backendOrigin';
-import { supabase } from './supabase';
+import { supabase, syncActiveCompanyIdToJwt } from '../supabase';
 import type { Company } from './companyService';
 import { clearCompanyCache } from './companyService';
 
@@ -168,10 +168,7 @@ async function syncViaBackend(
     // Align JWT active_company_id so get_effective_company_id() matches inserts
     if (supabaseUserId) {
       try {
-        await supabase.auth.updateUser({
-          data: { active_company_id: body.company.id },
-        });
-        await supabase.auth.refreshSession();
+        await syncActiveCompanyIdToJwt(body.company.id);
       } catch (e) {
         console.warn('[AP] could not set active_company_id metadata:', e);
       }

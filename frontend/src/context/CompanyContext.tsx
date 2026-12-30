@@ -113,12 +113,14 @@ export function CompanyProvider({ children }: { children: React.ReactNode }) {
     } else {
       localStorage.removeItem('active_company_name');
     }
-    // Align Supabase JWT so get_effective_company_id() matches PO/GRN inserts
+    // Align Supabase JWT so get_effective_company_id() matches PO/GRN inserts.
+    // Shared with workspaceCompanySync's own sync so the two never race each
+    // other's refreshSession() call (Supabase's refresh-token rotation treats
+    // the loser's token as reused and can invalidate the whole session).
     void (async () => {
       try {
-        const { supabase } = await import('../lib/ap-invoice/supabase');
-        await supabase.auth.updateUser({ data: { active_company_id: id } });
-        await supabase.auth.refreshSession();
+        const { syncActiveCompanyIdToJwt } = await import('../lib/supabase');
+        await syncActiveCompanyIdToJwt(id);
       } catch (e) {
         console.warn('[CompanyContext] could not sync active_company_id to JWT:', e);
       }

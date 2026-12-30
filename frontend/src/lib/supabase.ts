@@ -20,3 +20,34 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
     detectSessionInUrl: true,
   },
 });
+
+let _activeCompanyJwtSyncInFlight: Promise<void> | null = null;
+let _activeCompanyJwtSyncedId: string | null = null;
+
+/**
+ * Stamp active_company_id into the Supabase JWT (so get_effective_company_id()
+ * matches RLS-protected inserts), then rotate the session so the new claim is
+ * live. CompanyContext and workspaceCompanySync both need this; calling
+ * supabase.auth.refreshSession() from two places at once races against
+ * Supabase's refresh-token rotation -- the loser's refresh token is already
+ * consumed, which gets reported as reuse and can invalidate the whole
+ * session. Route every caller through here so only one refresh is in flight,
+ * and skip it entirely once the JWT already carries this company id.
+ */
+export async function syncActiveCompanyIdToJwt(companyId: string): Promise<void> {
+  if (_activeCompanyJwtSyncedId === companyId) return;
+  if (_activeCompanyJwtSyncInFlight) {
+    await _activeCompanyJwtSyncInFlight;
+    if (_activeCompanyJwtSyncedId === companyId) return;
+  }
+  _activeCompanyJwtSyncInFlight = (async () => {
+    try {
+      await supabase.auth.updateUser({ data: { active_company_id: companyId } });
+      await supabase.auth.refreshSession();
+      _activeCompanyJwtSyncedId = companyId;
+    } finally {
+      _activeCompanyJwtSyncInFlight = null;
+    }
+  })();
+  await _activeCompanyJwtSyncInFlight;
+}
