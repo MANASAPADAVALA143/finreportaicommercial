@@ -276,6 +276,9 @@ def build_working_capital(
       forecast_13w    — 13-week cash forecast
       data_quality    — flags on data freshness and coverage
     """
+    from app.services.ap_company_resolver import resolve_company_id_for_reporting
+
+    company_id = resolve_company_id_for_reporting(db, tenant_id, company_id)
     ap = _ap_outstanding(db, tenant_id=tenant_id, company_id=company_id)
     ar = _ar_outstanding(db, tenant_id=tenant_id, company_id=company_id)
     gl_cash = _bank_cash_gl(db, tenant_id=tenant_id, company_id=company_id)
