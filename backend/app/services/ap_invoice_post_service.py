@@ -703,6 +703,7 @@ def post_invoice_to_gl_and_tax(
     )
 
     purchase_invoice_id = None
+    purchase_invoice_error: str | None = None
     try:
         import uuid as _uuid
         from datetime import date as _date
@@ -781,8 +782,9 @@ def post_invoice_to_gl_and_tax(
             )
             db.commit()
             purchase_invoice_id = pi.id
-    except Exception:
+    except Exception as exc:
         logger.exception("Failed to persist AP purchase invoice for %s", body.invoice_number)
+        purchase_invoice_error = str(exc)
         db.rollback()
 
     period = post_date[:7] if post_date and len(post_date) >= 7 else date.today().strftime("%Y-%m")
@@ -896,6 +898,8 @@ def post_invoice_to_gl_and_tax(
                 "je_reference": je_ref or None,
                 "je_posted": je_posted,
                 "gl_error": gl_error,
+                "subledger_posted": purchase_invoice_id is not None,
+                "purchase_invoice_error": purchase_invoice_error,
             },
         )
         if je_posted:
@@ -987,6 +991,8 @@ def post_invoice_to_gl_and_tax(
             "je_lines": je_lines,
             "workspace_id": ws_id,
             "purchase_invoice_id": purchase_invoice_id,
+            "subledger_posted": purchase_invoice_id is not None,
+            "purchase_invoice_error": purchase_invoice_error,
             "vat_return_entry_id": vat_entry_id,
             "period_id": period_row.id if period_row else None,
             "error": gl_error or "journal_entry_not_created",
@@ -995,6 +1001,14 @@ def post_invoice_to_gl_and_tax(
                 f"{gl_error or 'Journal entry create failed.'}"
             ),
         }
+
+    subledger_posted = purchase_invoice_id is not None
+    message = f"Invoice {body.invoice_number} approved. JE {je_ref} posted to UAE GL."
+    if not subledger_posted:
+        message += (
+            f" WARNING: AP subledger record was NOT created ({purchase_invoice_error or 'unknown error'})"
+            " — Working Capital/AP aging will not reflect this invoice until reconciled."
+        )
 
     return {
         "ok": True,
@@ -1011,9 +1025,11 @@ def post_invoice_to_gl_and_tax(
         "je_lines": je_lines,
         "workspace_id": ws_id,
         "purchase_invoice_id": purchase_invoice_id,
+        "subledger_posted": subledger_posted,
+        "purchase_invoice_error": purchase_invoice_error,
         "vat_return_entry_id": vat_entry_id,
         "period_id": period_row.id if period_row else None,
-        "message": f"Invoice {body.invoice_number} approved. JE {je_ref} posted to UAE GL.",
+        "message": message,
     }
 
 
