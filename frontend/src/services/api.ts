@@ -1,5 +1,5 @@
 import axios, { AxiosInstance, AxiosError } from 'axios';
-import { clearAllAuthStorage } from '../utils/authToken';
+import { clearRbacAuthStorage } from '../utils/authToken';
 import { addApiAuth } from '../utils/apiAuth';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
@@ -34,9 +34,11 @@ class ApiClient {
       (response) => response,
       async (error: AxiosError) => {
         if (error.response?.status === 401) {
-          // Handle unauthorized - redirect to login
+          // Handle unauthorized - redirect to login. This is this RBAC client's own 401, so
+          // only clear the RBAC session: the separate Supabase Auth session (needed for
+          // RLS-protected direct writes elsewhere in the app) is unrelated and must survive.
           localStorage.removeItem('refresh_token');
-          clearAllAuthStorage();
+          clearRbacAuthStorage();
           if (window.location.pathname !== '/login') window.location.href = '/login';
         }
         return Promise.reject(error);

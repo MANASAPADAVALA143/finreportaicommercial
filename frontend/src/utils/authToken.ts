@@ -45,8 +45,14 @@ export function getStoredAccessToken(): string | null {
 
 const REFRESH_KEY = 'finreport_refresh_token';
 
-/** Wipe all client-side auth state (RBAC + Supabase). */
-export function clearAllAuthStorage(): void {
+/**
+ * Wipe only the RBAC backend's own session state. Does NOT touch the
+ * separate Supabase Auth session (sb-*-auth-token): that session is needed
+ * for direct-to-database RLS checks and must survive an RBAC token refresh
+ * failure or a 401 from an unrelated RBAC API call — it is only cleared on
+ * an explicit user logout, via clearAllAuthStorage below.
+ */
+export function clearRbacAuthStorage(): void {
   memoryAccessToken = null;
   if (typeof sessionStorage !== 'undefined') {
     sessionStorage.removeItem(REFRESH_KEY);
@@ -59,6 +65,12 @@ export function clearAllAuthStorage(): void {
   localStorage.removeItem('accessToken');
   localStorage.removeItem('access_token');
   localStorage.removeItem('finreportai_market_user_set');
+}
+
+/** Wipe all client-side auth state (RBAC + Supabase). Use only on explicit logout. */
+export function clearAllAuthStorage(): void {
+  clearRbacAuthStorage();
+  if (typeof localStorage === 'undefined') return;
   for (const key of Object.keys(localStorage)) {
     if (key.startsWith('sb-') && key.endsWith('-auth-token')) {
       localStorage.removeItem(key);

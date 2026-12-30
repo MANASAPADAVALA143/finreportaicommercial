@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 import { backendOrigin, formatApiNetworkError, isBackendConfigured } from '../utils/backendOrigin';
-import { clearAllAuthStorage, setMemoryAccessToken } from '../utils/authToken';
+import { clearAllAuthStorage, clearRbacAuthStorage, setMemoryAccessToken } from '../utils/authToken';
 import {
   loginRedirectFor,
   normalizeProductRole,
@@ -133,8 +133,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           scheduleRefresh(j.access_token);
         }
       } catch {
-        // Must also drop the persisted token/user, or /login restores them and redirects back.
-        clearAllAuthStorage();
+        // Must also drop the persisted RBAC token/user, or /login restores them and redirects
+        // back. Leave the separate Supabase Auth session alone -- an RBAC refresh failure here
+        // is unrelated to it, and wiping it would break pending RLS-protected direct writes.
+        clearRbacAuthStorage();
         setAccessToken(null);
         setUser(null);
         window.location.href = '/login';
