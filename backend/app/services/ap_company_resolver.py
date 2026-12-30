@@ -207,7 +207,8 @@ def resolve_company_id_for_reporting(
             detail=f"company_id '{cid}' is not recognised for this workspace.",
         )
 
-    matches = [r for r in list_ap_companies(db, tenant_id) if (r.name or "").strip().lower() == target_name]
+    tenant_companies = list_ap_companies(db, tenant_id)
+    matches = [r for r in tenant_companies if (r.name or "").strip().lower() == target_name]
     if len(matches) == 1:
         return matches[0].id
     if len(matches) > 1:
@@ -218,6 +219,13 @@ def resolve_company_id_for_reporting(
                 "workspace — cannot resolve unambiguously for reporting."
             ),
         )
+
+    # No name match, but this tenant has exactly one ap_companies row: the
+    # same authoritative shortcut the posting-side resolver already takes
+    # (there is only one company this id could possibly mean), not a guess
+    # among several.
+    if len(tenant_companies) == 1:
+        return tenant_companies[0].id
 
     # A confirmed, in-tenant company (profile or Supabase row) with no
     # ap_companies/GL row yet: a real company with no activity, not a failure.

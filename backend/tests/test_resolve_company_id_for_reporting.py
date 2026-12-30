@@ -151,6 +151,26 @@ def test_duplicate_company_name_is_ambiguous_not_guessed():
     assert exc.value.status_code == 422
 
 
+def test_sole_tenant_company_used_when_name_does_not_match():
+    """Mirrors the posting-side resolver's own shortcut: when a tenant has
+    exactly one ap_companies row, a recognised-but-differently-named company
+    id (e.g. the AP invoice's Supabase company, named differently from the
+    Company Setup profile) still resolves to it — there is no other company
+    it could mean, so this is not a guess."""
+    from app.services.ap_company_resolver import resolve_company_id_for_reporting
+
+    sole = _ap_company("ap-co-1", "FinReportAI Synthetic Verify Co (TEST)")
+    db = _db_for(ap_company_by_id=None, profile_by_id=None, ap_companies_by_name=[sole])
+
+    fake_sb = MagicMock()
+    fake_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
+        {"id": "supabase-co-9", "name": "Tata Consultancy Services Ltd", "workspace_id": None}
+    ]
+    with patch("app.core.supabase.get_supabase", return_value=fake_sb):
+        out = resolve_company_id_for_reporting(db, "tenant-1", "supabase-co-9")
+    assert out == "ap-co-1"
+
+
 def test_authorised_company_with_no_gl_activity_still_resolves():
     """A real, in-tenant company with no ap_companies row yet (no postings)
     must resolve to *something* so the caller renders legitimate zeros,
