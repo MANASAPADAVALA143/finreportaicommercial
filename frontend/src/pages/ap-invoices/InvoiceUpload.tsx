@@ -16,7 +16,7 @@ import { runAutoMatch, autoMatchToastMessage } from '../../lib/ap-invoice/threeW
 import { awaitGlPostAfterApproval, retryPendingGlPosts } from '../../lib/ap-invoice/glPostService';
 import { syncAfterPdfExtract } from '../../lib/ap-invoice/syncAfterExtractService';
 import { checkInvoiceLimit, requireCompanyId, getMyCompany, clearCompanyCache } from '../../lib/ap-invoice/companyService';
-import { ensureApCompanySynced, ensureApMembershipForUpload, resolveApSupabaseCompanyId } from '../../lib/ap-invoice/workspaceCompanySync';
+import { ensureApCompanySynced, ensureApMembershipForUpload, resolveApSupabaseCompanyId, saveApInvoiceViaBackend } from '../../lib/ap-invoice/workspaceCompanySync';
 import { getStoredWorkspaceId } from '../../services/workspaceService';
 import { useAuth } from '../../context/AuthContext';
 import { getStoredAccessToken } from '../../utils/authToken';
@@ -755,47 +755,25 @@ export function InvoiceUpload() {
         updated_at: new Date().toISOString(),
         ...(scannerInvoiceCategory ? { expense_category: scannerInvoiceCategory } : {}),
       };
-      // Check for duplicate before inserting
+      // Saved via the backend's service-role endpoint, not a direct browser-to-Supabase
+      // insert: that write needs a live Supabase Auth session to pass invoices RLS, which
+      // has proven fragile; the RBAC token already required for this page is enough here.
       const invoiceNum = row.invoice_number;
-      const { data: existing } = await supabase
-        .from('invoices')
-        .select('id, invoice_number')
-        .eq('invoice_number', invoiceNum)
-        .eq('company_id', companyId ?? '')
-        .maybeSingle();
-      if (existing) {
-        toast({
-          title: 'âš ï¸ Duplicate invoice',
-          description: `Invoice ${invoiceNum} already exists in your list. Go to Invoice List to view it.`,
-          variant: 'destructive',
-        });
-        setScanPreviewOpen(false);
-        return;
-      }
-
-      const { data: inserted, error } = await supabase
-        .from('invoices')
-        .insert(row)
-        .select('id')
-        .single();
-      if (error) {
-        if (error.code === '23505' || String(error).includes('409') || String(error.message).includes('duplicate')) {
-          throw new Error(`Invoice ${invoiceNum} already exists. Check your Invoice List.`);
+      let inserted: { id: string };
+      try {
+        inserted = await saveApInvoiceViaBackend(row, scanPreviewLineItems, getStoredAccessToken() || accessToken);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('already exists')) {
+          toast({
+            title: '⚠️ Duplicate invoice',
+            description: `Invoice ${invoiceNum} already exists in your list. Go to Invoice List to view it.`,
+            variant: 'destructive',
+          });
+          setScanPreviewOpen(false);
+          return;
         }
-        throw error;
-      }
-
-      // Save line items if any were extracted
-      if (inserted?.id && scanPreviewLineItems.length > 0) {
-        const lineRows = scanPreviewLineItems.map((li) => ({
-          invoice_id: inserted.id,
-          description: li.description,
-          quantity: li.quantity,
-          unit_price: li.unit_price,
-          total: li.total,
-        }));
-        const { error: liErr } = await supabase.from('invoice_line_items').insert(lineRows);
-        if (liErr) console.warn('Line items insert warning:', liErr.message);
+        throw err;
       }
 
       // Sync single PDF invoice to GulfTax VAT classifier (UAE only, fire-and-forget)

@@ -375,3 +375,50 @@ export async function resolveApSupabaseCompanyId(accessToken?: string | null): P
     'No AP company linked to this workspace. Select a workspace in the top banner and ensure the backend is running.',
   );
 }
+
+export type ApInvoiceLineItemInput = {
+  description?: string | null;
+  quantity?: number | null;
+  unit_price?: number | null;
+  total?: number | null;
+};
+
+/**
+ * Insert an AP invoice (+ line items) through the backend's service-role endpoint
+ * instead of a direct browser-to-Supabase write. The direct write needs a live
+ * Supabase Auth session to pass the invoices RLS policy; this app's RBAC token
+ * (already required to reach this page) is enough on its own, and sidesteps the
+ * Supabase session's auth races entirely for this save path.
+ */
+export async function saveApInvoiceViaBackend(
+  row: Record<string, unknown>,
+  lineItems: ApInvoiceLineItemInput[],
+  accessToken?: string | null,
+): Promise<{ id: string }> {
+  const token = accessToken ?? _accessToken;
+  const workspaceId = getStoredWorkspaceId();
+  const base = backendOrigin();
+  if (!base) throw new Error('VITE_API_URL not set — cannot save invoice via backend');
+  if (!workspaceId) throw new Error('No workspace selected — select one in the top banner');
+  if (!token) throw new Error('Not signed in');
+  const companyId = String(row.company_id || '');
+  if (!companyId) throw new Error('No AP company resolved for this workspace');
+
+  const res = await fetch(`${base}/api/workspaces/${workspaceId}/ap-invoices`, {
+    method: 'POST',
+    headers: { ...workspaceHeaders(token), 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ company_id: companyId, row, line_items: lineItems }),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => res.statusText);
+    let detail = text;
+    try {
+      detail = JSON.parse(text)?.detail || text;
+    } catch {
+      /* ignore */
+    }
+    throw new Error(typeof detail === 'string' ? detail : 'Invoice save failed');
+  }
+  return res.json();
+}

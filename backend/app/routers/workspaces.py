@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -9,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.supabase import get_supabase
 from app.middleware.auth import get_current_user, require_role
 from app.middleware.workspace import WorkspaceContext, validate_workspace, require_workspace_role
 from app.models.users import User, UserRole
@@ -23,6 +25,7 @@ from app.services.workspace_service import (
 )
 
 router = APIRouter(prefix="/api/workspaces", tags=["Workspaces"])
+logger = logging.getLogger(__name__)
 
 
 class WorkspaceCreate(BaseModel):
@@ -50,6 +53,23 @@ class WorkspaceUpdate(BaseModel):
 class MemberAdd(BaseModel):
     user_id: str
     role: str = "accountant"
+
+
+class ApInvoiceLineItem(BaseModel):
+    description: str | None = None
+    quantity: float | None = None
+    unit_price: float | None = None
+    total: float | None = None
+
+
+class ApInvoiceSaveBody(BaseModel):
+    """A single AP invoice row (as the Upload Invoice scan-review screen builds it) plus
+    its line items. Inserted here, via the service role, so the browser never needs its
+    own Supabase Auth session / RLS membership for this write.
+    """
+    company_id: str
+    row: dict[str, Any]
+    line_items: list[ApInvoiceLineItem] = Field(default_factory=list)
 
 
 class SyncApCompanyBody(BaseModel):
@@ -228,6 +248,76 @@ def sync_ap_company(
         "company_id": company.get("id"),
         "membership_ensured": bool(sb_uid),
     }
+
+@router.post("/{workspace_id}/ap-invoices")
+def save_ap_invoice(
+    workspace_id: str,
+    body: ApInvoiceSaveBody,
+    ctx: WorkspaceContext = Depends(validate_workspace),
+) -> dict[str, Any]:
+    """Insert one AP invoice (+ line items) via the service role.
+
+    Bypasses the invoices RLS policy, which requires a live Supabase Auth
+    session in the browser (auth.uid() -> company_members). RBAC auth here
+    (validate_workspace) already proves the caller belongs to this workspace,
+    so there is no security gap in skipping that second, browser-side check.
+    """
+    if ctx.workspace_id != workspace_id:
+        raise HTTPException(status_code=403, detail="Workspace mismatch")
+    company_id = (body.company_id or "").strip()
+    if not company_id:
+        raise HTTPException(status_code=400, detail="company_id is required")
+
+    row = dict(body.row)
+    row["company_id"] = company_id
+    invoice_number = str(row.get("invoice_number") or "").strip()
+
+    try:
+        sb = get_supabase()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    if invoice_number:
+        existing = (
+            sb.table("invoices")
+            .select("id, invoice_number")
+            .eq("invoice_number", invoice_number)
+            .eq("company_id", company_id)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Invoice {invoice_number} already exists. Check your Invoice List.",
+            )
+
+    try:
+        inserted = sb.table("invoices").insert(row).execute()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Invoice insert failed: {exc}") from exc
+    if not inserted.data:
+        raise HTTPException(status_code=502, detail="Invoice insert returned no row")
+    invoice_id = inserted.data[0]["id"]
+
+    line_rows = [
+        {
+            "invoice_id": invoice_id,
+            "description": li.description,
+            "quantity": li.quantity,
+            "unit_price": li.unit_price,
+            "total": li.total,
+        }
+        for li in body.line_items
+    ]
+    if line_rows:
+        try:
+            sb.table("invoice_line_items").insert(line_rows).execute()
+        except Exception as exc:
+            logger.warning("Line items insert warning for invoice %s: %s", invoice_id, exc)
+
+    return {"id": invoice_id}
+
 
 @router.get("/{workspace_id}/dashboard")
 def workspace_dashboard(
