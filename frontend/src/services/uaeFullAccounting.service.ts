@@ -268,6 +268,33 @@ export const createInvoice = (body: {
 export const postInvoice = (invId: string) =>
   post<{ id: string; status: string; je_id: string }>(`/invoices/${invId}/post`);
 
+// ── Vendors & AP (purchase invoices) ──────────────────────────────────────
+
+export interface Vendor {
+  id: string; name: string; trn?: string; email?: string; emirate?: string;
+}
+
+export interface PurchaseInvoice {
+  id: string; invoice_number: string; vendor_id: string;
+  invoice_date: string; total_amount: number; outstanding: number; status: string;
+}
+
+export const listVendors = () => get<{ vendors: Vendor[]; count: number }>('/vendors');
+export const createVendor = (body: {
+  name: string; trn?: string; email?: string; phone?: string;
+  address?: string; emirate?: string; payment_terms?: number;
+}) => post<{ id: string }>('/vendors', body);
+
+export const listPurchaseInvoices = () =>
+  get<{ invoices: PurchaseInvoice[]; count: number }>('/purchase-invoices');
+export const createPurchaseInvoice = (body: {
+  invoice_number: string; vendor_id: string; invoice_date: string; due_date: string;
+  subtotal: number; vat_amount: number; total_amount: number;
+  description?: string; vat_treatment?: string;
+}) => post<{ id: string; invoice_number: string; workspace_id: string }>('/purchase-invoices', body);
+export const postPurchaseInvoice = (invId: string) =>
+  post<{ id: string; status: string; je_id: string }>(`/purchase-invoices/${invId}/post`);
+
 /**
  * Canonical AR approve-and-post — routes through /api/uae/ar/approve-and-post
  * (same path as AR Suite) rather than the legacy /full/invoices/{id}/post alias.
@@ -312,6 +339,80 @@ export const getARaging = (asOf?: string) =>
   get<{ as_of: string; buckets: Record<string, number>; invoices: unknown[] }>(
     '/ar-aging', asOf ? { as_of: asOf } : undefined
   );
+
+// ── Credit Notes (AR Suite — /api/uae/ar) ─────────────────────────────────
+
+export interface CreditNote {
+  id: string; credit_note_number: string; parent_invoice_id: string;
+  invoice_number: string | null; customer_id: string; customer_name: string;
+  amount: number; reason: string | null; status: string;
+  issued_date: string | null; created_at: string | null;
+}
+
+function arBase(): string {
+  const origin = backendOrigin();
+  return origin ? `${origin}/api/uae/ar` : '/api/uae/ar';
+}
+
+async function arPost<T>(path: string, body: Record<string, unknown>): Promise<T> {
+  const res = await fetch(`${arBase()}${path}`, {
+    method: 'POST', headers: hdrs(), credentials: 'include',
+    body: JSON.stringify({ workspace_id: getActiveWorkspaceId(), ...body }),
+  });
+  if (!res.ok) {
+    let detail = res.statusText;
+    try {
+      const err = await res.json();
+      detail = typeof err.detail === 'string' ? err.detail
+        : err.detail?.message || err.detail?.error || JSON.stringify(err.detail ?? err);
+    } catch { detail = await res.text(); }
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
+export async function listCreditNotes(params?: { parent_invoice_id?: string }): Promise<{ credit_notes: CreditNote[]; count: number }> {
+  const q = new URLSearchParams({ workspace_id: getActiveWorkspaceId() ?? '', ...(params ?? {}) }).toString();
+  const res = await fetch(`${arBase()}/credit-notes?${q}`, { headers: hdrs(), credentials: 'include' });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+export const issueCreditNote = (invoiceId: string, body: { amount: number; reason?: string; issued_date?: string }) =>
+  arPost<{ ok: boolean; credit_note: CreditNote; outstanding_after: number; invoice_status: string; je_id: string }>(
+    `/${invoiceId}/credit-note`, body
+  );
+
+export const voidCreditNote = (creditNoteId: string) =>
+  arPost<{ ok: boolean }>(`/credit-notes/${creditNoteId}/void`, {});
+
+// ── Cash Application — customer receipts (AR Suite — /api/uae/ar) ────────
+
+export const postReceipt = (body: {
+  customer_id: string; amount: number; payment_date: string;
+  bank_account_code?: string; reference?: string;
+}) => arPost<{ ok: boolean; receipt_je_id: string; unallocated_amount: number }>('/receipts', {
+  company_id: '', ...body,
+});
+
+export const applyCash = (body: {
+  receipt_je_id: string; allocation_date: string;
+  allocations: { invoice_id: string; amount: number; notes?: string }[];
+}) => arPost<{ ok: boolean; results: unknown[] }>('/apply-cash', { company_id: '', ...body });
+
+export async function receiveCustomerPayment(body: {
+  customer_id: string; invoice_id: string; amount: number; payment_date: string;
+  bank_account_code?: string; reference?: string;
+}) {
+  const receipt = await postReceipt({
+    customer_id: body.customer_id, amount: body.amount, payment_date: body.payment_date,
+    bank_account_code: body.bank_account_code, reference: body.reference,
+  });
+  return applyCash({
+    receipt_je_id: receipt.receipt_je_id, allocation_date: body.payment_date,
+    allocations: [{ invoice_id: body.invoice_id, amount: body.amount }],
+  });
+}
 
 // ── Bank Reconciliation ───────────────────────────────────────────────────
 
