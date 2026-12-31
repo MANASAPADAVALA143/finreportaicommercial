@@ -135,7 +135,7 @@ def test_g09_unposted_journals_are_ignored(db, sc):
 
 def test_g10_company_and_tenant_isolation(db, sc):
     seed_ledger(db, sc)
-    other = new_scope(db)
+    other = new_scope(db, with_ap=True)
     post_je(db, other, [("1002", 5555.0, 0.0), ("5001", 0.0, 5555.0)], on=P1)
     assert fs(db, other, "2026-01")["balance_sheet"]["total_assets"] == 5555.0
     assert fs(db, sc, "2026-01")["balance_sheet"]["total_assets"] == 107000.0

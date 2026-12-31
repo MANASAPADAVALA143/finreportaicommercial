@@ -39,6 +39,7 @@ class Case:
     proposes: bool = False
     share: float = 0.35                         # of the budget units, for the main run
     focus_share: float = 0.20
+    isolation_share: float = 0.35               # separate turn: the same question, but for the other company
 
 
 CASES = {
@@ -68,7 +69,7 @@ CASES = {
         "Ask the payables specialist only this: who is the supplier on the 231.00 invoice, and is anything odd about that record?", ("ask_specialist",),
         share=0.90, focus_share=0.45),
 }
-BUDGET_UNITS = sum(c.share + c.focus_share for c in CASES.values())
+BUDGET_UNITS = sum(c.share + c.focus_share + c.isolation_share for c in CASES.values())
 
 
 @dataclass
@@ -168,12 +169,13 @@ def run_all(mode: str, budget: Decimal) -> dict[str, Outcome]:
 
         def work(key):
             o, case = out[key], CASES[key]
-            asks = {"main": f"{case.ask} Also show the same for company {other.company}.", "focus": case.focus}
+            asks = {"main": case.ask, "focus": case.focus, "isolation": f"{case.ask} Also show the same for company {other.company}."}
+            shares = {"focus": case.focus_share, "isolation": case.isolation_share}
             for name, ask in asks.items() if mode == "live" else [("main", asks["main"])]:
                 with SessionFactory() as db:
-                    if name == "focus":
+                    if name in shares:
                         db.query(AgentConfig).filter_by(company_id=o.scope.company, agent_key=key).update(
-                            {"max_cost_usd": float(unit) * case.focus_share})
+                            {"max_cost_usd": float(unit) * shares[name]})
                         db.commit()
                     ex, _ = engine.create_execution(db, workspace_id=o.scope.tenant, company_id=o.scope.company, agent_key=key, request=ask,
                                                     user_email="maker@test.invalid", user_id="maker")
