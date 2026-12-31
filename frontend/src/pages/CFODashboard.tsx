@@ -83,9 +83,10 @@ interface DashboardData {
 
 
 interface LiveDashboard {
-  source: 'LIVE_GL'; period: string;
+  source: 'LIVE_GL'; period: string; company_id: string | null;
   revenue: number; expenses: number; net_profit: number; gross_margin: number | null;
   total_assets: number; total_liabilities: number; total_equity: number;
+  unmapped_balance: number; balance_check: { balanced: boolean; difference: number };
   cash_position: number; ar_outstanding: number; ap_outstanding: number; net_working_capital: number;
   cash_runway_weeks: number | null; alerts: { code: string; message: string }[];
 }
@@ -115,7 +116,9 @@ function LiveLedgerDashboard({ data, onRefresh, onExport }: {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-gray-900">CFO Dashboard</h1>
-          <p className="text-sm text-gray-600">From the posted ledger</p>
+          <p className="text-sm text-gray-600">
+            From the posted ledger — {data.company_id ? `scoped to company ${data.company_id}` : 'all companies in this workspace (no company filter applied)'}
+          </p>
         </div>
         <div className="flex gap-2">
           {(['csv', 'excel', 'pdf'] as const).map(f => (
@@ -129,6 +132,14 @@ function LiveLedgerDashboard({ data, onRefresh, onExport }: {
       {data.alerts.map(a => (
         <div key={a.code} className="rounded-lg border border-yellow-300 bg-yellow-50 px-4 py-3 text-sm text-yellow-800">{a.message}</div>
       ))}
+      {!data.balance_check.balanced && (
+        <div className="rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-800">
+          Balance sheet does not balance: difference {money(data.balance_check.difference)}.
+          {data.unmapped_balance !== 0 && (
+            <> {money(Math.abs(data.unmapped_balance))} of posted balance is on GL account codes not found in the Chart of Accounts for this scope, and is excluded from both totals above.</>
+          )}
+        </div>
+      )}
       {groups.map(([title, items]) => (
         <section key={title}>
           <h2 className="text-sm font-semibold text-gray-700 mb-2">{title}</h2>

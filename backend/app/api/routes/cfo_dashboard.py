@@ -60,8 +60,10 @@ def _live_dashboard(db: Session, ctx: WorkspaceContext, company_id: Optional[str
     return {
         "source": "LIVE_GL",
         "period": k["period"],
+        "company_id": k["company_id"],
         **{key: k[key] for key in ("revenue", "expenses", "net_profit", "total_assets",
-                                   "total_liabilities", "total_equity")},
+                                   "total_liabilities", "total_equity",
+                                   "unmapped_balance", "balance_check")},
         "gross_margin": k["gross_margin_pct"],
         "cash_position": wc["cash_position"]["gl_balance"],
         "ar_outstanding": wc["ar"]["total"],

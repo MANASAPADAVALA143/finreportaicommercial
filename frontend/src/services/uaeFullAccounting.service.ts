@@ -204,7 +204,10 @@ export const createJE = (body: {
   entry_date: string; description: string; reference?: string;
   source?: string; auto_post?: boolean;
   lines: { account_code: string; account_name?: string; description?: string; debit: number; credit: number }[];
-}) => post<{ id: string; status: string }>('/journals', body);
+}) => post<{ id: string; status: string }>('/journals', {
+  company_id: localStorage.getItem('active_company_id') || undefined,
+  ...body,
+});
 
 export interface JournalImportResult {
   imported: number;

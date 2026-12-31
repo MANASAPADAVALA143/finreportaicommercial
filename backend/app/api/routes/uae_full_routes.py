@@ -602,6 +602,11 @@ def list_journals(
 def create_je(body: JECreate, request: Request, db: Session = Depends(get_db)):
     tenant_id = _tenant(request)
     entry_date = date.fromisoformat(body.entry_date)
+    # Fail-closed: a missing, invalid, stale or cross-tenant company_id must
+    # reject the whole request before any journal, line or GL posting is
+    # created — never silently fall back to a tenant-wide/unscoped entry.
+    from app.services.ap_company_resolver import resolve_ap_company_id
+    body.company_id = resolve_ap_company_id(db, tenant_id, body.company_id, required=True)
     coa_names = coa_name_map(tenant_id, db, body.company_id)
     raw_lines = [
         {

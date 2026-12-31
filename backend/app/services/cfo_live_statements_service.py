@@ -378,6 +378,7 @@ def build_cfo_kpis(db: Session, *, tenant_id: str, company_id: str | None, perio
         "period": live["period"],
         "has_data": live["has_data"],
         "scope": live["scope"],
+        "company_id": live["company_id"],
         "revenue": revenue,
         "expenses": round(revenue - pnl["pat"], 2),
         "net_profit": pnl["pat"],
@@ -385,6 +386,8 @@ def build_cfo_kpis(db: Session, *, tenant_id: str, company_id: str | None, perio
         "total_assets": bs["total_assets"],
         "total_liabilities": bs["total_liabilities"],
         "total_equity": bs["total_equity"],
+        "unmapped_balance": bs["unmapped_balance"],
+        "balance_check": bs["balance_check"],
     }
 
 

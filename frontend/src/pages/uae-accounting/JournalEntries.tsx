@@ -865,7 +865,22 @@ export default function JournalEntries() {
             </div>
           )}
           {createError && (
-            <div className="bg-red-900/30 border border-red-700 rounded-lg p-2.5 mb-3 text-xs text-red-300">{createError}</div>
+            <div className="bg-red-900/30 border border-red-700 rounded-lg p-2.5 mb-3 text-xs text-red-300">
+              {createError}
+              {/companyid|company_id|company/i.test(createError) && (
+                <>
+                  {' '}
+                  <button
+                    type="button"
+                    onClick={() => navigate('/company-setup')}
+                    className="underline text-red-200 hover:text-white"
+                  >
+                    Go to Company Setup
+                  </button>
+                  {' to select or switch the active company before posting.'}
+                </>
+              )}
+            </div>
           )}
 
           <div className="flex items-center gap-3">
