@@ -155,6 +155,7 @@ export const UAE_NAV: NavEntry[] = [
   { label: 'Journal Entries',    path: '/uae-full/journals',     icon: 'file-text' },
   { label: 'Classify Accounts',  path: '/uae-full/classify-accounts', icon: 'tags', badge: 'AI' },
   { label: 'Sales Invoices',     path: '/uae-full/invoices',     icon: 'receipt' },
+  { label: 'AP Invoices',        path: '/uae-full/ap-invoices',  icon: 'receipt' },
   {
     section: 'Receivables',
     items: [

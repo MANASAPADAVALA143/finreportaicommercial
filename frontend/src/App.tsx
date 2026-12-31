@@ -418,6 +418,7 @@ const GroupEntityPerformance   = safeLazy(() => import('./pages/cfo/group/Entity
 const UAEChartOfAccounts     = safeLazy(() => import('./pages/uae-accounting/ChartOfAccounts'));
 const UAEJournalEntries      = safeLazy(() => import('./pages/uae-accounting/JournalEntries'));
 const UAESalesInvoices       = safeLazy(() => import('./pages/uae-accounting/SalesInvoices'));
+const UAEAPInvoices          = safeLazy(() => import('./pages/uae-accounting/APInvoices'));
 const ARInvoices             = safeLazy(() => import('./pages/uae-full/ARInvoices'));
 const ARCashApplication      = safeLazy(() => import('./pages/uae-full/ARCashApplication'));
 const ARControlRecon         = safeLazy(() => import('./pages/uae-full/ARControlRecon'));
@@ -778,6 +779,7 @@ function App() {
                 <Route path="/uae-full/coa"                                element={<UAEChartOfAccounts />} />
                 <Route path="/uae-full/journals"                           element={<UAEJournalEntries />} />
                 <Route path="/uae-full/invoices"                           element={<UAESalesInvoices />} />
+                <Route path="/uae-full/ap-invoices"                        element={<UAEAPInvoices />} />
                 <Route path="/uae-full/ar"                                 element={<ARInvoices />} />
                 <Route path="/uae-full/ar/cash-application"              element={<ARCashApplication />} />
                 <Route path="/uae-full/ar/control-recon"                element={<ARControlRecon />} />

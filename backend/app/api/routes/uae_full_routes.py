@@ -958,6 +958,7 @@ class InvoiceCreate(BaseModel):
     due_date:       str
     invoice_number: Optional[str] = None
     reference:      Optional[str] = None
+    company_id:     Optional[str] = None
     lines:          list[InvoiceLineIn]
 
 
@@ -996,10 +997,10 @@ def create_invoice(body: InvoiceCreate, request: Request, db: Session = Depends(
     vat_amount = sum(l.quantity * l.unit_price * l.vat_rate / 100 for l in body.lines)
     total      = subtotal + vat_amount
     inv = UAESalesInvoice(
-        id=str(uuid.uuid4()), tenant_id=tenant_id,
+        id=str(uuid.uuid4()), tenant_id=tenant_id, company_id=body.company_id,
         customer_id=body.customer_id, invoice_number=invoice_number,
         invoice_date=date.fromisoformat(body.invoice_date),
-        due_date=date.fromisoformat(body.due_date), reference=body.reference,
+        due_date=date.fromisoformat(body.due_date),
         subtotal=subtotal, vat_amount=vat_amount,
         total_amount=total, outstanding=total, status="draft",
         period=body.invoice_date[:7],
@@ -1561,6 +1562,30 @@ def list_vendors(request: Request, db: Session = Depends(get_db)):
     }
 
 
+class VendorCreate(BaseModel):
+    name:          str
+    trn:           Optional[str] = None
+    email:         Optional[str] = None
+    phone:         Optional[str] = None
+    address:       Optional[str] = None
+    emirate:       Optional[str] = None
+    payment_terms: int = 30
+
+
+@router.post("/vendors")
+def create_vendor(body: VendorCreate, request: Request, db: Session = Depends(get_db)):
+    tenant_id = _tenant(request)
+    from app.models.uae_ap import UAEVendor
+    v = UAEVendor(
+        id=str(uuid.uuid4()), tenant_id=tenant_id, workspace_id=tenant_id,
+        name=body.name, trn=body.trn, email=body.email,
+        phone=body.phone, address=body.address, emirate=body.emirate,
+        payment_terms_days=body.payment_terms, is_active=True,
+    )
+    db.add(v); db.commit(); db.refresh(v)
+    return {"id": v.id}
+
+
 @router.get("/purchase-invoices")
 def list_purchase_invoices(request: Request, db: Session = Depends(get_db)):
     tenant_id = _tenant(request)
@@ -1642,6 +1667,75 @@ def create_purchase_invoice(body: PurchaseInvoiceCreate, request: Request, db: S
     db.commit()
     db.refresh(pi)
     return {"id": pi.id, "invoice_number": pi.invoice_number, "workspace_id": pi.workspace_id}
+
+
+AP_EXPENSE_CODE = "7140"
+AP_PAYABLE_CODE = "3001"
+AP_VAT_INPUT_CODE = "1110"
+
+
+@router.post("/purchase-invoices/{inv_id}/post")
+def post_purchase_invoice(inv_id: str, request: Request, db: Session = Depends(get_db)):
+    """Post a vendor invoice to the GL: Dr expense (+ input VAT) / Cr trade payables.
+
+    Reuses the same JE engine as journal entries and AR invoices — no separate
+    posting path. Mirrors _build_ap_je_lines in ap_invoice_post_service.py.
+    """
+    from app.models.uae_ap import UAEPurchaseInvoice, UAEVendor
+
+    tenant_id = _tenant(request)
+    pi = db.query(UAEPurchaseInvoice).filter_by(id=inv_id, tenant_id=tenant_id).first()
+    if not pi:
+        raise HTTPException(status_code=404, detail="Purchase invoice not found")
+    if pi.status == "posted":
+        raise HTTPException(status_code=400, detail="Invoice already posted")
+
+    vendor = db.query(UAEVendor).filter_by(id=pi.vendor_id).first()
+    vendor_name = vendor.name if vendor else "Vendor"
+    recoverable_vat = (pi.vat_treatment or "standard_rated") == "standard_rated" and float(pi.vat_amount or 0) > 0
+
+    coa_names = coa_name_map(tenant_id, db, pi.company_id)
+    raw_lines = [
+        {"account_code": AP_EXPENSE_CODE, "account_name": "", "debit": float(pi.subtotal or 0),
+         "credit": 0.0, "description": f"{vendor_name} — {pi.invoice_number}"},
+    ]
+    if recoverable_vat:
+        raw_lines.append({"account_code": AP_VAT_INPUT_CODE, "account_name": "",
+                           "debit": float(pi.vat_amount or 0), "credit": 0.0,
+                           "description": f"Input VAT — {pi.invoice_number}"})
+    raw_lines.append({"account_code": AP_PAYABLE_CODE, "account_name": "", "debit": 0.0,
+                       "credit": float(pi.total_amount or 0), "description": f"AP {pi.invoice_number}"})
+
+    lines = enrich_journal_lines(raw_lines, coa_names)
+    missing = missing_journal_account_codes(lines, coa_names)
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Account(s) not found in Chart of Accounts: {', '.join(missing)}",
+        )
+    check = validate_journal_entry(
+        entry_date=pi.invoice_date, lines=lines, source="ap_invoice",
+        workspace_id=tenant_id, db=db,
+    )
+    if not check["ok"]:
+        raise HTTPException(status_code=400, detail="; ".join(check["errors"]))
+
+    try:
+        je = create_journal_entry(
+            tenant_id=tenant_id, entry_date=pi.invoice_date,
+            description=f"AP invoice {pi.invoice_number} — {vendor_name}",
+            lines=lines, reference=pi.invoice_number,
+            source="ap_invoice", company_id=pi.company_id,
+            db=db, auto_post=True, initial_status="draft",
+        )
+    except PeriodControlError as exc:
+        raise HTTPException(status_code=400, detail=exc.payload) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    pi.status = "posted"
+    db.commit()
+    return {"id": pi.id, "status": pi.status, "je_id": je.id}
 
 
 # ===========================================================================
