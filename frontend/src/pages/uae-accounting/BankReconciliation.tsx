@@ -36,6 +36,8 @@ export default function BankReconciliation() {
   const [reconJEDesc, setReconJEDesc]     = useState('');
   const [creatingJE, setCreatingJE]       = useState(false);
   const [suggestedJE, setSuggestedJE]     = useState<any>(null);
+  const [postingJE, setPostingJE]         = useState(false);
+  const [postedJEId, setPostedJEId]       = useState('');
 
   const load = () => {
     setLoading(true);
@@ -80,6 +82,7 @@ export default function BankReconciliation() {
   const handleCreateReconJE = async () => {
     setCreatingJE(true);
     setSuggestedJE(null);
+    setPostedJEId('');
     try {
       const res = await fetch(joinApiUrl('/api/uae/accounting/recon-to-je'), {
         method: 'POST',
@@ -93,6 +96,32 @@ export default function BankReconciliation() {
       setError(`JE creation failed: ${e.message}`);
     } finally {
       setCreatingJE(false);
+    }
+  };
+
+  // Posts the suggested JE through the same journal engine the manual JE form uses —
+  // no separate posting path for bank-recon items.
+  const handlePostReconJE = async () => {
+    if (!suggestedJE) return;
+    setPostingJE(true); setError('');
+    const amt = suggestedJE.amount ?? suggestedJE.amount_aed ?? 0;
+    try {
+      const res = await svc.createJE({
+        entry_date: new Date().toISOString().slice(0, 10),
+        description: suggestedJE.description || 'Unmatched bank item',
+        source: 'bank_reconciliation',
+        auto_post: true,
+        lines: [
+          { account_code: suggestedJE.debit_account, account_name: suggestedJE.debit_name, debit: amt, credit: 0 },
+          { account_code: suggestedJE.credit_account, account_name: suggestedJE.credit_name, debit: 0, credit: amt },
+        ],
+      });
+      setPostedJEId(res.id);
+      setMsg(`Journal entry posted (status: ${res.status}).`);
+    } catch (e: any) {
+      setError(`JE posting failed: ${e.message}`);
+    } finally {
+      setPostingJE(false);
     }
   };
 
@@ -319,6 +348,18 @@ export default function BankReconciliation() {
                 <p className="text-gray-300">{suggestedJE.description}</p>
               </div>
             </div>
+            {postedJEId ? (
+              <p className="mt-3 text-xs text-green-400">Posted — JE ID {postedJEId}</p>
+            ) : (
+              <button
+                onClick={() => void handlePostReconJE()}
+                disabled={postingJE}
+                className="mt-3 flex items-center gap-2 bg-green-700 hover:bg-green-600 disabled:opacity-50 px-4 py-2 rounded-lg text-sm font-medium text-white transition-colors"
+              >
+                {postingJE ? <RefreshCw size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
+                {postingJE ? 'Posting…' : 'Post This JE'}
+              </button>
+            )}
           </div>
         )}
       </div>

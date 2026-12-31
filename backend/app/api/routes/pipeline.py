@@ -1057,7 +1057,7 @@ async def recon_to_je(body: dict, ctx: WorkspaceContext = Depends(workspace_memb
         description = body.get("description", "Bank transaction")
         return {
             "suggested_je": {
-                "debit_account": "7402", "debit_name": "Bank Charges",
+                "debit_account": "7160", "debit_name": "Bank Charges",
                 "credit_account": "1002", "credit_name": "Cash at Bank",
                 "amount": _aed(amount), "description": description,
                 "currency": "AED",
