@@ -55,11 +55,13 @@ def test_k01_manual_scheduled_event_and_delegated_starts_are_all_refused(db, sc,
             engine.create_execution(db, workspace_id=sc.tenant, company_id=sc.company, agent_key=key)
         assert e.value.code == "agents_halted"
     triggers.run_due(SessionFactory)
-    assert triggers.emit("bank_statement_imported", workspace_id=sc.tenant, company_id=sc.company, event_key="e1") == []
+    assert triggers.emit("bank_statement_imported", workspace_id=sc.tenant, company_id=sc.company, event_key="e1",
+                        session_factory=SessionFactory) == []
     assert runs_of(db, sc) == [] and started == []
     assert {t.last_error for t in db.query(AgentTrigger).filter_by(company_id=sc.company)} == {kill_switch.MESSAGE}
     switch(False)
-    assert triggers.emit("bank_statement_imported", workspace_id=sc.tenant, company_id=sc.company, event_key="e2")
+    assert triggers.emit("bank_statement_imported", workspace_id=sc.tenant, company_id=sc.company, event_key="e2",
+                        session_factory=SessionFactory)
     assert len(started) == 1
 
 
