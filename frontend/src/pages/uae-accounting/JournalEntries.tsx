@@ -236,8 +236,82 @@ export default function JournalEntries() {
   const [approving, setApproving] = useState<string>('');
   const [deleting, setDeleting] = useState<string>('');
   const [coaMap, setCoaMap] = useState<Record<string, string>>({});
+  const [accounts, setAccounts] = useState<UAEAccount[]>([]);
   const [riskResults, setRiskResults] = useState<Record<string, { risk_score: number; risk_level: string; status: string }>>({});
   const [r2rSyncCount, setR2rSyncCount] = useState<number>(0);
+
+  // ── Manual journal entry form ───────────────────────────────────────────
+  type NewJeLine = { account_code: string; description: string; debit: string; credit: string };
+  const blankLine = (): NewJeLine => ({ account_code: '', description: '', debit: '', credit: '' });
+  const [showNewForm, setShowNewForm] = useState(false);
+  const [newJeDate, setNewJeDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [newJeRef, setNewJeRef] = useState('');
+  const [newJeDesc, setNewJeDesc] = useState('');
+  const [newJeSource, setNewJeSource] = useState<'manual' | 'accrual' | 'reclass' | 'correction' | 'depreciation'>('manual');
+  const [newJeLines, setNewJeLines] = useState<NewJeLine[]>([blankLine(), blankLine()]);
+  const [creatingJe, setCreatingJe] = useState(false);
+  const [createError, setCreateError] = useState('');
+  const [createMsg, setCreateMsg] = useState('');
+
+  const newJeTotalDebit = newJeLines.reduce((s, l) => s + (parseFloat(l.debit) || 0), 0);
+  const newJeTotalCredit = newJeLines.reduce((s, l) => s + (parseFloat(l.credit) || 0), 0);
+  const newJeLinesFilled = newJeLines.filter(l => l.account_code && (parseFloat(l.debit) || parseFloat(l.credit)));
+  const newJeBalanced = newJeTotalDebit > 0 && Math.abs(newJeTotalDebit - newJeTotalCredit) < 0.005;
+  const newJeValid = newJeBalanced && newJeLinesFilled.length >= 2 && newJeDesc.trim().length > 0;
+
+  const resetNewJeForm = () => {
+    setNewJeDate(new Date().toISOString().slice(0, 10));
+    setNewJeRef('');
+    setNewJeDesc('');
+    setNewJeSource('manual');
+    setNewJeLines([blankLine(), blankLine()]);
+    setCreateError('');
+  };
+
+  const updateNewJeLine = (idx: number, patch: Partial<NewJeLine>) => {
+    setNewJeLines(prev => prev.map((l, i) => (i === idx ? { ...l, ...patch } : l)));
+  };
+
+  const addNewJeLine = () => setNewJeLines(prev => [...prev, blankLine()]);
+  const removeNewJeLine = (idx: number) =>
+    setNewJeLines(prev => (prev.length > 2 ? prev.filter((_, i) => i !== idx) : prev));
+
+  const handleCreateManualJe = async () => {
+    if (!newJeValid) return;
+    setCreatingJe(true);
+    setCreateError('');
+    setCreateMsg('');
+    try {
+      const lines = newJeLinesFilled.map(l => ({
+        account_code: l.account_code,
+        account_name: coaMap[l.account_code] || '',
+        description: l.description || newJeDesc,
+        debit: parseFloat(l.debit) || 0,
+        credit: parseFloat(l.credit) || 0,
+      }));
+      const result = await svc.createJE({
+        entry_date: newJeDate,
+        description: newJeDesc,
+        reference: newJeRef || undefined,
+        source: newJeSource,
+        lines,
+        auto_post: false,
+      });
+      if (result.status === 'pending_approval') {
+        setCreateMsg('Saved as draft — above the approval threshold, so it will need CFO approval after posting.');
+      } else {
+        setCreateMsg('Saved as draft. Use Post on the entry below to send it to the ledger.');
+      }
+      resetNewJeForm();
+      setShowNewForm(false);
+      load();
+      setTimeout(() => setCreateMsg(''), 8000);
+    } catch (err: unknown) {
+      setCreateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreatingJe(false);
+    }
+  };
 
   // Load R2R sync count after entries load
   const refreshR2rCount = () => {
@@ -283,9 +357,11 @@ export default function JournalEntries() {
   useEffect(() => {
     svc.listAccounts()
       .then(d => {
+        const list = d.accounts as UAEAccount[];
         const map: Record<string, string> = {};
-        for (const a of d.accounts as UAEAccount[]) map[a.account_code] = a.account_name;
+        for (const a of list) map[a.account_code] = a.account_name;
         setCoaMap(map);
+        setAccounts(list.filter(a => a.is_active !== false).sort((a, b) => a.account_code.localeCompare(b.account_code)));
       })
       .catch(() => { /* COA optional for display */ });
   }, []);
@@ -640,11 +716,181 @@ export default function JournalEntries() {
             </button>
           )}
 
-          <button id="je-header-new" className="flex items-center gap-2 bg-blue-700 hover:bg-blue-600 px-4 py-2 rounded-lg text-sm font-medium">
-            <Plus size={14} /> New JE
+          <button
+            id="je-header-new"
+            type="button"
+            onClick={() => setShowNewForm(v => !v)}
+            className="flex items-center gap-2 bg-blue-700 hover:bg-blue-600 px-4 py-2 rounded-lg text-sm font-medium"
+          >
+            <Plus size={14} /> {showNewForm ? 'Cancel New JE' : 'New JE'}
           </button>
         </div>
       </div>
+
+      {createMsg && (
+        <div className="bg-emerald-900/30 border border-emerald-700 rounded-lg p-3 mb-4 text-sm text-emerald-300 flex items-start gap-2">
+          <CheckCircle size={14} className="mt-0.5 shrink-0" /> {createMsg}
+        </div>
+      )}
+
+      {showNewForm && (
+        <div className="bg-gray-800/60 border border-blue-700/60 rounded-xl p-5 mb-6">
+          <h3 className="text-sm font-semibold text-white mb-4 flex items-center gap-2">
+            <Plus size={16} /> New Manual Journal Entry
+          </h3>
+
+          <div className="grid grid-cols-4 gap-4 mb-4">
+            <div>
+              <label className="block text-xs text-gray-400 mb-1">Journal Date</label>
+              <input
+                type="date" value={newJeDate} onChange={e => setNewJeDate(e.target.value)}
+                className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-gray-400 mb-1">Reference</label>
+              <input
+                type="text" value={newJeRef} onChange={e => setNewJeRef(e.target.value)}
+                placeholder="Auto-generated if blank"
+                className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-gray-400 mb-1">Journal Type</label>
+              <select
+                value={newJeSource} onChange={e => setNewJeSource(e.target.value as typeof newJeSource)}
+                className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white"
+              >
+                <option value="manual">Manual</option>
+                <option value="accrual">Accrual</option>
+                <option value="reclass">Reclassification</option>
+                <option value="correction">Correction</option>
+                <option value="depreciation">Depreciation</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-gray-400 mb-1">Period</label>
+              <input
+                type="text" value={period} disabled
+                className="w-full bg-gray-900/50 border border-gray-700 rounded-lg px-3 py-2 text-sm text-gray-400"
+              />
+            </div>
+          </div>
+
+          <div className="mb-4">
+            <label className="block text-xs text-gray-400 mb-1">Description</label>
+            <input
+              type="text" value={newJeDesc} onChange={e => setNewJeDesc(e.target.value)}
+              placeholder="What is this entry for?"
+              className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white"
+            />
+          </div>
+
+          <table className="w-full text-sm mb-3">
+            <thead>
+              <tr className="text-left text-xs text-gray-400 border-b border-gray-700">
+                <th className="py-2 pr-2">GL Account</th>
+                <th className="py-2 pr-2">Line Narration</th>
+                <th className="py-2 pr-2 text-right w-32">Debit (AED)</th>
+                <th className="py-2 pr-2 text-right w-32">Credit (AED)</th>
+                <th className="py-2 w-8" />
+              </tr>
+            </thead>
+            <tbody>
+              {newJeLines.map((l, idx) => (
+                <tr key={idx} className="border-b border-gray-800/60">
+                  <td className="py-1.5 pr-2">
+                    <select
+                      value={l.account_code}
+                      onChange={e => updateNewJeLine(idx, { account_code: e.target.value })}
+                      className="w-full bg-gray-900 border border-gray-700 rounded px-2 py-1.5 text-sm text-white"
+                    >
+                      <option value="">Select account…</option>
+                      {accounts.map(a => (
+                        <option key={a.account_code} value={a.account_code}>
+                          {a.account_code} — {a.account_name}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                  <td className="py-1.5 pr-2">
+                    <input
+                      type="text" value={l.description}
+                      onChange={e => updateNewJeLine(idx, { description: e.target.value })}
+                      placeholder={newJeDesc}
+                      className="w-full bg-gray-900 border border-gray-700 rounded px-2 py-1.5 text-sm text-white"
+                    />
+                  </td>
+                  <td className="py-1.5 pr-2">
+                    <input
+                      type="number" min="0" step="0.01" value={l.debit}
+                      onChange={e => updateNewJeLine(idx, { debit: e.target.value, credit: e.target.value ? '' : l.credit })}
+                      className="w-full bg-gray-900 border border-gray-700 rounded px-2 py-1.5 text-sm text-white text-right"
+                    />
+                  </td>
+                  <td className="py-1.5 pr-2">
+                    <input
+                      type="number" min="0" step="0.01" value={l.credit}
+                      onChange={e => updateNewJeLine(idx, { credit: e.target.value, debit: e.target.value ? '' : l.debit })}
+                      className="w-full bg-gray-900 border border-gray-700 rounded px-2 py-1.5 text-sm text-white text-right"
+                    />
+                  </td>
+                  <td className="py-1.5 text-center">
+                    {newJeLines.length > 2 && (
+                      <button type="button" onClick={() => removeNewJeLine(idx)} className="text-gray-500 hover:text-red-400">
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr className="font-medium text-gray-300">
+                <td colSpan={2} className="py-2 text-right pr-2">Totals</td>
+                <td className="py-2 pr-2 text-right">{newJeTotalDebit.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                <td className="py-2 pr-2 text-right">{newJeTotalCredit.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                <td />
+              </tr>
+            </tfoot>
+          </table>
+
+          <button type="button" onClick={addNewJeLine} className="text-xs text-blue-400 hover:text-blue-300 mb-4">
+            + Add line
+          </button>
+
+          {!newJeBalanced && (newJeTotalDebit > 0 || newJeTotalCredit > 0) && (
+            <div className="bg-amber-900/30 border border-amber-700 rounded-lg p-2.5 mb-3 text-xs text-amber-300 flex items-center gap-2">
+              <AlertTriangle size={14} /> Debits and credits must balance before this entry can be saved.
+            </div>
+          )}
+          {createError && (
+            <div className="bg-red-900/30 border border-red-700 rounded-lg p-2.5 mb-3 text-xs text-red-300">{createError}</div>
+          )}
+
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              disabled={!newJeValid || creatingJe}
+              onClick={() => void handleCreateManualJe()}
+              className="flex items-center gap-2 bg-blue-700 hover:bg-blue-600 disabled:opacity-40 disabled:cursor-not-allowed px-4 py-2 rounded-lg text-sm font-medium"
+            >
+              {creatingJe ? <RefreshCw size={14} className="animate-spin" /> : <CheckCircle size={14} />}
+              {creatingJe ? 'Saving…' : 'Save as Draft'}
+            </button>
+            <button
+              type="button"
+              onClick={() => { setShowNewForm(false); resetNewJeForm(); }}
+              className="px-4 py-2 rounded-lg text-sm text-gray-400 hover:text-gray-200"
+            >
+              Cancel
+            </button>
+            <span className="text-xs text-gray-500">
+              Saved as a draft — review and click Post on the entry below to send it to the ledger (entries above the approval threshold route to the CFO first).
+            </span>
+          </div>
+        </div>
+      )}
 
       <div className="bg-gray-800/40 border border-gray-700 rounded-lg px-4 py-2.5 mb-4 text-xs text-gray-400">
         <strong className="text-gray-300">Import / Re-import:</strong> green <strong className="text-emerald-400">Import / Re-import</strong> button (top right) — uploads Excel/CSV again; adds new rows (skips duplicate references).
@@ -699,7 +945,10 @@ export default function JournalEntries() {
             <p className="text-gray-400 mb-4">No journal entries yet — post your first entry</p>
             <button
               type="button"
-              onClick={() => document.getElementById('je-header-new')?.scrollIntoView({ behavior: 'smooth' })}
+              onClick={() => {
+                setShowNewForm(true);
+                document.getElementById('je-header-new')?.scrollIntoView({ behavior: 'smooth' });
+              }}
               className="inline-flex items-center gap-2 bg-green-700 hover:bg-green-600 px-4 py-2 rounded-lg text-sm text-white"
             >
               <Plus size={14} /> New Journal Entry
